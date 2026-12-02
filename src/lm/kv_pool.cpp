@@ -1,0 +1,115 @@
+#include "lm/kv_pool.h"
+
+#include <algorithm>
+#include <limits>
+
+#include "core/log.h"
+
+namespace ts {
+namespace lm {
+
+namespace {
+int div_up(int n, int d) { return n / d + (n % d != 0); }
+}  // namespace
+
+Status KvPool::init_tables(backend::Device& device, backend::Stream& stream, const blocks::KvLayout& layout,
+                           const KvPoolOptions& options) {
+  if (options.max_seqs < 1 || options.max_context < 1)
+    return invalid_argument("KV pool: %d sequences, context %d", options.max_seqs, options.max_context);
+  if (layout.layers < 0 || (layout.layers > 0 && (layout.block_tokens < 1 || layout.block_bytes == 0)))
+    return invalid_argument("KV pool: layout '%s' with %d layers, %d tokens and %zu bytes a block", layout.format.c_str(),
+                            layout.layers, layout.block_tokens, layout.block_bytes);
+  if (layout.block_bytes % 256 != 0)
+    return invalid_argument("KV pool: a block of %zu bytes is not a multiple of 256", layout.block_bytes);
+  layout_ = layout;
+  opt_ = options;
+  held_.assign(static_cast<size_t>(options.max_seqs), {});
+  if (layout.layers == 0) return Status::ok();
+  blocks_per_seq_ = div_up(options.max_context, layout.block_tokens);
+  if (static_cast<int64_t>(blocks_per_seq_) * layout.layers > std::numeric_limits<int32_t>::max())
+    return invalid_argument("KV pool: too many blocks a sequence");
+  const size_t entries = static_cast<size_t>(options.max_seqs) * layout.layers * blocks_per_seq_;
+  TS_ASSIGN_OR_RETURN(table_, device.alloc((entries * 4 + 255) / 256 * 256));
+  TS_RETURN_IF_ERROR(device.fill_bytes_async(table_, 0, 0xff, table_.size(), stream));
+  view_.table = table_.as<int32_t>();
+  view_.max_seqs = options.max_seqs;
+  view_.layers = layout.layers;
+  view_.blocks_per_seq = blocks_per_seq_;
+  view_.block_tokens = layout.block_tokens;
+  view_.block_bytes = layout.block_bytes;
+  view_.codec = layout.codec;
+  view_.heads = layout.heads;
+  view_.head_dim = layout.head_dim;
+  return Status::ok();
+}
+
+Status KvPool::init_pool(backend::Device& device) {
+  if (layout_.layers == 0) return Status::ok();
+  size_t want = opt_.bytes;
+  if (want == 0) {
+    size_t free_b = 0, total_b = 0;
+    TS_RETURN_IF_ERROR(device.memory_usage(&free_b, &total_b));
+    want = free_b > opt_.margin ? free_b - opt_.margin : 0;
+    if (opt_.auto_limit > 0) want = std::min(want, opt_.auto_limit);
+    // More than every slot at full length is never used.
+    const size_t most = static_cast<size_t>(opt_.max_seqs) * layout_.layers * blocks_per_seq_;
+    want = std::min(want, most * layout_.block_bytes);
+  }
+  const size_t n = std::min<size_t>(want / layout_.block_bytes, std::numeric_limits<int32_t>::max());
+  if (n < static_cast<size_t>(layout_.layers))
+    return resource_exhausted("no room for a KV pool: %zu bytes hold %zu blocks, one position needs %d", want, n, layout_.layers);
+  TS_ASSIGN_OR_RETURN(pool_, device.alloc(n * layout_.block_bytes));
+  num_blocks_ = static_cast<int>(n);
+  view_.pool = pool_.data();
+  view_.num_blocks = num_blocks_;
+  free_.clear();
+  free_.reserve(n);
+  for (int i = num_blocks_ - 1; i >= 0; --i) free_.push_back(i);
+  if (longest_sequence() < opt_.max_context)
+    TS_LOG_WARN("KV pool: %.2f GB (%s) hold one sequence of at most %d of the model's %d positions; longer requests are refused",
+                n * static_cast<double>(layout_.block_bytes) / 1e9, layout_.format.c_str(), longest_sequence(), opt_.max_context);
+  return Status::ok();
+}
+
+int KvPool::blocks_for_cap(int cap) const {
+  if (layout_.layers == 0 || cap <= 0) return 0;
+  return div_up(cap, layout_.block_tokens) * layout_.layers;
+}
+
+int KvPool::longest_sequence() const {
+  if (layout_.layers == 0) return opt_.max_context;
+  return static_cast<int>(std::min<int64_t>(opt_.max_context,
+                                            static_cast<int64_t>(num_blocks_ / layout_.layers) * layout_.block_tokens));
+}
+
+Status KvPool::reserve(backend::Device& device, int seq, int cap) {
+  if (seq < 0 || seq >= opt_.max_seqs || cap < 1 || cap > opt_.max_context)
+    return invalid_argument("KV pool: slot %d, cap %d", seq, cap);
+  if (layout_.layers == 0) return Status::ok();
+  std::vector<int32_t>& held = held_[static_cast<size_t>(seq)];
+  if (!held.empty()) return internal_error("KV pool: slot %d already holds blocks", seq);
+  const int need = blocks_for_cap(cap);
+  if (need > blocks_free()) return resource_exhausted("cap %d needs %d KV blocks, %d free", cap, need, blocks_free());
+  const int nb = need / layout_.layers;
+  std::vector<int32_t> table(static_cast<size_t>(layout_.layers) * blocks_per_seq_, -1);
+  held.reserve(static_cast<size_t>(need));
+  for (int l = 0; l < layout_.layers; ++l)
+    for (int j = 0; j < nb; ++j) {
+      const int32_t b = free_.back();
+      free_.pop_back();
+      held.push_back(b);
+      table[static_cast<size_t>(l) * blocks_per_seq_ + j] = b;
+    }
+  Status s = device.copy_to_device(table_, static_cast<size_t>(seq) * table.size() * 4, table.data(), table.size() * 4);
+  if (!s.is_ok()) release(seq);
+  return s;
+}
+
+void KvPool::release(int seq) {
+  std::vector<int32_t>& held = held_[static_cast<size_t>(seq)];
+  free_.insert(free_.end(), held.rbegin(), held.rend());
+  held.clear();
+}
+
+}  // namespace lm
+}  // namespace ts

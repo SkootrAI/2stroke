@@ -1,0 +1,110 @@
+#include "blocks/linear.h"
+
+#include "blocks/decode_copies.h"
+#include "blocks/fp8.h"
+#include "blocks/gemm_bf16.h"
+#include "blocks/nvfp4.h"
+
+namespace ts {
+namespace blocks {
+namespace {
+
+using kernels::dense::DType;
+using kernels::dense::GemvArgs;
+using kernels::dense::WeightType;
+
+bool aligned16(const void* p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; }
+
+// What both paths ask for, so a call is valid on both or on neither.
+Status check(const char* what, const MatrixDesc& w, const void* x, int ldx, int tokens, const void* y, DType y_type, int ldy,
+             LinearPath path) {
+  TS_RETURN_IF_ERROR(check_matrix(w, what));
+  if (w.k % kGemmInputStep != 0) return invalid_argument("%s: inputs must be a multiple of %d (found %d)", what, kGemmInputStep, w.k);
+  if (!x || !y || tokens <= 0) return invalid_argument("%s: bad arguments", what);
+  if (!aligned16(x) || ldx < w.k || ldx % 8 != 0)
+    return invalid_argument("%s: input rows must be 16-byte aligned (ldx %d >= %d, a multiple of 8)", what, ldx, w.k);
+  if (y_type != DType::kBF16 && y_type != DType::kF32) return invalid_argument("%s: the output is bf16 or f32", what);
+  if (ldy < w.n) return invalid_argument("%s: ldy %d must be >= %d", what, ldy, w.n);
+  if (path == LinearPath::kGemv && tokens > kDecodeMaxTokens)
+    return invalid_argument("%s: %d token rows on the decode path (at most %d)", what, tokens, kDecodeMaxTokens);
+  return Status::ok();
+}
+
+bool use_gemv(const char* arch, LinearPath path, int tokens) {
+  return path == LinearPath::kGemv || (path == LinearPath::kAuto && tokens <= decode_auto_tokens(arch));
+}
+
+kernels::dense::DenseWeights bf16_weights(const MatrixDesc& m) {
+  kernels::dense::DenseWeights w;
+  w.type = WeightType::kBF16;
+  w.n = m.n;
+  w.k = m.k;
+  w.data = m.data;
+  return w;
+}
+
+}  // namespace
+
+Status linear(backend::Stream& s, const LinearArgs& a) {
+  TS_RETURN_IF_ERROR(check("linear", a.w, a.x, a.ldx, a.tokens, a.y, a.y_type, a.ldy, a.path));
+  if (a.residual && a.ld_residual < a.w.n) return invalid_argument("linear: ld_residual %d must be >= %d", a.ld_residual, a.w.n);
+  if (a.w.format == MatrixFormat::kNVFP4) {
+    Nvfp4Args v;
+    v.w = a.w;
+    v.x = a.x;
+    v.ldx = a.ldx;
+    v.tokens = a.tokens;
+    v.y = a.y;
+    v.y_type = a.y_type;
+    v.ldy = a.ldy;
+    v.residual = a.residual;
+    v.ld_residual = a.ld_residual;
+    const bool decode = a.path == LinearPath::kGemv ||
+                        (a.path == LinearPath::kAuto && a.tokens <= nvfp4_auto_gemv_max(device_arch(s)));
+    return decode ? nvfp4_gemv(s, v) : nvfp4_gemm(s, v);
+  }
+  if (a.w.format == MatrixFormat::kFP8) {
+    Fp8Args f;
+    f.w = a.w;
+    f.x = a.x;
+    f.ldx = a.ldx;
+    f.tokens = a.tokens;
+    f.y = a.y;
+    f.y_type = a.y_type;
+    f.ldy = a.ldy;
+    f.residual = a.residual;
+    f.ld_residual = a.ld_residual;
+    const bool decode = a.path == LinearPath::kGemv || (a.path == LinearPath::kAuto && a.tokens <= decode_auto_tokens(device_arch(s)));
+    return decode ? fp8_gemv(s, f) : fp8_gemm(s, f);
+  }
+  if (use_gemv(device_arch(s), a.path, a.tokens)) {
+    GemvArgs g;
+    g.w = bf16_weights(a.w);
+    g.x = a.x;
+    g.x_type = DType::kBF16;
+    g.ldx = a.ldx;
+    g.batch = a.tokens;
+    g.y = a.y;
+    g.y_type = a.y_type;
+    g.ldy = a.ldy;
+    g.ep.residual = a.residual;
+    g.ep.ld_aux = a.ld_residual;
+    return decode(s, g);
+  }
+  GemmBf16Args g;
+  g.w = static_cast<const uint16_t*>(a.w.data);
+  g.n = a.w.n;
+  g.k = a.w.k;
+  g.x = a.x;
+  g.ldx = a.ldx;
+  g.m = a.tokens;
+  g.y = a.y;
+  g.y_type = a.y_type;
+  g.ldy = a.ldy;
+  g.residual = a.residual;
+  g.ld_residual = a.ld_residual;
+  return gemm_bf16(s, g);
+}
+
+}  // namespace blocks
+}  // namespace ts

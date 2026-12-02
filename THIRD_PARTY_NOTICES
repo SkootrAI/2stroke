@@ -1,0 +1,4 @@
+This file lists third-party code included in this repository, with its source, license and changes.
+
+None at this time. 2stroke links to libraries installed on the system (ROCm HIP, ICU, libjpeg-turbo, libpng, zlib and the
+C++ runtime) and does not include or redistribute them. A package that bundles any of them must carry its notice.

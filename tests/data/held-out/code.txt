@@ -1,0 +1,52 @@
+// A ring of samples with a running median. The window is small (at most 64), so a sorted copy that is kept up to date costs
+// less than a heap: an insert moves half the window on average, which is two cache lines.
+class MedianWindow {
+ public:
+  explicit MedianWindow(int size) : size_(size) {
+    if (size < 1 || size > kMax) throw std::out_of_range("median window: size must be 1 to 64");
+  }
+
+  // Adds a sample and drops the oldest one when the window is full. A NaN is refused: it has no place in an order.
+  bool add(float x) {
+    if (x != x) return false;
+    if (count_ == size_) erase_sorted(ring_[head_]);
+    ring_[head_] = x;
+    head_ = (head_ + 1) % size_;
+    insert_sorted(x);
+    return true;
+  }
+
+  // The middle of the samples so far; the mean of the two in the middle when their number is even.
+  // Asking before the first sample is a mistake of the caller, not a value.
+  float median() const {
+    assert(count_ > 0);
+    const int mid = count_ / 2;
+    return count_ % 2 ? sorted_[mid] : 0.5f * (sorted_[mid - 1] + sorted_[mid]);
+  }
+
+ private:
+  static constexpr int kMax = 64;
+
+  void insert_sorted(float x) {
+    int i = count_++;
+    while (i > 0 && sorted_[i - 1] > x) {
+      sorted_[i] = sorted_[i - 1];
+      --i;
+    }
+    sorted_[i] = x;
+  }
+
+  // Equal samples cannot be told apart, so it does not matter which of them goes.
+  void erase_sorted(float x) {
+    int i = 0;
+    while (sorted_[i] != x) ++i;
+    --count_;
+    for (; i < count_; ++i) sorted_[i] = sorted_[i + 1];
+  }
+
+  int size_, head_ = 0, count_ = 0;
+  float ring_[kMax] = {}, sorted_[kMax] = {};
+};
+
+# The same check from the shell: the last hundred readings, their median, and a warning when it drifts.
+tail -n 100 readings.log | cut -d' ' -f3 | sort -n | awk '{ v[NR] = $1 } END { m = v[int((NR + 1) / 2)]; if (m > 41.5) print "drift:", m }'

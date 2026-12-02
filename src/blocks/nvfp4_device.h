@@ -1,0 +1,284 @@
+// NVFP4 numbers on the device and the decode kernel. .hip files only.
+//
+// Decode kernel: y[b] = round(residual[b] + S * sum_k (e s) x[b][k]) for up to 4 rows of x in BF16, reading W once. A warp
+// walks one band (16 rows) in T16 order: lane l has row l % 16 and reads the 16-byte chunk 2 i + l / 16 (32 codes), so a
+// step of a warp is 512 contiguous bytes. Arithmetic is FP32 throughout: the codes' block sums, times the block scale
+// (exact values), and S on the finished sum. The warps of a block can split K, and with SwiGLU half of them take the gate
+// bands and half the same bands of up; partial sums meet in LDS.
+#pragma once
+
+#include <climits>
+
+#include "blocks/block_device.h"
+#include "blocks/nvfp4.h"
+
+namespace ts {
+namespace blocks {
+namespace nvfp4_detail {
+
+typedef _Float16 half2 __attribute__((ext_vector_type(2)));
+
+// No load moves down across this, and what needs `q` comes after it.
+TS_DEVICE void issue_before(dev::u32x4& q) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  __asm__ volatile("" : "+v"(q) : : "memory");
+#else
+  (void)q;
+#endif
+}
+
+// Byte j of a code word (elements 2j, 2j + 1) as two FP16 of value E2M1 * 2^-14: exponent and mantissa bits moved up;
+// E2M1 subnormals become FP16 subnormals.
+TS_DEVICE uint32_t e2m1_pair(uint32_t word, int j) {
+  const uint32_t b = word >> (8 * j);
+  return ((b << 9) & 0x0e00u) | ((b << 12) & 0x8000u) | ((b << 21) & 0x0e000000u) | ((b << 24) & 0x80000000u);
+}
+TS_DEVICE float half_lo(uint32_t pair) { return static_cast<float>(__builtin_bit_cast(half2, pair).x); }
+TS_DEVICE float half_hi(uint32_t pair) { return static_cast<float>(__builtin_bit_cast(half2, pair).y); }
+
+// E4M3 byte times 2^14: as FP16 it is the value times 2^-8.
+TS_DEVICE float e4m3_f(uint32_t byte) {
+  return half_lo(((byte & 0x7fu) << 7) | ((byte & 0x80u) << 8)) * 4194304.0f;  // 2^8 and 2^14 for the codes
+}
+
+struct Segments {
+  int end[kMaxScaleSegments];  // rows below end[i] (and not below end[i - 1]) have scale[i]
+  float scale[kMaxScaleSegments];
+};
+
+TS_DEVICE float segment_scale(const Segments& s, int row) {
+  float v = s.scale[kMaxScaleSegments - 1];
+#pragma unroll
+  for (int i = kMaxScaleSegments - 2; i >= 0; --i)
+    if (row < s.end[i]) v = s.scale[i];
+  return v;
+}
+
+constexpr int kThreads = 256;
+constexpr int kWarps = kThreads / TS_WARP_SIZE;
+constexpr int kTargetWarps = 1024;  // keep all SIMDs well-occupied (e.g. 64 CUs / 128 SIMDs on gfx1201)
+
+struct GemvParams {
+  const uint8_t* codes;
+  const uint8_t* scales;
+  const uint8_t* codes_up;
+  const uint8_t* scales_up;
+  int n;
+  int k;
+  const uint16_t* x;
+  int ldx;
+  int nb;
+  void* y;
+  dev::DType y_type;
+  int ldy;
+  const void* residual;
+  int ld_residual;
+  Segments seg;
+  Segments seg_up;
+  int ks_shift;
+  int glu;
+};
+
+// The waves a SIMD the decode kernel is scheduled and limited to, for b rows (TS_NVFP4_WAVES below), an architecture's own. It is
+// chosen by measurement over every shape of the gate (bench_linear.cpp, mode nvfp4-waves), not by one.
+constexpr int nvfp4_waves(int b) {
+#if defined(__gfx1151__)
+  return b == 1 ? 8 : b == 2 ? 9 : 6;
+#else
+  return b == 1 ? 12 : b == 2 ? 9 : 6;
+#endif
+}
+
+// Whether every wave starts its run at another step and goes round, so that the waves of a launch do not walk their runs in step: a
+// matter of how a memory answers (read patterns of bench_linear.cpp, mode memory). On gfx1151, where with the K split of
+// nvfp4_split() it takes 22 to 39 % off every decode shape of Qwen3-8B at 1, 2 and 4 rows (bench_linear.cpp, mode nvfp4-cuts).
+//
+// The order of the sum. The first step of a wave is a function of its band and slice alone, so a row's sum does not depend on the
+// rows beside it. The sum is of the same products in another order. A block sum of 16 products adds them one after the other (16
+// roundings at most), a lane adds its k / (32 ks) block sums in turn (one rounding each; the factor of the block is fused), 1 step
+// joins the two lanes of a row and ks - 1 the slices: no product meets more than 16 + k / (32 ks) + 1 + ks roundings (with the zero
+// each starts from), whatever step comes first. At ks = 4 that is 53 at 4,096 inputs and 117 at 12,288, where one slice meets 146
+// and 402. The worst-case error, that many times 2^-24 of the sum of |products|, is smaller than with one slice or two at every
+// width from 1,024 inputs on.
+constexpr bool nvfp4_turned() {
+#if defined(__gfx1151__)
+  return true;
+#else
+  return false;
+#endif
+}
+// The first of n steps.
+TS_DEVICE int first_step(int band, int kslice, int n) {
+  return static_cast<int>(((static_cast<uint32_t>(band) * 8 + static_cast<uint32_t>(kslice)) * 2654435761u) >> 16) % n;
+}
+
+// What a build may do to the loop besides its sizes (tests/blocks/linear_fixed_nvfp4.hip tries them).
+template <class Shape>
+struct LoopTune {
+  static constexpr int waves(int b) { return nvfp4_waves(b); }
+  static constexpr bool kTurned = nvfp4_turned();
+  TS_DEVICE static void before_loop() {}
+};
+
+// The waves a SIMD the kernel is scheduled for. Without it the compiler decides for the whole kernel from the region that needs
+// the most registers: here it took 12, 9 and 6 for 1, 2 and 4 rows by itself, and 16, 16 and 10 as soon as any one size was a
+// constant. The loop was then the same code ordered for few registers, with its loads and dependent products back to back,
+// 5 to 33 % slower. The numbers say what the loop needs.
+#if defined(__HIP_DEVICE_COMPILE__)
+#define TS_NVFP4_WAVES(n) __attribute__((amdgpu_waves_per_eu(2, n)))
+#else
+#define TS_NVFP4_WAVES(n)
+#endif
+template <int B, class Shape>
+TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) TS_NVFP4_WAVES(LoopTune<Shape>::waves(B)) gemv_kernel(GemvParams p) {
+  TS_SHARED float part[kWarps][16][B];
+  Shape::apply(p);
+  const int lane = static_cast<int>(ts_lane());
+  const int warp = static_cast<int>(ts_warp());
+  const int r = lane & 15, h = lane >> 4;
+  const int ks = 1 << p.ks_shift;
+  const int kslice = warp & (ks - 1);
+  const int unit = warp >> p.ks_shift;            // row warps of this block
+  const int units = kWarps >> p.ks_shift;
+  const int mat = p.glu ? unit & 1 : 0;           // 0 gate or the matrix, 1 up
+  const int outs = p.glu ? units / 2 : units;     // output bands of a block
+  const int band = static_cast<int>(ts_block_x()) * outs + (p.glu ? unit >> 1 : unit);
+  // Bands past the matrix read the last one; their sums are never stored.
+  const int live_band = (band + 1) * 16 <= p.n ? band : p.n / 16 - 1;
+  const uint8_t* cband = (mat ? p.codes_up : p.codes) + static_cast<size_t>(live_band) * 8 * p.k + lane * 16;
+  const uint8_t* sband = (mat ? p.scales_up : p.scales) + static_cast<size_t>(live_band) * p.k + r * 4;
+
+  const int words = p.k / 64;  // a step: one scale word, 64 inputs
+  const int per = (words + ks - 1) >> p.ks_shift;
+  const int beg = kslice * per;
+  const int end = min(words, beg + per);
+  const uint16_t* xrow[B];
+#pragma unroll
+  for (int b = 0; b < B; ++b) xrow[b] = p.x + static_cast<size_t>(b < p.nb ? b : p.nb - 1) * p.ldx + h * 32;
+
+  float acc[B];
+#pragma unroll
+  for (int b = 0; b < B; ++b) acc[b] = 0.0f;
+  constexpr bool kTurned = LoopTune<Shape>::kTurned;
+  const int turn = kTurned && end > beg ? first_step(p.glu ? band * 2 + mat : band, kslice, end - beg) : 0;
+  LoopTune<Shape>::before_loop();
+  const int nsteps = end - beg;
+  if (nsteps > 0) {
+    auto step_idx = [&](int it) {
+      int i = it;
+      if constexpr (kTurned) {
+        i += turn;
+        if (i >= end) i -= nsteps;
+      }
+      return i;
+    };
+    int i_cur = step_idx(beg);
+    dev::u32x4 q_cur = *reinterpret_cast<const dev::u32x4*>(cband + static_cast<size_t>(i_cur) * 512);
+    uint32_t sw_cur = *reinterpret_cast<const uint32_t*>(sband + static_cast<size_t>(i_cur) * 64) >> (16 * h);
+    dev::u32x4 xv_cur[B][4];
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+      const dev::u32x4* xp = reinterpret_cast<const dev::u32x4*>(xrow[b] + static_cast<size_t>(i_cur) * 64);
+#pragma unroll
+      for (int w = 0; w < 4; ++w) xv_cur[b][w] = xp[w];
+    }
+
+    for (int it = beg; it < end; ++it) {
+      dev::u32x4 q_nxt;
+      uint32_t sw_nxt = 0;
+      dev::u32x4 xv_nxt[B][4];
+      const bool has_next = (it + 1) < end;
+      if (has_next) {
+        const int i_nxt = step_idx(it + 1);
+        q_nxt = *reinterpret_cast<const dev::u32x4*>(cband + static_cast<size_t>(i_nxt) * 512);
+        sw_nxt = *reinterpret_cast<const uint32_t*>(sband + static_cast<size_t>(i_nxt) * 64) >> (16 * h);
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+          const dev::u32x4* xp = reinterpret_cast<const dev::u32x4*>(xrow[b] + static_cast<size_t>(i_nxt) * 64);
+#pragma unroll
+          for (int w = 0; w < 4; ++w) xv_nxt[b][w] = xp[w];
+        }
+      }
+      issue_before(q_cur);
+      const float s0 = e4m3_f(sw_cur), s1 = e4m3_f(sw_cur >> 8);
+#pragma unroll
+      for (int blk = 0; blk < 2; ++blk) {
+        float v0[B], v1[B];
+#pragma unroll
+        for (int b = 0; b < B; ++b) v0[b] = v1[b] = 0.0f;
+#pragma unroll
+        for (int w = 2 * blk; w < 2 * blk + 2; ++w) {
+          float e[8];
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const uint32_t pr = e2m1_pair(q_cur[w], j);
+            e[2 * j] = half_lo(pr);
+            e[2 * j + 1] = half_hi(pr);
+          }
+#pragma unroll
+          for (int b = 0; b < B; ++b) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+              v0[b] = fmaf(e[2 * j], __uint_as_float(xv_cur[b][w][j] << 16), v0[b]);
+              v1[b] = fmaf(e[2 * j + 1], __uint_as_float(xv_cur[b][w][j] & 0xffff0000u), v1[b]);
+            }
+          }
+        }
+        const float sc = blk ? s1 : s0;
+#pragma unroll
+        for (int b = 0; b < B; ++b) acc[b] = fmaf(sc, v0[b] + v1[b], acc[b]);
+      }
+      if (has_next) {
+        q_cur = q_nxt;
+        sw_cur = sw_nxt;
+#pragma unroll
+        for (int b = 0; b < B; ++b)
+#pragma unroll
+          for (int w = 0; w < 4; ++w) xv_cur[b][w] = xv_nxt[b][w];
+      }
+    }
+  }
+#pragma unroll
+  for (int b = 0; b < B; ++b) {
+    acc[b] += ts_shfl_xor(acc[b], 16);
+    if (lane < 16) part[warp][lane][b] = acc[b];
+  }
+  ts_barrier();
+
+  if (kslice != 0 || mat != 0 || lane >= 16) return;
+  const int row = band * 16 + lane;
+  if (row >= p.n) return;
+#pragma unroll
+  for (int b = 0; b < B; ++b) {
+    if (b >= p.nb) break;
+    float v = 0.0f;
+    for (int j = 0; j < ks; ++j) v += part[warp + j][lane][b];
+    v *= segment_scale(p.seg, row);
+    if (p.glu) {
+      float u = 0.0f;
+      for (int j = 0; j < ks; ++j) u += part[warp + ks + j][lane][b];
+      v = dev::silu(v) * (u * segment_scale(p.seg_up, row));
+    }
+    if (p.residual) v += dev::load_elem(p.y_type, p.residual, static_cast<size_t>(b) * p.ld_residual + row);
+    dev::store_elem(p.y_type, p.y, static_cast<size_t>(b) * p.ldy + row, v);
+  }
+}
+
+Segments segments_of(const MatrixDesc& m);
+Status plan_gemv(const Nvfp4Args& a, GemvParams* p, int* blocks);
+// Splits a planned call by 2^split.
+inline void split_gemv(int split, GemvParams* p, int* blocks) {
+  p->ks_shift = split;
+  *blocks = backend::div_up(p->n / 16, (kWarps >> split) / (p->glu ? 2 : 1));
+}
+// plan_gemv() with the split of the stream's device.
+Status plan_gemv_on(backend::Stream& s, const Nvfp4Args& a, GemvParams* p, int* blocks);
+
+template <int B, class Shape>
+Status launch_gemv(backend::Stream& s, const GemvParams& p, int blocks) {
+  return TS_LAUNCH((gemv_kernel<B, Shape>), dim3(static_cast<unsigned>(blocks)), dim3(kThreads), 0, s, p);
+}
+
+}  // namespace nvfp4_detail
+}  // namespace blocks
+}  // namespace ts

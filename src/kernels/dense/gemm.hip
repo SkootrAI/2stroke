@@ -1,0 +1,289 @@
+// Prefill GEMM: Y[m][n] = epilogue(sum_k X[m][k] * W[n][k]) with FP16 X, Q8G W, and FP16 WMMA
+// (16x16x16, FP32 accumulation).
+//
+// The int8 weights go into the WMMA as FP16 integers (exact: |q| <= 127), and the group scales
+// are applied to FP32 partial sums at the end of each group: acc += scale[n][g] * sum_{k in g} x q.
+// So the result is the same math as the decode GEMV over w = q * scale, with no FP16 rounding of
+// the weights, and the in-kernel dequantization is two bit operations per weight pair.
+//
+// Tiling: a block of 256 threads (8 warps) computes a 128 (M) x 128 (N) tile of Y, stepping K by 64.
+// The warps form a 2 x 4 grid; each warp owns 64 x 32 of the tile = 4 x 2 WMMA tiles. X (FP16) and
+// W (int8, converted when the B operands are read) go through double-buffered LDS: while the
+// warps multiply tile kt, the global loads for tile kt + 1 are in flight, and after the multiply
+// they are stored into the other buffer (one barrier per K step). Keeping W as int8 in LDS halves
+// its footprint, which is what lets a 64-deep K step (twice the WMMA work per global round trip)
+// fit double-buffered in 64 KB.
+//
+// WMMA operand layouts: see wmma_arch.h.
+#include "backend/device_compat.h"
+#include "kernels/dense/dense.h"
+#include "kernels/dense/dense_device.h"
+#include "kernels/dense/wmma_arch.h"
+
+namespace ts {
+namespace kernels {
+namespace dense {
+namespace {
+
+#if defined(TS_DEVICE_HIP)
+
+constexpr int kThreads = 256;
+constexpr int kBM = 128;
+constexpr int kBN = 128;
+constexpr int kBK = 64;
+constexpr int kXStride = kBK + 8;    // halves per X row in LDS (144 bytes): spreads rows over banks
+constexpr int kWStride = kBK + 16;   // bytes per W row in LDS (80 bytes)
+constexpr int kWarpM = 64;           // warp tile
+constexpr int kWarpN = 32;
+constexpr int kTilesM = kWarpM / 16;
+constexpr int kTilesN = kWarpN / 16;
+static_assert(2 * kBM * kXStride * 2 >= 64 * kBN * 4, "the epilogue reuses the X buffers for 64 x kBN floats");
+
+using wmma::float8_t;
+using wmma::u32x2_t;
+using wmma::u32x4_t;
+using wmma::half16_t;
+using wmma::half8_t;
+
+struct GemmParams {
+  const _Float16* x;
+  int ldx;
+  int m;
+  const int8_t* q;
+  const float* s;
+  int n;
+  int k;
+  int ngroups;
+  int tiles_per_group;  // K tiles per scale group
+  void* y;
+  DType y_type;
+  int ldy;
+  Epilogue ep;
+};
+
+// One thread's share of a K tile: 32 halves of X and 32 int8 of W, both from row t / 2.
+struct Staged {
+  u32x4_t x[4];
+  u32x4_t w[2];
+};
+
+TS_DEVICE Staged load_tile(const GemmParams& p, int m0, int n0, int k0) {
+  const int t = static_cast<int>(ts_thread_x());
+  const int r = t >> 1;
+  const int kk = k0 + (t & 1) * 32;
+  Staged st;
+  const int xm = m0 + r;
+  const u32x4_t zero = u32x4_t{0, 0, 0, 0};
+  const u32x4_t* xsrc = reinterpret_cast<const u32x4_t*>(p.x + static_cast<size_t>(xm < p.m ? xm : 0) * p.ldx + kk);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) st.x[i] = xm < p.m ? xsrc[i] : zero;
+  const int wn = n0 + r;
+  const u32x4_t* wsrc = reinterpret_cast<const u32x4_t*>(p.q + static_cast<size_t>(wn < p.n ? wn : 0) * p.k + kk);
+#pragma unroll
+  for (int i = 0; i < 2; ++i) st.w[i] = wn < p.n ? wsrc[i] : zero;
+  return st;
+}
+
+TS_DEVICE void store_tile(const Staged& st, _Float16* xs, uint8_t* ws) {
+  const int t = static_cast<int>(ts_thread_x());
+  const int r = t >> 1;
+  u32x4_t* xd = reinterpret_cast<u32x4_t*>(xs + r * kXStride + (t & 1) * 32);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) xd[i] = st.x[i];
+  u32x4_t* wd = reinterpret_cast<u32x4_t*>(ws + r * kWStride + (t & 1) * 32);
+#pragma unroll
+  for (int i = 0; i < 2; ++i) wd[i] = st.w[i];
+}
+
+TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) gemm_q8_wmma_kernel(GemmParams p) {
+  TS_SHARED __attribute__((aligned(16))) _Float16 xs[2][kBM * kXStride];
+  TS_SHARED __attribute__((aligned(16))) uint8_t ws[2][kBN * kWStride];
+
+  const int n0 = static_cast<int>(ts_block_x()) * kBN;
+  const int m0 = static_cast<int>(ts_block_y()) * kBM;
+  const int warp = static_cast<int>(ts_warp());
+  const int lane = static_cast<int>(ts_lane());
+  [[maybe_unused]] const int wm = (warp >> 2) * kWarpM;  // 2 x 4 warp grid
+  const int wn = (warp & 3) * kWarpN;
+
+  // part: this group's integer-weight sums; acc: the scaled total.
+  float8_t acc[kTilesM * kTilesN], part[kTilesM * kTilesN];  // [i * kTilesN + j]
+#pragma unroll
+  for (int i = 0; i < kTilesM; ++i)
+#pragma unroll
+    for (int j = 0; j < kTilesN; ++j)
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        acc[i * kTilesN + j][e] = 0.0f;
+        part[i * kTilesN + j][e] = 0.0f;
+      }
+  // Scale rows of this lane's columns (one per 16-wide N tile).
+  const float* srow[kTilesN];
+#pragma unroll
+  for (int j = 0; j < kTilesN; ++j) {
+    const int n = n0 + wn + j * 16 + (lane & 15);
+    srow[j] = n < p.n ? p.s + static_cast<size_t>(n) * p.ngroups : nullptr;
+  }
+  int group = 0, tile_in_group = 0;
+  // Scales of the current group, loaded at its start so the flush at its end does not wait.
+  float cur_sc[kTilesN];
+#pragma unroll
+  for (int j = 0; j < kTilesN; ++j) cur_sc[j] = srow[j] ? srow[j][0] : 0.0f;
+
+  const int ktiles = p.k / kBK;
+  Staged st = load_tile(p, m0, n0, 0);
+  store_tile(st, xs[0], ws[0]);
+  ts_barrier();
+
+  for (int kt = 0; kt < ktiles; ++kt) {
+    const int buf = kt & 1;
+    if (kt + 1 < ktiles) st = load_tile(p, m0, n0, (kt + 1) * kBK);
+    const _Float16* xb = xs[buf];
+    const uint8_t* wb = ws[buf];
+#pragma unroll
+    for (int ks = 0; ks < kBK; ks += 16) {
+#if defined(TS_WMMA_GFX12)
+      const int koff = ks + (lane >> 4) * 8;
+      half8_t a[kTilesM], b[kTilesN];
+#pragma unroll
+      for (int i = 0; i < kTilesM; ++i)
+        a[i] = *reinterpret_cast<const half8_t*>(xb + (wm + i * 16 + (lane & 15)) * kXStride + koff);
+#pragma unroll
+      for (int j = 0; j < kTilesN; ++j) {
+        const u32x2_t q = *reinterpret_cast<const u32x2_t*>(wb + (wn + j * 16 + (lane & 15)) * kWStride + koff);
+        const u32x2_t lo = wmma::int8x4_to_f16(q.x), hi = wmma::int8x4_to_f16(q.y);
+        b[j] = __builtin_bit_cast(half8_t, u32x4_t{lo.x, lo.y, hi.x, hi.y});
+      }
+#pragma unroll
+      for (int i = 0; i < kTilesM; ++i)
+#pragma unroll
+        for (int j = 0; j < kTilesN; ++j) part[i * kTilesN + j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a[i], b[j], part[i * kTilesN + j]);
+#elif defined(TS_WMMA_GFX11)
+      half16_t a[kTilesM], b[kTilesN];
+#pragma unroll
+      for (int i = 0; i < kTilesM; ++i) {
+        const _Float16* src = xb + (wm + i * 16 + (lane & 15)) * kXStride + ks;
+        const half8_t lo = *reinterpret_cast<const half8_t*>(src);
+        const half8_t hi = *reinterpret_cast<const half8_t*>(src + 8);
+        a[i] = __builtin_shufflevector(lo, hi, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+      }
+#pragma unroll
+      for (int j = 0; j < kTilesN; ++j) {
+        const u32x4_t q = *reinterpret_cast<const u32x4_t*>(wb + (wn + j * 16 + (lane & 15)) * kWStride + ks);
+        const u32x2_t c0 = wmma::int8x4_to_f16(q.x), c1 = wmma::int8x4_to_f16(q.y);
+        const u32x2_t c2 = wmma::int8x4_to_f16(q.z), c3 = wmma::int8x4_to_f16(q.w);
+        const wmma::u32x8_t v = {c0.x, c0.y, c1.x, c1.y, c2.x, c2.y, c3.x, c3.y};
+        b[j] = __builtin_bit_cast(half16_t, v);
+      }
+#pragma unroll
+      for (int i = 0; i < kTilesM; ++i)
+#pragma unroll
+        for (int j = 0; j < kTilesN; ++j) part[i * kTilesN + j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[i], b[j], part[i * kTilesN + j]);
+#else
+      (void)xb;
+      (void)wb;
+      (void)lane;
+#endif
+    }
+    if (++tile_in_group == p.tiles_per_group || kt + 1 == ktiles) {
+      // End of a scale group: acc += scale * part.
+#pragma unroll
+      for (int j = 0; j < kTilesN; ++j) {
+#pragma unroll
+        for (int i = 0; i < kTilesM; ++i)
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+            acc[i * kTilesN + j][e] = fmaf(part[i * kTilesN + j][e], cur_sc[j], acc[i * kTilesN + j][e]);
+            part[i * kTilesN + j][e] = 0.0f;
+          }
+      }
+      ++group;
+      tile_in_group = 0;
+      if (group < p.ngroups) {
+#pragma unroll
+        for (int j = 0; j < kTilesN; ++j) cur_sc[j] = srow[j] ? srow[j][group] : 0.0f;
+      }
+    }
+    if (kt + 1 < ktiles) store_tile(st, xs[buf ^ 1], ws[buf ^ 1]);
+    ts_barrier();
+  }
+
+  // Epilogue, in two halves of 64 rows: the warps of that half put their accumulators into LDS
+  // (lane l holds column l % 16 of each 16 x 16 tile), then all threads apply the epilogue and
+  // store rows of consecutive n (coalesced). This also keeps `acc` indexed only by constants.
+  float* out = reinterpret_cast<float*>(&xs[0][0]);  // 64 x 128 floats = 32 KB of the X buffers
+  const int col = lane & 15;
+  for (int half = 0; half < 2; ++half) {
+    if ((warp >> 2) == half) {
+#pragma unroll
+      for (int i = 0; i < kTilesM; ++i)
+#pragma unroll
+        for (int j = 0; j < kTilesN; ++j)
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+#if defined(TS_WMMA_GFX11)
+            const int row = i * 16 + 2 * e + (lane >> 4);
+#else
+            const int row = i * 16 + 8 * (lane >> 4) + e;
+#endif
+            out[row * kBN + wn + j * 16 + col] = acc[i * kTilesN + j][e];
+          }
+    }
+    ts_barrier();
+    for (int idx = static_cast<int>(ts_thread_x()); idx < kWarpM * kBN; idx += kThreads) {
+      const int m = m0 + half * kWarpM + idx / kBN;
+      const int n = n0 + idx % kBN;
+      if (m < p.m && n < p.n) {
+        const float v = dev::epilogue(p.ep, p.y_type, out[idx], 0.0f, static_cast<size_t>(m) * p.ep.ld_aux + n);
+        dev::store_elem(p.y_type, p.y, static_cast<size_t>(m) * p.ldy + n, v);
+      }
+    }
+    ts_barrier();
+  }
+}
+
+#endif  // TS_DEVICE_HIP
+
+}  // namespace
+
+Status gemm_prefill(backend::Stream& stream, const GemmArgs& a) {
+#if defined(TS_DEVICE_HIP)
+  if (a.w.type != WeightType::kQ8) return invalid_argument("gemm_prefill: weights must be q8");
+  TS_RETURN_IF_ERROR(check_q8_shape(a.w.n, a.w.k, a.w.group));
+  if (a.w.k % kBK != 0) return invalid_argument("gemm_prefill: K = %d must be a multiple of %d", a.w.k, kBK);
+  if (a.w.group != 0 && a.w.group < kBK) return invalid_argument("gemm_prefill: group must be >= %d", kBK);
+  if (!a.w.data || !a.w.scales || !a.x || !a.y) return invalid_argument("gemm_prefill: null pointer");
+  if (a.m <= 0) return invalid_argument("gemm_prefill: m = %d must be positive", a.m);
+  if (a.ldx < a.w.k || a.ldx % 8 != 0 || reinterpret_cast<uintptr_t>(a.x) % 16 != 0)
+    return invalid_argument("gemm_prefill: x rows must be 16-byte aligned (ldx %d >= K, multiple of 8)", a.ldx);
+  if (reinterpret_cast<uintptr_t>(a.w.data) % 16 != 0) return invalid_argument("gemm_prefill: w must be 16-byte aligned");
+  if (a.ldy < a.w.n) return invalid_argument("gemm_prefill: ldy %d must be >= N", a.ldy);
+  if (a.ep.glu != GluKind::kNone) return unimplemented("gemm_prefill: GLU epilogues are not supported");
+  if ((a.ep.mul || a.ep.residual) && a.ep.ld_aux < a.w.n) return invalid_argument("gemm_prefill: ld_aux must be >= N");
+
+  GemmParams p{};
+  p.x = static_cast<const _Float16*>(a.x);
+  p.ldx = a.ldx;
+  p.m = a.m;
+  p.q = static_cast<const int8_t*>(a.w.data);
+  p.s = a.w.scales;
+  p.n = a.w.n;
+  p.k = a.w.k;
+  p.ngroups = groups_per_row(a.w.k, a.w.group);
+  p.tiles_per_group = a.w.group == 0 ? a.w.k / kBK : a.w.group / kBK;
+  p.y = a.y;
+  p.y_type = a.y_type;
+  p.ldy = a.ldy;
+  p.ep = a.ep;
+  const dim3 grid((a.w.n + kBN - 1) / kBN, (a.m + kBM - 1) / kBM);
+  return TS_LAUNCH(gemm_q8_wmma_kernel, grid, dim3(kThreads), 0, stream, p);
+#else
+  (void)stream;
+  (void)a;
+  return unimplemented("gemm_prefill: WMMA kernels exist for AMD gfx11/gfx12 only");
+#endif
+}
+
+}  // namespace dense
+}  // namespace kernels
+}  // namespace ts

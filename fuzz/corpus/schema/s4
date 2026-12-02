@@ -1,0 +1,1 @@
+{"anyOf":[{"type":"string","format":"date-time"},{"type":"null"},{"type":"array","prefixItems":[{"const":1},{"type":"boolean"}]}]}
