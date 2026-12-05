@@ -313,7 +313,7 @@ Status WeightFile::open_slice(const std::string& path, uint64_t slice_offset, ui
   if (h.file_bytes != size)
     return fail(invalid_argument("file is %llu bytes, header says %llu (truncated or extended)",
                                  static_cast<unsigned long long>(size), static_cast<unsigned long long>(h.file_bytes)));
-  if (h.dense_mode > 2) return fail(invalid_argument("unknown dense mode %u", h.dense_mode));
+  if (h.dense_mode > 3) return fail(invalid_argument("unknown dense mode %u", h.dense_mode));
   if (h.tensor_count == 0 || h.index_bytes != static_cast<uint64_t>(h.tensor_count) * sizeof(TensorRecord))
     return fail(invalid_argument("index of %llu bytes for %u tensors", static_cast<unsigned long long>(h.index_bytes),
                                  h.tensor_count));

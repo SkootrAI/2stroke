@@ -175,7 +175,13 @@ Status prepare(const GemvArgs& a, const GemvConfig& cfg, GemvParams* pp, int* lp
   if (lpr == 0) {
     // 16 lanes per row when they divide the row evenly (measured a little faster than 32: two
     // rows per load instruction, more rows per warp); else the largest power of two that does.
-    lpr = chunks % 16 == 0 ? 16 : TS_WARP_SIZE;
+    // For tiny-N projections (e.g. GDN in_proj_a/b, N <= 256), use full warp per row so K-split
+    // doubles the block count and saturates more SMs instead of leaving >75% of the GPU idle.
+    if (a.w.n <= 256 && chunks % TS_WARP_SIZE == 0) {
+      lpr = TS_WARP_SIZE;
+    } else {
+      lpr = chunks % 16 == 0 ? 16 : TS_WARP_SIZE;
+    }
     while (lpr > kMinLanesPerRow && chunks % lpr != 0) lpr >>= 1;
   }
   if (lpr < kMinLanesPerRow || lpr > TS_WARP_SIZE || (lpr & (lpr - 1)) != 0)
@@ -215,17 +221,24 @@ Status plan_chunk(const GemvArgs& a, const GemvConfig& cfg, int lpr, int b0, int
   const bool glu = a.ep.glu != GluKind::kNone;
   const int chunks = a.w.k / per_chunk(a.w.type);
   const int bt = batch_template(nb);
-  const int rw = bt <= 1 ? 4 : 2;  // rows_per_slot<bt>()
+#if defined(TWOSTROKE_HAVE_CUDA)
+  const bool wide_k_bf16 = (bt <= 2 && a.w.type == WeightType::kBF16 && !glu && a.w.n <= 256 && a.w.k >= 2048);
+#else
+  const bool wide_k_bf16 = false;
+#endif
+  const int rw = wide_k_bf16 ? 1 : (bt <= 1 ? 4 : 2);  // rows_per_slot<bt>()
   const int outs = glu ? rw / 2 : rw;
   const int rows_per_warp = (TS_WARP_SIZE / lpr) * outs;
 
   int ks = cfg.ksplit;
   if (ks == 0) {
-    // Smallest K split that gives >= kTargetWarps warps, keeping >= 2 chunks per lane per slice.
+    // Smallest K split that gives >= kTargetWarps warps, keeping >= 2 chunks per lane per slice
+    // (or >= 1 chunk per lane for wide_k_bf16 so N=32..256, K=2048 saturates all SMs on Blackwell).
+    const int min_chunks_per_lane = wide_k_bf16 ? 1 : 2;
     ks = 1;
     while (ks < kWarps) {
       const int blocks = (a.w.n + rows_per_warp * (kWarps / ks) - 1) / (rows_per_warp * (kWarps / ks));
-      if (blocks * kWarps >= kTargetWarps || chunks / (ks * 2) < 2 * lpr) break;
+      if (blocks * kWarps >= kTargetWarps || chunks / (ks * 2) < min_chunks_per_lane * lpr) break;
       ks *= 2;
     }
   }
@@ -282,6 +295,7 @@ Status gemv(backend::Stream& stream, const GemvArgs& a, const GemvConfig& cfg) {
       case WeightType::kQ8: st = launch_x<WeightType::kQ8>(stream, a.x_type, p, bt, blocks); break;
       case WeightType::kBF16: st = launch_x<WeightType::kBF16>(stream, a.x_type, p, bt, blocks); break;
       case WeightType::kF32: st = launch_x<WeightType::kF32>(stream, a.x_type, p, bt, blocks); break;
+      case WeightType::kNvfp4: return invalid_argument("gemv: kNvfp4 uses blocks::nvfp4_gemv/nvfp4_gemm");
     }
     TS_RETURN_IF_ERROR(st);
   }

@@ -64,7 +64,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kRowThreads) embed_kernel(EmbedK p) {
 
 // ---- final read + norm --------------------------------------------------------------------------------
 struct FinalK {
-  const uint16_t* roles[kNumRoles];
+  const uint16_t* sources[kMaxDepthSources];
   const float* query;
   const float* norm;
   const int32_t* row_seq;
@@ -80,7 +80,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kRowThreads) final_kernel(FinalK p) {
   float s[kMaxDepthSources][kPerThread];
 #pragma unroll
   for (int j = 0; j < kMaxDepthSources; ++j)
-    dev::load_row_bf16(p.roles[static_cast<int>(kFinalSources[j])] + static_cast<size_t>(t) * kHidden, s[j]);
+    dev::load_row_bf16(p.sources[j] + static_cast<size_t>(t) * kHidden, s[j]);
   float y[1][kPerThread];
   dev::depth_read<1, kMaxDepthSources>(kMaxDepthSources, s, p.query, y, red);
   dev::norm_store_bf16(y[0], p.norm, p.out + static_cast<size_t>(b) * kHidden, red);
@@ -113,7 +113,9 @@ struct ConvK {
   uint16_t* x_out;       // mlp: out
 };
 
-TS_GLOBAL void TS_LAUNCH_BOUNDS(256) branch_conv_kernel(ConvK p) {
+constexpr int kConvTokTile = 32;
+
+TS_GLOBAL void TS_LAUNCH_BOUNDS(256) branch_conv_kernel(ConvK p, int write_hist) {
   const int c = static_cast<int>(ts_global_x());
   const int b = static_cast<int>(ts_block_y());
   if (c >= kHidden) return;
@@ -122,10 +124,20 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) branch_conv_kernel(ConvK p) {
   const int n = p.row_ntok[b];
   const int t0 = p.row_tok0[b];
   const int p0 = p.row_npast[b];
+  const int tz = static_cast<int>(ts_block_z());
+  const int i0 = tz * kConvTokTile;
+  if (i0 >= n) return;
+  const int i1 = write_hist ? n : min(n, i0 + kConvTokTile);
   const float4 taps = *reinterpret_cast<const float4*>(p.taps + static_cast<size_t>(c) * 4);
   const dev::ConvHistory hist = dev::conv_history(p.conv, seq, p.slot, p.offset + c);
-  float z1 = hist.read(p0 - 1), z2 = hist.read(p0 - 2), z3 = hist.read(p0 - 3);
-  for (int i = 0; i < n; ++i) {
+  auto read_lag = [&](int idx) -> float {
+    if (idx >= 0) return dev::bf16_to_float(p.z[static_cast<size_t>(t0 + idx) * kHidden + c]);
+    return hist.read(p0 + idx);
+  };
+  float z1 = read_lag(i0 - 1);
+  float z2 = read_lag(i0 - 2);
+  float z3 = read_lag(i0 - 3);
+  for (int i = i0; i < i1; ++i) {
     const size_t e = static_cast<size_t>(t0 + i) * kHidden + c;
     const uint16_t zb = p.z[e];
     const float z0 = dev::bf16_to_float(zb);
@@ -135,10 +147,27 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) branch_conv_kernel(ConvK p) {
     } else {
       p.x_out[e] = dev::float_to_bf16(dev::add_rn(p.h[e], y));
     }
-    if (i >= n - kConvFrames) hist.write(p0 + i, zb);  // every chunk position the frames hold (rollback)
+    if (write_hist && i >= n - kConvFrames) hist.write(p0 + i, zb);  // every chunk position the frames hold (rollback)
     z3 = z2;
     z2 = z1;
     z1 = z0;
+  }
+}
+
+TS_GLOBAL void TS_LAUNCH_BOUNDS(256) branch_conv_commit_kernel(ConvK p) {
+  const int c = static_cast<int>(ts_global_x());
+  const int b = static_cast<int>(ts_block_y());
+  if (c >= kHidden) return;
+  const int seq = p.row_seq[b];
+  if (seq < 0 || seq >= p.conv.max_seqs) return;
+  const int n = p.row_ntok[b];
+  if (n <= 0) return;
+  const int t0 = p.row_tok0[b];
+  const int p0 = p.row_npast[b];
+  const dev::ConvHistory hist = dev::conv_history(p.conv, seq, p.slot, p.offset + c);
+  const int start = max(0, n - kConvFrames);
+  for (int i = start; i < n; ++i) {
+    hist.write(p0 + i, p.z[static_cast<size_t>(t0 + i) * kHidden + c]);
   }
 }
 
@@ -167,9 +196,10 @@ Status final_output(backend::Stream& stream, const FinalArgs& a) {
   if (!a.w || !a.w->output_query || !a.w->final_norm) return invalid_argument("misc::final_output: weights are null");
   if (!a.buf || !a.out) return invalid_argument("misc::final_output: buffers are null");
   FinalK p{};
-  for (int r = 1; r < kNumRoles; ++r) p.roles[r] = a.buf->role[r];
-  for (int j = 0; j < kMaxDepthSources; ++j)
-    if (!p.roles[static_cast<int>(kFinalSources[j])]) return invalid_argument("misc::final_output: a source role is null");
+  for (int j = 0; j < kMaxDepthSources; ++j) {
+    p.sources[j] = a.buf->role[static_cast<int>(kFinalSources[j])];
+    if (!p.sources[j]) return invalid_argument("misc::final_output: a source role is null");
+  }
   p.query = a.w->output_query;
   p.norm = a.w->final_norm;
   p.row_seq = a.batch->row_seq;
@@ -227,7 +257,12 @@ Status branch_conv(backend::Stream& stream, const VisitCtx& ctx, ConvBranch bran
     if (!p.x_out) return invalid_argument("misc::branch_conv: x_out role is null");
   }
   if (!p.taps) return invalid_argument("misc::branch_conv: conv taps are null");
-  return TS_LAUNCH(branch_conv_kernel, dim3(backend::div_up(kHidden, 256), ctx.batch->rows), dim3(256), 0, stream, p);
+  if (ctx.batch->tokens <= kConvTokTile) {
+    return TS_LAUNCH(branch_conv_kernel, dim3(backend::div_up(kHidden, 256), ctx.batch->rows, 1), dim3(256), 0, stream, p, 1);
+  }
+  const unsigned tz = backend::div_up(ctx.batch->tokens, kConvTokTile);
+  TS_RETURN_IF_ERROR(TS_LAUNCH(branch_conv_kernel, dim3(backend::div_up(kHidden, 256), ctx.batch->rows, tz), dim3(256), 0, stream, p, 0));
+  return TS_LAUNCH(branch_conv_commit_kernel, dim3(backend::div_up(kHidden, 256), ctx.batch->rows), dim3(256), 0, stream, p);
 }
 
 Status reset_sequence(backend::Stream& stream, const ConvStateView& conv, const SeqTable& seqs, int seq) {

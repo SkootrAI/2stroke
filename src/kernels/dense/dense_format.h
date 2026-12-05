@@ -31,6 +31,7 @@ enum class WeightType : int {
   kQ8 = 0,    // int8 + FP32 group scales (the format above)
   kBF16 = 1,  // bfloat16, no scales
   kF32 = 2,   // float32, no scales
+  kNvfp4 = 3, // T16 NVFP4 codes + E4M3 block scales + FP32 global scale (blocks/nvfp4.h)
 };
 
 // Element type of activations (x) and of outputs / auxiliary inputs (y, residual, mul).

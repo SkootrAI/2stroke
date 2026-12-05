@@ -55,6 +55,7 @@ Result<blocks::KvLayout> kv_layout(KvType type, int layers, int heads, int head_
 
 Status check_kv_device(KvType type, const std::string& arch) {
   if (type == KvType::kFp16) return Status::ok();
+  if (arch.rfind("apple_", 0) == 0 || arch.rfind("sm_", 0) == 0) return Status::ok();
   std::string known;
   for (const char* a : kArchs) {
     if (arch == a) return Status::ok();

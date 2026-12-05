@@ -1,3 +1,7 @@
+twostroke_mark_cuda_hip()
+if(TWOSTROKE_ENABLE_CUDA)
+  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/../sampling/sample.hip PROPERTIES LANGUAGE CUDA)
+endif()
 # misc kernels (embedding, depth reads + message gates + norms, branch convs, final read, LM head) and
 # the on-device sampler (src/kernels/sampling), with their tests (tests/misc).
 # Included from the top-level CMakeLists.txt after src/kernels/dense:
@@ -28,12 +32,20 @@ add_dependencies(tests twostroke_tests_misc_host)
 add_test(NAME misc_host COMMAND twostroke_tests_misc_host)
 set_tests_properties(misc_host PROPERTIES LABELS host)
 
-if(TWOSTROKE_ENABLE_HIP)
+if(TWOSTROKE_ENABLE_GPU)
   add_library(twostroke_misc STATIC
     misc.hip
     depth.hip
     ${PROJECT_SOURCE_DIR}/src/kernels/sampling/sample.hip)
-  target_link_libraries(twostroke_misc PUBLIC twostroke_dense twostroke_backend PRIVATE hip::device)
+  target_link_libraries(twostroke_misc PUBLIC twostroke_dense twostroke_backend PRIVATE ${TWOSTROKE_GPU_DEVICE_LIB})
+elseif(TWOSTROKE_ENABLE_METAL)
+  add_library(twostroke_misc STATIC
+    metal_misc.cpp
+    ${PROJECT_SOURCE_DIR}/src/kernels/sampling/metal_sample.cpp)
+  target_link_libraries(twostroke_misc PUBLIC twostroke_dense twostroke_backend)
+endif()
+
+if(TWOSTROKE_ENABLE_GPU)
 
   add_executable(twostroke_tests_misc_gpu
     ${PROJECT_SOURCE_DIR}/tests/test_main.cpp
@@ -59,7 +71,7 @@ if(TWOSTROKE_ENABLE_HIP)
   set_tests_properties(misc_golden PROPERTIES LABELS "gpu;golden")
 endif()
 
-if(TWOSTROKE_ENABLE_HIP)
+if(TWOSTROKE_ENABLE_GPU)
   # Timing at decode shapes (not a ctest): twostroke_bench_misc [filter], under the GPU lock.
   add_executable(twostroke_bench_misc ${PROJECT_SOURCE_DIR}/tests/test_main.cpp ${TS_MISC_TESTS}/bench_misc.cpp)
   target_link_libraries(twostroke_bench_misc PRIVATE twostroke_misc twostroke_misc_ref)

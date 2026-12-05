@@ -13,8 +13,7 @@ namespace ts {
 namespace blocks {
 namespace dev {
 
-// Clang vector types: arrays of them stay in registers (the runtime's uint4 is a struct with unions).
-typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
+using u32x4 = ts_u32x4;
 
 using DType = kernels::dense::DType;
 

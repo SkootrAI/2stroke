@@ -25,9 +25,13 @@ constexpr int kThreads = 256;
 constexpr int kWarps = kThreads / TS_WARP_SIZE;
 constexpr int kMaxBatch = 16;
 constexpr int kMinLanesPerRow = 4;  // so a warp has at most 8 slots (LDS reduction buffer size)
-// Automatic K split: split until the launch has this many warps (~6 per CU on the R9700); more
-// splitting costs LDS reductions and measured slower (bench_dense tune / wtune).
+// Automatic K split: split until the launch has this many warps (~6 per CU on the R9700; higher
+// on CUDA to saturate high-SM GPUs like Blackwell).
+#if defined(TWOSTROKE_HAVE_CUDA)
+constexpr int kTargetWarps = 2048;
+#else
 constexpr int kTargetWarps = 384;
+#endif
 
 struct GemvParams {
   const uint8_t* w;
@@ -161,10 +165,83 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) gemv_kernel(GemvParams p, typename Out
   for (int c = cbeg + sl; c < cend; c += lpr) {
     uint4 wv[RW];
     float sc[RW];
+#if defined(TS_DEVICE_CUDA)
+#pragma unroll
+    for (int r = 0; r < RW; ++r) wv[r] = ts_nt_load(reinterpret_cast<const uint4*>(wrow[r] + static_cast<size_t>(c) * 16));
+#else
 #pragma unroll
     for (int r = 0; r < RW; ++r) wv[r] = *reinterpret_cast<const uint4*>(wrow[r] + static_cast<size_t>(c) * 16);
+#endif
 #pragma unroll
     for (int r = 0; r < RW; ++r) sc[r] = Tr::kScaled ? srow[r][c >> p.gshift] : 1.0f;
+#if defined(TS_DEVICE_CUDA)
+    if constexpr (WT == WeightType::kQ8) {
+      float c_acc[RW][B];
+#pragma unroll
+      for (int r = 0; r < RW; ++r)
+#pragma unroll
+        for (int b = 0; b < B; ++b) c_acc[r][b] = 0.0f;
+#pragma unroll
+      for (int s = 0; s < kSub; ++s) {
+        const size_t k0 = static_cast<size_t>(c) * Tr::kPerChunk + 4 * s;
+        float xv[B][4];
+#pragma unroll
+        for (int b = 0; b < B; ++b) dev::load4<XT>(xrow[b] + k0 * kXBytes, xv[b]);
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+          const uint32_t w4 = word_of(wv[r], s);
+          const float wf0 = static_cast<float>(static_cast<int8_t>(w4 & 0xffu));
+          const float wf1 = static_cast<float>(static_cast<int8_t>((w4 >> 8) & 0xffu));
+          const float wf2 = static_cast<float>(static_cast<int8_t>((w4 >> 16) & 0xffu));
+          const float wf3 = static_cast<float>(static_cast<int8_t>(w4 >> 24));
+#pragma unroll
+          for (int b = 0; b < B; ++b) {
+            c_acc[r][b] = fmaf(wf0, xv[b][0], c_acc[r][b]);
+            c_acc[r][b] = fmaf(wf1, xv[b][1], c_acc[r][b]);
+            c_acc[r][b] = fmaf(wf2, xv[b][2], c_acc[r][b]);
+            c_acc[r][b] = fmaf(wf3, xv[b][3], c_acc[r][b]);
+          }
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < RW; ++r)
+#pragma unroll
+        for (int b = 0; b < B; ++b) acc[r][b] = fmaf(c_acc[r][b], sc[r], acc[r][b]);
+      continue;
+    }
+    if constexpr (WT == WeightType::kBF16 && XT == DType::kBF16) {
+      if (((reinterpret_cast<uintptr_t>(xbase) | (static_cast<uintptr_t>(p.ldx) * 2u)) & 15u) == 0u) {
+        uint4 xv[B];
+#pragma unroll
+        for (int b = 0; b < B; ++b) xv[b] = *reinterpret_cast<const uint4*>(xrow[b] + static_cast<size_t>(c) * 16);
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+          const float w0 = __uint_as_float(wv[r].x << 16);
+          const float w1 = __uint_as_float(wv[r].x & 0xffff0000u);
+          const float w2 = __uint_as_float(wv[r].y << 16);
+          const float w3 = __uint_as_float(wv[r].y & 0xffff0000u);
+          const float w4 = __uint_as_float(wv[r].z << 16);
+          const float w5 = __uint_as_float(wv[r].z & 0xffff0000u);
+          const float w6 = __uint_as_float(wv[r].w << 16);
+          const float w7 = __uint_as_float(wv[r].w & 0xffff0000u);
+#pragma unroll
+          for (int b = 0; b < B; ++b) {
+            float a = acc[r][b];
+            a = fmaf(w0, __uint_as_float(xv[b].x << 16), a);
+            a = fmaf(w1, __uint_as_float(xv[b].x & 0xffff0000u), a);
+            a = fmaf(w2, __uint_as_float(xv[b].y << 16), a);
+            a = fmaf(w3, __uint_as_float(xv[b].y & 0xffff0000u), a);
+            a = fmaf(w4, __uint_as_float(xv[b].z << 16), a);
+            a = fmaf(w5, __uint_as_float(xv[b].z & 0xffff0000u), a);
+            a = fmaf(w6, __uint_as_float(xv[b].w << 16), a);
+            a = fmaf(w7, __uint_as_float(xv[b].w & 0xffff0000u), a);
+            acc[r][b] = a;
+          }
+        }
+        continue;
+      }
+    }
+#endif
 #pragma unroll
     for (int s = 0; s < kSub; ++s) {
       const size_t k0 = static_cast<size_t>(c) * Tr::kPerChunk + 4 * s;
@@ -266,6 +343,13 @@ Status plan_scalar(const GemvArgs& a, const GemvConfig& cfg, ScalarPlan* out);
 
 template <WeightType WT, DType XT, int B, class Out>
 Status launch_scalar_typed(backend::Stream& stream, const GemvParams& p, const typename Out::Args& oa, int blocks) {
+#if defined(TWOSTROKE_HAVE_CUDA)
+  if constexpr (WT == WeightType::kBF16 && B <= 2) {
+    if (!p.glu && p.n <= 256 && p.k >= 2048) {
+      return TS_LAUNCH((gemv_kernel<WT, XT, B, 1, Out>), dim3(blocks), dim3(kThreads), 0, stream, p, oa);
+    }
+  }
+#endif
   return TS_LAUNCH((gemv_kernel<WT, XT, B, rows_per_slot<B>(), Out>), dim3(blocks), dim3(kThreads), 0, stream, p, oa);
 }
 

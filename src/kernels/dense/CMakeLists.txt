@@ -1,3 +1,4 @@
+twostroke_mark_cuda_hip()
 # Dense matrix kernels (decode GEMV / skinny GEMM, prefill WMMA GEMM) and the Q8G weight format.
 # Included from the top-level CMakeLists.txt after the core, backend and kernels targets.
 
@@ -22,9 +23,15 @@ add_dependencies(tests twostroke_tests_dense_host)
 add_test(NAME dense_host COMMAND twostroke_tests_dense_host)
 set_tests_properties(dense_host PROPERTIES LABELS host)
 
-if(TWOSTROKE_ENABLE_HIP)
+if(TWOSTROKE_ENABLE_GPU)
   add_library(twostroke_dense STATIC gemv.hip gemv_wmma.hip gemm.hip dense_util.hip)
-  target_link_libraries(twostroke_dense PUBLIC twostroke_dense_host twostroke_backend hip::device)
+  target_link_libraries(twostroke_dense PUBLIC twostroke_dense_host twostroke_backend ${TWOSTROKE_GPU_DEVICE_LIB})
+elseif(TWOSTROKE_ENABLE_METAL)
+  add_library(twostroke_dense STATIC metal_dense.cpp)
+  target_link_libraries(twostroke_dense PUBLIC twostroke_dense_host twostroke_backend)
+endif()
+
+if(TWOSTROKE_ENABLE_GPU)
 
   add_executable(twostroke_tests_dense_gpu
     ${PROJECT_SOURCE_DIR}/tests/test_main.cpp

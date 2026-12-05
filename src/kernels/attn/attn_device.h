@@ -27,13 +27,13 @@ namespace dev {
 
 using namespace ::ts::model;
 
-typedef _Float16 half2_t __attribute__((ext_vector_type(2)));
-typedef _Float16 half8_t __attribute__((ext_vector_type(8)));
-typedef _Float16 half16_t __attribute__((ext_vector_type(16)));
-typedef float float8_t __attribute__((ext_vector_type(8)));
-typedef uint32_t u32x2_t __attribute__((ext_vector_type(2)));
-typedef uint32_t u32x4_t __attribute__((ext_vector_type(4)));
-typedef uint32_t u32x8_t __attribute__((ext_vector_type(8)));
+using half2_t = ts_half2_v;
+using half8_t = ts_half8;
+using half16_t = ts_half16;
+using float8_t = ts_float8;
+using u32x2_t = ts_u32x2;
+using u32x4_t = ts_u32x4;
+using u32x8_t = ts_u32x8;
 
 TS_DEVICE float bf(float x) { return round_bf16(x); }
 TS_DEVICE float bf16f(uint16_t b) { return __uint_as_float(static_cast<uint32_t>(b) << 16); }
@@ -54,7 +54,7 @@ TS_DEVICE float log_tau(int p) {
 TS_DEVICE u32x2_t e4m3x4_to_f16(uint32_t w) {
   const uint32_t lo = ((w & 0x7fu) << 7) | ((w & 0x80u) << 8) | ((w & 0x7f00u) << 15) | ((w & 0x8000u) << 16);
   const uint32_t hi = ((w & 0x7f0000u) >> 9) | ((w & 0x800000u) >> 8) | ((w & 0x7f000000u) >> 1) | (w & 0x80000000u);
-  const half2_t s = {static_cast<_Float16>(256.0f), static_cast<_Float16>(256.0f)};
+  const half2_t s = {static_cast<ts_f16>(256.0f), static_cast<ts_f16>(256.0f)};
   const half2_t a = __builtin_bit_cast(half2_t, lo) * s;
   const half2_t b = __builtin_bit_cast(half2_t, hi) * s;
   return u32x2_t{__builtin_bit_cast(uint32_t, a), __builtin_bit_cast(uint32_t, b)};
@@ -178,8 +178,8 @@ TS_DEVICE half8_t decode_8_from_slot(const uint8_t* slot_ptr, int eight) {
     for (int i = 0; i < 4; ++i) {
       const int v0 = static_cast<int>(raw.x << (24 - 8 * i)) >> 24;
       const int v1 = static_cast<int>(raw.y << (24 - 8 * i)) >> 24;
-      h[i] = static_cast<_Float16>(static_cast<float>(v0) * sc);
-      h[i + 4] = static_cast<_Float16>(static_cast<float>(v1) * sc);
+      h[i] = static_cast<ts_f16>(static_cast<float>(v0) * sc);
+      h[i + 4] = static_cast<ts_f16>(static_cast<float>(v1) * sc);
     }
     return h;
   } else if constexpr (F == SlotFmt::kInt4) {
@@ -189,7 +189,7 @@ TS_DEVICE half8_t decode_8_from_slot(const uint8_t* slot_ptr, int eight) {
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
       const int q = static_cast<int>(word << (28 - 4 * i)) >> 28;
-      h[i] = static_cast<_Float16>(static_cast<float>(q) * sc);
+      h[i] = static_cast<ts_f16>(static_cast<float>(q) * sc);
     }
     return h;
   } else {  // kNvfp4
@@ -200,7 +200,7 @@ TS_DEVICE half8_t decode_8_from_slot(const uint8_t* slot_ptr, int eight) {
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
       const uint32_t c = (word >> (4 * i)) & 15u;
-      h[i] = static_cast<_Float16>(kv_e2m1_decode(c) * sc);
+      h[i] = static_cast<ts_f16>(kv_e2m1_decode(c) * sc);
     }
     return h;
   }
@@ -306,6 +306,8 @@ TS_DEVICE int d_row(int i, int lane) { return 8 * (lane >> 4) + i; }
 TS_DEVICE int op_k0(int lane) { return 8 * (lane >> 4); }
 #if defined(TS_ATTN_GFX12)
 TS_DEVICE float8_t wmma(op_t a, op_t b, float8_t c) { return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c); }
+#elif defined(TS_DEVICE_CUDA)
+TS_DEVICE float8_t wmma(op_t a, op_t b, float8_t c) { return ts_wmma_f16_16x16x16(a, b, c); }
 #else
 TS_DEVICE float8_t wmma(op_t, op_t, float8_t c) { return c; }  // host pass only
 #endif

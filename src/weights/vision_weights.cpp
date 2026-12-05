@@ -70,7 +70,7 @@ Result<VisionTensors> bind_vision_tensors(const WeightFile& f) {
   return v;
 }
 
-#if defined(TWOSTROKE_HAVE_HIP)
+#if defined(TWOSTROKE_HAVE_GPU)
 Result<backend::Buffer> upload_vision(backend::Device& device, const WeightFile& file, const VisionTensors& v,
                                       size_t piece_bytes, double* seconds) {
   Timer timer;

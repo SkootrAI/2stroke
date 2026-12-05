@@ -28,6 +28,7 @@ const char* weight_type_name(WeightType t) {
     case WeightType::kQ8: return "q8";
     case WeightType::kBF16: return "bf16";
     case WeightType::kF32: return "f32";
+    case WeightType::kNvfp4: return "nvfp4";
   }
   return "?";
 }

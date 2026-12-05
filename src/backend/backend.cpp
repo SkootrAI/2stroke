@@ -4,6 +4,10 @@
 
 #if defined(TWOSTROKE_HAVE_HIP)
 #include "backend/hip/hip_backend.h"
+#elif defined(TWOSTROKE_HAVE_CUDA)
+#include "backend/cuda/cuda_backend.h"
+#elif defined(TWOSTROKE_HAVE_METAL)
+#include "backend/metal/metal_backend.h"
 #endif
 
 namespace ts {
@@ -60,8 +64,12 @@ void Buffer::reset() {
 Result<std::unique_ptr<Backend>> create_default_backend() {
 #if defined(TWOSTROKE_HAVE_HIP)
   return hip::create_hip_backend();
+#elif defined(TWOSTROKE_HAVE_CUDA)
+  return cuda::create_cuda_backend();
+#elif defined(TWOSTROKE_HAVE_METAL)
+  return metal::create_metal_backend();
 #else
-  return unavailable("this build has no GPU backend (configured with TWOSTROKE_ENABLE_HIP=OFF)");
+  return unavailable("this build has no GPU backend (configured with HIP=OFF, CUDA=OFF, METAL=OFF)");
 #endif
 }
 

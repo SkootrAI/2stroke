@@ -24,7 +24,7 @@ target_link_libraries(twostroke_tests_attn_kv_check PRIVATE twostroke_attn_decod
 target_compile_options(twostroke_tests_attn_kv_check PRIVATE -ffp-contract=off)
 add_dependencies(tests twostroke_tests_attn_kv_check)
 
-if(TWOSTROKE_ENABLE_HIP)
+if(TWOSTROKE_ENABLE_GPU)
   # The attention kernels of the compressed formats. The tests' library has FP16 through the policy too; a program links one of them.
   foreach(f policy_fp16 fp16_int8 int8_pair fp16_int4s fp16_nvfp4s int4 nvfp4 turbo4)
     set(kernels)
@@ -40,13 +40,13 @@ if(TWOSTROKE_ENABLE_HIP)
     endif()
   endforeach()
   add_library(twostroke_blocks_attn_kv_kernels STATIC ${TS_KV_KERNELS})
-  target_link_libraries(twostroke_blocks_attn_kv_kernels PUBLIC twostroke_blocks_attn_host PRIVATE hip::device)
+  target_link_libraries(twostroke_blocks_attn_kv_kernels PUBLIC twostroke_blocks_attn_host PRIVATE ${TWOSTROKE_GPU_DEVICE_LIB})
   add_library(twostroke_blocks_attn_kv STATIC ${PROJECT_SOURCE_DIR}/src/blocks/attn_kv_launch.cpp)
   target_link_libraries(twostroke_blocks_attn_kv PUBLIC twostroke_blocks_attn_kv_kernels twostroke_blocks_attn twostroke_blocks_attn_prefill)
   add_library(twostroke_blocks_attn_kv_test STATIC ${PROJECT_SOURCE_DIR}/src/blocks/attn_kv_launch.cpp ${TS_KV_POLICY_KERNELS})
   target_compile_definitions(twostroke_blocks_attn_kv_test PRIVATE TS_KV_WITH_POLICY=1)
   target_link_libraries(twostroke_blocks_attn_kv_test PUBLIC twostroke_blocks_attn_kv_kernels twostroke_blocks_attn twostroke_blocks_attn_prefill
-                        PRIVATE hip::device)
+                        PRIVATE ${TWOSTROKE_GPU_DEVICE_LIB})
 
   # Writes records to $TWOSTROKE_ATTN_REC; twostroke_tests_attn_kv_check reads them without a device. Not a ctest.
   add_executable(twostroke_tests_attn_kv_gpu ${PROJECT_SOURCE_DIR}/tests/test_main.cpp ${TS_BLOCKS_TESTS}/test_attn_kv.cpp)
@@ -67,6 +67,9 @@ if(TWOSTROKE_ENABLE_HIP)
                           twostroke_attn_decode_kernels twostroke_attn_decode_ref twostroke_digest)
     add_dependencies(tests ${t})
   endforeach()
+elseif(TWOSTROKE_ENABLE_METAL)
+  add_library(twostroke_blocks_attn_kv STATIC ${PROJECT_SOURCE_DIR}/src/blocks/metal/metal_attn_gdn.cpp)
+  target_link_libraries(twostroke_blocks_attn_kv PUBLIC twostroke_blocks_attn_host twostroke_backend)
 endif()
 
 # Quality on the CPU reference; SKIPs without TWOSTROKE_QWEN3_MODEL_DIR and TWOSTROKE_QWEN3_GOLDEN_DIR. Compiled like the

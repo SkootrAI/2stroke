@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 
 #include "core/status.h"
 #include "blocks/inkling2/layout.h"
@@ -52,9 +53,11 @@ Status check_config(const ModelConfig& cfg);
 // needs is looked up by name and its dtype, layout and shape are checked. Only the text group is
 // used, so base may hold just [0, text_bytes). Fails for F16 dense files: the dense kernels have
 // no F16 weight type (kernels/dense/dense_format.h WeightType); their tensors stay readable by name.
-Status bind_model_weights(const WeightFile& file, const void* base, model::ModelWeights* out);
+Status bind_model_weights(const WeightFile& file, const void* base, model::ModelWeights* out,
+                          const std::unordered_map<std::string, float>* host_scalars = nullptr);
 Status bind_model_weights(const ModelConfig& cfg, DenseMode dense_mode, uint32_t q8_group,
-                          const std::vector<TensorInfo>& tensors, const void* base, model::ModelWeights* out);
+                          const std::vector<TensorInfo>& tensors, const void* base, model::ModelWeights* out,
+                          const std::unordered_map<std::string, float>* host_scalars = nullptr);
 
 }  // namespace weights
 }  // namespace ts

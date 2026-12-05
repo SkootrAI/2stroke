@@ -30,13 +30,13 @@ namespace kernels {
 namespace moe {
 namespace dev {
 
-typedef _Float16 half2_t __attribute__((ext_vector_type(2)));
-typedef _Float16 half8_t __attribute__((ext_vector_type(8)));
-typedef _Float16 half16_t __attribute__((ext_vector_type(16)));
-typedef float float8_t __attribute__((ext_vector_type(8)));
-typedef uint32_t u32x2_t __attribute__((ext_vector_type(2)));
-typedef uint32_t u32x4_t __attribute__((ext_vector_type(4)));
-typedef uint32_t u32x8_t __attribute__((ext_vector_type(8)));
+using half2_t = ts_half2_v;
+using half8_t = ts_half8;
+using half16_t = ts_half16;
+using float8_t = ts_float8;
+using u32x2_t = ts_u32x2;
+using u32x4_t = ts_u32x4;
+using u32x8_t = ts_u32x8;
 
 TS_DEVICE float bf16_to_float(uint32_t b16) { return __uint_as_float(b16 << 16); }
 // Round to nearest even (NaN stays NaN), same as the host float_to_bf16_bits().
@@ -69,12 +69,16 @@ TS_DEVICE float ue8m0(uint32_t s) { return __uint_as_float((s & 0xffu) << 23); }
 // a * b rounded to f32 on its own: the empty asm keeps the compiler from fusing it into a following add.
 TS_DEVICE float mul_rn(float a, float b) {
   float p = a * b;
+#if defined(__HIP_DEVICE_COMPILE__)
   asm volatile("" : "+v"(p));
+#elif defined(__CUDA_ARCH__)
+  asm volatile("" : "+f"(p));
+#endif
   return p;
 }
 
 TS_DEVICE float dot2(uint32_t a, uint32_t b, float c) {
-  return __builtin_amdgcn_fdot2(__builtin_bit_cast(half2_t, a), __builtin_bit_cast(half2_t, b), c, false);
+  return ts_fdot2(ts_bit_cast<half2_t>(a), ts_bit_cast<half2_t>(b), c);
 }
 
 // Position of element k inside its pair-order group.

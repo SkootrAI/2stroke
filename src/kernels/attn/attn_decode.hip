@@ -40,7 +40,7 @@ TS_DEVICE void load_key_half(const uint8_t* kslot, int hf, half8_t kh[8]) {
   for (int j = 0; j < 8; ++j) kh[j] = decode_8_from_slot<D, false>(kslot, hf * 8 + j);
 }
 // The 3 raw dots of one key half against the 3 queries (lane-local partial sums).
-TS_DEVICE void dot_key_half(const half8_t kh[8], const _Float16 (*q)[kHeadDim], int hf, float acc[3]) {
+TS_DEVICE void dot_key_half(const half8_t kh[8], const ts_f16 (*q)[kHeadDim], int hf, float acc[3]) {
 #pragma unroll
   for (int j = 0; j < 8; ++j) {
 #pragma unroll
@@ -49,8 +49,8 @@ TS_DEVICE void dot_key_half(const half8_t kh[8], const _Float16 (*q)[kHeadDim], 
       __builtin_memcpy(&qh, &q[h][hf * 64 + j * 8], 16);
 #pragma unroll
       for (int e = 0; e < 4; ++e)
-        acc[h] = __builtin_amdgcn_fdot2(half2_t{qh[2 * e], qh[2 * e + 1]}, half2_t{kh[j][2 * e], kh[j][2 * e + 1]},
-                                        acc[h], false);
+        acc[h] = ts_fdot2(half2_t{qh[2 * e], qh[2 * e + 1]}, half2_t{kh[j][2 * e], kh[j][2 * e + 1]},
+                          acc[h]);
     }
   }
 }
@@ -108,7 +108,7 @@ template <KvDType D>
 TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) decode_kernel(Params p) {
   __shared__ float wo_lds[kWarps][3][kHeadDim];  // per-wave value sums
   __shared__ float wm_lds[kWarps][3], wl_lds[kWarps][3];
-  __shared__ __attribute__((aligned(16))) _Float16 q_lds[3][kHeadDim];  // clipped queries
+  __shared__ __attribute__((aligned(16))) ts_f16 q_lds[3][kHeadDim];  // clipped queries
   __shared__ __attribute__((aligned(16))) uint8_t knew_slot[256];       // encoded new key slot
   __shared__ __attribute__((aligned(16))) uint8_t vnew_slot[256];       // encoded new value slot
   __shared__ float rel_lds[3][kRelDim];
@@ -228,7 +228,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) decode_kernel(Params p) {
     float q = bf(u0 * fminf(kQkClip / (sqrtf(qs) + kClipEps), 1.0f));
     if (p.global) q = bf(q * tau);
     if constexpr (D == KvDType::kTurbo4) q = fwht32_lane(q, ci);
-    q_lds[tid >> 7][ci] = static_cast<_Float16>(q);
+    q_lds[tid >> 7][ci] = static_cast<ts_f16>(q);
   }
   ts_barrier();
   if (last) {
@@ -442,7 +442,7 @@ template <KvDType D>
 TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) verify_attend_kernel(Params p) {
   __shared__ float wo_lds[kWarps][3][kHeadDim];
   __shared__ float wm_lds[kWarps][3], wl_lds[kWarps][3];
-  __shared__ __attribute__((aligned(16))) _Float16 q_lds[3][kHeadDim];
+  __shared__ __attribute__((aligned(16))) ts_f16 q_lds[3][kHeadDim];
   __shared__ float rel_lds[3][kRelDim];
   __shared__ float sink_lds[3];
   __shared__ int blk_id[kMaxBlocks];
@@ -481,7 +481,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) verify_attend_kernel(Params p) {
   }
   if (tid < 3 * kHeadDim) {
     const int hl = tid >> 7, ci = tid & 127;
-    q_lds[hl][ci] = static_cast<_Float16>(bf16f(row[kProjQ + (3 * g + hl) * kHeadDim + ci]));
+    q_lds[hl][ci] = static_cast<ts_f16>(bf16f(row[kProjQ + (3 * g + hl) * kHeadDim + ci]));
   }
   if (tid < 3 * kRelDim) {
     const int hl = tid >> 4, ri = tid & 15;

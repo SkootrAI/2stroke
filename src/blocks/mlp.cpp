@@ -28,6 +28,7 @@ Status swiglu(backend::Stream& s, const SwigluArgs& a) {
     v.tokens = a.tokens;
     v.y = a.y;
     v.ldy = a.ldy;
+    v.next_w = a.next_down;
     const bool few = a.path == LinearPath::kGemv ||
                      (a.path == LinearPath::kAuto && a.tokens <= nvfp4_auto_gemv_max(device_arch(s)));
     return few ? nvfp4_gemv(s, v) : nvfp4_gemm(s, v);

@@ -58,7 +58,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(64)
 TS_GLOBAL void empty_kernel() {}
 
 TS_GLOBAL void stamp_kernel(uint64_t* dst) {
-  if (threadIdx.x == 0) *dst = wall_clock64();
+  if (threadIdx.x == 0) *dst = ts_wall_clock64();
 }
 
 }  // namespace
@@ -97,10 +97,14 @@ Status stamp(backend::Stream& s, uint64_t* dst) {
 }
 
 double wall_clock_hz() {
+#if defined(TS_DEVICE_CUDA)
+  return 1e9;  // %globaltimer is 1 GHz (nanoseconds)
+#else
   int dev = 0, khz = 0;
   if (hipGetDevice(&dev) != hipSuccess) return 1e8;
   if (hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev) != hipSuccess || khz <= 0) return 1e8;
   return static_cast<double>(khz) * 1e3;
+#endif
 }
 
 }  // namespace kern

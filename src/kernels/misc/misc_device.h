@@ -259,13 +259,13 @@ TS_DEVICE void set_error(const model::SeqTable& seqs, int seq, uint32_t bits) {
 
 // ---- cross-workgroup tickets and flags (agent scope) -----------------------------------------------
 TS_DEVICE uint32_t atomic_add_acq_rel(uint32_t* p, uint32_t v) {
-  return __hip_atomic_fetch_add(p, v, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+  return ts_atomic_fetch_add_acq_rel(p, v);
 }
 TS_DEVICE uint32_t atomic_load_acquire(const uint32_t* p) {
-  return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+  return ts_atomic_load_acquire(p);
 }
 TS_DEVICE void atomic_store_release(uint32_t* p, uint32_t v) {
-  __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+  ts_atomic_store_release(p, v);
 }
 // Spin (one thread) until *p >= target. The poll is a relaxed device-coherent load and one acquire fence
 // follows the last poll: an acquire load per poll would invalidate the CU's caches on every iteration and
@@ -273,10 +273,10 @@ TS_DEVICE void atomic_store_release(uint32_t* p, uint32_t v) {
 // after ~2^24 polls (far beyond any real wait) so that a broken schedule cannot hang the device.
 TS_DEVICE void wait_at_least(const uint32_t* p, uint32_t target) {
   for (uint32_t i = 0; i < (1u << 24); ++i) {
-    if (__hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) >= target) break;
-    __builtin_amdgcn_s_sleep(2);
+    if (ts_atomic_load_relaxed(p) >= target) break;
+    ts_sleep_short();
   }
-  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+  ts_fence_agent_acquire();
 }
 
 }  // namespace dev

@@ -76,6 +76,7 @@ enum class DenseMode : uint32_t {
   kQ8 = 0,    // Q8G int8 + FP32 group scales: tensors "<name>.q" and "<name>.s" (production)
   kBF16 = 1,  // the checkpoint's BF16 values unchanged: "<name>.w" (exact; parity work)
   kF16 = 2,   // FP16 conversion of the BF16 values: "<name>.w" (not exact for |w| < 6.1e-5)
+  kNvfp4 = 3, // T16 NVFP4 dense projections (.codes/.scales/.gscale); lm_head stays Q8
 };
 const char* dense_mode_name(DenseMode m);
 

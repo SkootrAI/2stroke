@@ -158,9 +158,9 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) gemm_kernel(typename Src::P p) {
     for (int ks = 0; ks < KB; ks += 16) {
       tile::Operand a[kTilesM], b[kTilesN];
 #pragma unroll
-      for (int i = 0; i < kTilesM; ++i) a[i] = tile::load(xb + (wm + i * 16 + (lane & 15)) * kStride + ks, lane);
+      for (int i = 0; i < kTilesM; ++i) a[i] = tile::load_a(xb + (wm + i * 16) * kStride + ks, kStride, lane);
 #pragma unroll
-      for (int j = 0; j < kTilesN; ++j) b[j] = tile::load(wb + (wn + j * 16 + (lane & 15)) * kStride + ks, lane);
+      for (int j = 0; j < kTilesN; ++j) b[j] = tile::load_b(wb + (wn + j * 16) * kStride + ks, kStride, lane);
 #pragma unroll
       for (int i = 0; i < kTilesM; ++i)
 #pragma unroll
@@ -193,7 +193,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) gemm_kernel(typename Src::P p) {
         for (int j = 0; j < kTilesN; ++j)
 #pragma unroll
           for (int e = 0; e < 8; ++e)
-            out[(i * 16 + tile::result_row(lane, e)) * kBN + wn + j * 16 + (lane & 15)] = total[i * kTilesN + j][e];
+            out[(i * 16 + tile::result_row(lane, e)) * kBN + wn + j * 16 + tile::result_col(lane, e)] = total[i * kTilesN + j][e];
     }
     ts_barrier();
     for (int idx = t; idx < kWarpM * nout; idx += kThreads) {

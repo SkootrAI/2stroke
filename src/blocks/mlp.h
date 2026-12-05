@@ -19,6 +19,8 @@ struct SwigluArgs {
   uint16_t* y = nullptr;        // [tokens][ldy] BF16
   int ldy = 0;                  // >= gate.n
   LinearPath path = LinearPath::kAuto;
+  // Optional hint: immediately-following down_proj (allows skipping BF16 y write and prefetch-detiling down weights).
+  const MatrixDesc* next_down = nullptr;
 };
 
 Status swiglu(backend::Stream& stream, const SwigluArgs& args);

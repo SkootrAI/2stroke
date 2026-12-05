@@ -1,3 +1,4 @@
+twostroke_mark_cuda_hip()
 # MoE kernels (router + dispatch, NVFP4 / MXFP8 experts in the T16 layout, weighted sum, mlp_sconv) and
 # their host-side format code and CPU references. Included from the top-level CMakeLists.txt after the
 # core, backend, kernels and dense targets.
@@ -24,9 +25,15 @@ add_dependencies(tests twostroke_tests_moe_host)
 add_test(NAME moe_host COMMAND twostroke_tests_moe_host)
 set_tests_properties(moe_host PROPERTIES LABELS host)
 
-if(TWOSTROKE_ENABLE_HIP)
+if(TWOSTROKE_ENABLE_GPU)
   add_library(twostroke_moe STATIC route.hip experts_decode.hip experts_prefill.hip combine.hip moe_util.hip moe_visit.cpp)
-  target_link_libraries(twostroke_moe PUBLIC twostroke_moe_host twostroke_backend hip::device)
+  target_link_libraries(twostroke_moe PUBLIC twostroke_moe_host twostroke_backend ${TWOSTROKE_GPU_DEVICE_LIB})
+elseif(TWOSTROKE_ENABLE_METAL)
+  add_library(twostroke_moe STATIC metal_moe.cpp moe_visit.cpp)
+  target_link_libraries(twostroke_moe PUBLIC twostroke_moe_host twostroke_backend)
+endif()
+
+if(TWOSTROKE_ENABLE_GPU)
 
   # The GPU tests also check against the independent CPU reference forward (src/ref) on real weights
   # when the model directory is present; they SKIP otherwise.

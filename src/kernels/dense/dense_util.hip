@@ -55,7 +55,11 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kBlock) dequant_f16_kernel(const int8_t* q, cons
     float w = static_cast<float>(q[i]) * s;
     // Keep the float rounding: otherwise the compiler may fuse the multiply and the conversion
     // into one mixed-precision instruction that rounds the exact product to half once.
+#if defined(__HIP_DEVICE_COMPILE__)
     asm volatile("" : "+v"(w));
+#elif defined(__CUDA_ARCH__)
+    asm volatile("" : "+f"(w));
+#endif
     dst[i] = static_cast<uint16_t>(dev::float_to_half(w));
   }
 }

@@ -22,13 +22,17 @@ if(TARGET twostroke_text)
   set_tests_properties(serve PROPERTIES LABELS host)
 
   # Unified 2stroke CLI (build/2stroke): interactive menu, serve, chat, pull, catalog, pack, models.
-  if(TWOSTROKE_ENABLE_HIP)
+  if(TWOSTROKE_ENABLE_GPU OR TWOSTROKE_ENABLE_METAL)
     add_executable(2stroke
       ${PROJECT_SOURCE_DIR}/src/cli/main.cpp
       ${PROJECT_SOURCE_DIR}/src/cli/folder_main.cpp)
     target_compile_definitions(2stroke PRIVATE TWOSTROKE_WITH_SERVE=1)
     target_include_directories(2stroke PRIVATE ${PROJECT_SOURCE_DIR}/src/cli)
-    target_link_libraries(2stroke PRIVATE twostroke_serve_folder twostroke_family_builtin twostroke_server twostroke_text twostroke_weights twostroke_vision)
+    if(TWOSTROKE_ENABLE_GPU)
+      target_link_libraries(2stroke PRIVATE twostroke_serve_folder twostroke_family_builtin twostroke_server twostroke_text twostroke_weights twostroke_vision)
+    else()
+      target_link_libraries(2stroke PRIVATE twostroke_serve_folder twostroke_family_builtin twostroke_server twostroke_text twostroke_weights twostroke_vision_image)
+    endif()
     set_target_properties(2stroke PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
     install(TARGETS 2stroke RUNTIME DESTINATION bin)
   endif()

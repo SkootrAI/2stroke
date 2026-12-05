@@ -2,6 +2,7 @@
 
 #include "blocks/decode_copies.h"
 #include "blocks/fp8.h"
+#include "blocks/gdn.h"
 #include "blocks/gemm_bf16.h"
 #include "blocks/nvfp4.h"
 
@@ -77,19 +78,30 @@ Status linear(backend::Stream& s, const LinearArgs& a) {
     const bool decode = a.path == LinearPath::kGemv || (a.path == LinearPath::kAuto && a.tokens <= decode_auto_tokens(device_arch(s)));
     return decode ? fp8_gemv(s, f) : fp8_gemm(s, f);
   }
-  if (use_gemv(device_arch(s), a.path, a.tokens)) {
-    GemvArgs g;
-    g.w = bf16_weights(a.w);
-    g.x = a.x;
-    g.x_type = DType::kBF16;
-    g.ldx = a.ldx;
-    g.batch = a.tokens;
-    g.y = a.y;
-    g.y_type = a.y_type;
-    g.ldy = a.ldy;
-    g.ep.residual = a.residual;
-    g.ep.ld_aux = a.ld_residual;
-    return decode(s, g);
+  if (a.path == LinearPath::kAuto && a.w.n <= 256 && a.tokens >= 4 && a.tokens <= 64 && !a.residual &&
+      a.y_type == DType::kBF16 && (a.w.k % 32 == 0) && std::strncmp(device_arch(s), "sm_", 3) == 0) {
+    return bf16_tiny_n_mma(s, static_cast<const uint16_t*>(a.w.data), a.x, a.ldx, static_cast<uint16_t*>(a.y), a.ldy,
+                           a.tokens, a.w.n, a.w.k);
+  }
+  if (use_gemv(device_arch(s), a.path, a.tokens) || (a.path == LinearPath::kAuto && a.w.n <= 256 && a.tokens <= 64)) {
+    const int step = kDecodeMaxTokens;
+    const size_t y_elem = a.y_type == DType::kF32 ? 4 : 2;
+    for (int off = 0; off < a.tokens; off += step) {
+      GemvArgs g;
+      g.w = bf16_weights(a.w);
+      g.x = a.x + static_cast<size_t>(off) * a.ldx;
+      g.x_type = DType::kBF16;
+      g.ldx = a.ldx;
+      g.batch = a.tokens - off < step ? a.tokens - off : step;
+      g.y = static_cast<uint8_t*>(a.y) + static_cast<size_t>(off) * a.ldy * y_elem;
+      g.y_type = a.y_type;
+      g.ldy = a.ldy;
+      g.ep.residual = a.residual ? (static_cast<const uint8_t*>(a.residual) + static_cast<size_t>(off) * a.ld_residual * y_elem)
+                                 : nullptr;
+      g.ep.ld_aux = a.ld_residual;
+      TS_RETURN_IF_ERROR(decode(s, g));
+    }
+    return Status::ok();
   }
   GemmBf16Args g;
   g.w = static_cast<const uint16_t*>(a.w.data);

@@ -132,7 +132,7 @@ class Planner {
     if (!t) return not_found("tensor '%s' is missing", name.c_str());
     if (t->shape != shape)
       return invalid_argument("tensor '%s' is %s; unexpected shape", name.c_str(), t->describe().c_str());
-    if (t->dtype == StDType::kI8 && opt_.dense == DenseMode::kQ8) {
+    if (t->dtype == StDType::kI8 && (opt_.dense == DenseMode::kQ8 || opt_.dense == DenseMode::kNvfp4)) {
       const std::string sname = name + "_q8_scale";
       const std::vector<int64_t> sshape = {shape[0], dense::groups_per_row(static_cast<int>(shape[1]), opt_.group)};
       TS_ASSIGN_OR_RETURN(const StTensor* sc, src(sname, StDType::kF32, sshape));
@@ -203,19 +203,119 @@ class Planner {
       if (!p.ds.q8_scale) all_pre_q8 = false;
     }
     const DenseMode mode = opt_.dense;
+    const bool use_nvfp4 = (mode == DenseMode::kNvfp4 && (n % 16 == 0) && (k % 64 == 0));
+    const DenseMode eff_mode = (mode == DenseMode::kNvfp4 && !use_nvfp4) ? DenseMode::kQ8 : mode;
     const int gpr = dense::groups_per_row(k, opt_.group);
     std::vector<size_t> outs;
-    if (mode == DenseMode::kQ8) {
-      outs.push_back(add_output(dense_values_name(name, mode), DType::kI8, Layout::kQ8Values, {n, k}));
+    if (use_nvfp4) {
+      outs.push_back(add_output(name + ".codes", DType::kU8, Layout::kT16Nvfp4Codes, {n, k / 2}));
+      outs.push_back(add_output(name + ".scales", DType::kU8, Layout::kT16Nvfp4Scales, {n, k / 16}));
+      outs.push_back(add_output(name + ".gscale", DType::kF32, Layout::kPlain, {1}));
+    } else if (eff_mode == DenseMode::kQ8) {
+      outs.push_back(add_output(dense_values_name(name, DenseMode::kQ8), DType::kI8, Layout::kQ8Values, {n, k}));
       outs.push_back(add_output(dense_scales_name(name), DType::kF32, Layout::kQ8Scales, {n, gpr}));
     } else {
-      outs.push_back(add_output(dense_values_name(name, mode), mode == DenseMode::kBF16 ? DType::kBF16 : DType::kF16,
+      outs.push_back(add_output(dense_values_name(name, eff_mode), eff_mode == DenseMode::kBF16 ? DType::kBF16 : DType::kF16,
                                 Layout::kPlain, {n, k}));
     }
     ConvertStats* stats = &stats_;
     const ConvertOptions* opt = &opt_;
     add_job(name, outs, [=](std::vector<std::vector<uint8_t>>& r) -> Status {
-      if (mode == DenseMode::kQ8 && all_pre_q8) {
+      if (use_nvfp4) {
+        std::vector<float> wf(static_cast<size_t>(n) * k, 0.0f);
+        size_t row = 0;
+        const int gsize = opt->group > 0 ? opt->group : k;
+        for (const Part& p : parts) {
+          if (p.ds.q8_scale) {
+            const int8_t* qp = reinterpret_cast<const int8_t*>(p.ds.t->data);
+            const float* sp = reinterpret_cast<const float*>(p.ds.q8_scale->data);
+            for (int rr = 0; rr < p.rows; ++rr) {
+              float* dst = wf.data() + (row + static_cast<size_t>(rr)) * k;
+              const int8_t* qr = qp + static_cast<size_t>(rr) * k;
+              const float* sr = sp + static_cast<size_t>(rr) * gpr;
+              for (int c = 0; c < k; ++c) dst[c] = static_cast<float>(qr[c]) * sr[c / gsize];
+            }
+          } else {
+            const uint16_t* bp = reinterpret_cast<const uint16_t*>(p.ds.t->data);
+            for (int rr = 0; rr < p.rows; ++rr) {
+              float* dst = wf.data() + (row + static_cast<size_t>(rr)) * k;
+              const uint16_t* br = bp + static_cast<size_t>(rr) * k;
+              for (int c = 0; c < k; ++c) dst[c] = bf16_to_f32(br[c]);
+            }
+          }
+          row += static_cast<size_t>(p.rows);
+        }
+        float amax = 0.0f;
+        for (float v : wf) amax = std::fmax(amax, std::fabs(v));
+        const float gscale = amax > 0.0f ? (amax / (6.0f * 448.0f)) : 1.0f;
+        const float inv_gs = 1.0f / gscale;
+        auto encode_ue4m3 = [](float v) -> uint8_t {
+          if (v <= 0.0f) return 0u;
+          if (v >= 448.0f) return 0x7eu;
+          if (v < (1.0f / 64.0f)) {
+            int m = static_cast<int>(std::lrintf(v * 512.0f));
+            if (m < 0) m = 0;
+            if (m > 7) return 8u;
+            return static_cast<uint8_t>(m);
+          }
+          int e = 0;
+          float frac = std::frexp(v, &e);  // v = frac * 2^e, frac in [0.5, 1)
+          int exp_field = e + 6;           // bias 7 -> exp_field = (e - 1) + 7
+          int mant = static_cast<int>(std::lrintf((frac * 2.0f - 1.0f) * 8.0f));
+          if (mant == 8) {
+            mant = 0;
+            ++exp_field;
+          }
+          if (exp_field <= 0) return 0u;
+          if (exp_field >= 15) {
+            if (mant > 6) mant = 6;
+            exp_field = 15;
+          }
+          return static_cast<uint8_t>((exp_field << 3) | (mant & 7));
+        };
+        auto decode_ue4m3 = [](uint8_t b) -> float {
+          const int exp_field = (b >> 3) & 0xf;
+          const int mant = b & 7;
+          if (exp_field == 0) return static_cast<float>(mant) * (1.0f / 512.0f);
+          return std::ldexp(1.0f + static_cast<float>(mant) * 0.125f, exp_field - 7);
+        };
+        auto encode_e2m1 = [](float x) -> uint8_t {
+          const uint8_t s = x < 0.0f ? 8u : 0u;
+          const float a = std::fabs(x);
+          const uint8_t c = a < 0.25f ? 0u : a < 0.75f ? 1u : a < 1.25f ? 2u : a < 1.75f ? 3u
+                          : a < 2.5f  ? 4u : a < 3.5f  ? 5u : a < 5.0f  ? 6u : 7u;
+          return static_cast<uint8_t>(s | c);
+        };
+        std::vector<uint8_t> codes_rm(static_cast<size_t>(n) * (k / 2), 0);
+        std::vector<uint8_t> scales_rm(static_cast<size_t>(n) * (k / 16), 0);
+        for (int rr = 0; rr < n; ++rr) {
+          const float* wr = wf.data() + static_cast<size_t>(rr) * k;
+          uint8_t* cr = codes_rm.data() + static_cast<size_t>(rr) * (k / 2);
+          uint8_t* sr = scales_rm.data() + static_cast<size_t>(rr) * (k / 16);
+          for (int blk = 0; blk < k / 16; ++blk) {
+            const float* wb = wr + blk * 16;
+            float bmax = 0.0f;
+            for (int j = 0; j < 16; ++j) bmax = std::fmax(bmax, std::fabs(wb[j]));
+            const uint8_t sb = encode_ue4m3((bmax * (1.0f / 6.0f)) * inv_gs);
+            sr[blk] = sb;
+            const float eff = decode_ue4m3(sb) * gscale;
+            const float inv = eff > 0.0f ? (1.0f / eff) : 0.0f;
+            for (int j = 0; j < 8; ++j) {
+              const uint8_t lo = encode_e2m1(wb[2 * j] * inv);
+              const uint8_t hi = encode_e2m1(wb[2 * j + 1] * inv);
+              cr[blk * 8 + j] = static_cast<uint8_t>(lo | (hi << 4));
+            }
+          }
+        }
+        r[0].resize(codes_rm.size());
+        r[1].resize(scales_rm.size());
+        t16_tile(codes_rm.data(), n, k / 2, 16, r[0].data());
+        t16_tile(scales_rm.data(), n, k / 16, 4, r[1].data());
+        r[2].resize(sizeof(float));
+        std::memcpy(r[2].data(), &gscale, sizeof(float));
+        return Status::ok();
+      }
+      if (eff_mode == DenseMode::kQ8 && all_pre_q8) {
         r[0].assign(static_cast<size_t>(n) * k, 0);
         r[1].assign(static_cast<size_t>(n) * gpr * 4, 0);
         size_t row = 0;
@@ -232,7 +332,7 @@ class Planner {
         std::memcpy(w.data() + row * k, p.ds.t->data, static_cast<size_t>(p.rows) * k * 2);
         row += static_cast<size_t>(p.rows);
       }
-      if (mode == DenseMode::kQ8) {
+      if (eff_mode == DenseMode::kQ8) {
         TS_ASSIGN_OR_RETURN(dense::HostQ8Weights q,
                             dense::quantize_q8_bf16(w.data(), n, k, opt->group, opt->method, opt->threads));
         std::vector<float> wf(w.size());
@@ -658,7 +758,9 @@ Result<ConvertStats> convert_inkling2_mini(const ConvertOptions& options) {
 
   FileOptions fo;
   fo.dense_mode = options.dense;
-  fo.q8_group = options.dense == DenseMode::kQ8 ? static_cast<uint32_t>(options.group) : 0;
+  fo.q8_group = (options.dense == DenseMode::kQ8 || options.dense == DenseMode::kNvfp4)
+                    ? static_cast<uint32_t>(options.group)
+                    : 0;
   fo.q8_method = static_cast<uint32_t>(options.method);
   fo.config = cfg;
   fo.meta_json = json::serialize(meta);
@@ -722,7 +824,9 @@ Result<ConvertStats> convert_inkling2_mini_source(const ModelSource& source, con
 
   FileOptions fo;
   fo.dense_mode = options.dense;
-  fo.q8_group = options.dense == DenseMode::kQ8 ? static_cast<uint32_t>(options.group) : 0;
+  fo.q8_group = (options.dense == DenseMode::kQ8 || options.dense == DenseMode::kNvfp4)
+                    ? static_cast<uint32_t>(options.group)
+                    : 0;
   fo.q8_method = static_cast<uint32_t>(options.method);
   fo.config = cfg;
   fo.meta_json = json::serialize(meta);

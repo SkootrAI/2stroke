@@ -1,3 +1,4 @@
+twostroke_mark_cuda_hip()
 # The vision path (src/vision): PNG / JPEG decoding, preprocessing, the CPU reference of the vision tower,
 # the GPU encoder (vision tower + projector) and their tests (tests/vision). Included from the top-level
 # CMakeLists.txt after src/ref, src/weights and src/model:
@@ -43,10 +44,16 @@ set_tests_properties(vision_host PROPERTIES LABELS host)
 
 # The GPU encoder: vision tower + projector on one device (encoder.h), its kernels (vision_kernels.h) and
 # the GPU tests (golden image, timing; the end-to-end test also builds model::Model).
-if(TWOSTROKE_ENABLE_HIP)
+if(TWOSTROKE_ENABLE_GPU)
   add_library(twostroke_vision STATIC encoder.cpp gemm.hip attention.hip ops.hip)
   target_link_libraries(twostroke_vision PUBLIC twostroke_vision_weights)
   set_source_files_properties(ops.hip PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+elseif(TWOSTROKE_ENABLE_METAL)
+  add_library(twostroke_vision STATIC metal_encoder_stub.cpp)
+  target_link_libraries(twostroke_vision PUBLIC twostroke_vision_weights)
+endif()
+
+if(TWOSTROKE_ENABLE_GPU)
 
   add_executable(twostroke_tests_vision_gpu
     ${PROJECT_SOURCE_DIR}/tests/test_main.cpp
@@ -59,7 +66,7 @@ if(TWOSTROKE_ENABLE_HIP)
 endif()
 
 # End to end on the real model: image.png -> encoder -> model::Model -> logits against the golden image case.
-if(TWOSTROKE_ENABLE_HIP AND TARGET twostroke_model)
+if(TWOSTROKE_ENABLE_GPU AND TARGET twostroke_model)
   add_executable(twostroke_tests_vision_e2e
     ${PROJECT_SOURCE_DIR}/tests/test_main.cpp
     ${PROJECT_SOURCE_DIR}/tests/vision/test_vision_e2e.cpp)

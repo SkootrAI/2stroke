@@ -24,6 +24,8 @@
 #else
 #error "dense WMMA kernels are implemented for gfx11 and gfx12 only"
 #endif
+#elif defined(__CUDA_ARCH__)
+#define TS_WMMA_CUDA 1
 #endif
 
 namespace ts {
@@ -31,19 +33,15 @@ namespace kernels {
 namespace dense {
 namespace wmma {
 
-typedef _Float16 half2_t __attribute__((ext_vector_type(2)));
-typedef _Float16 half8_t __attribute__((ext_vector_type(8)));
-typedef _Float16 half16_t __attribute__((ext_vector_type(16)));
-typedef short short8_t __attribute__((ext_vector_type(8)));
-typedef short short16_t __attribute__((ext_vector_type(16)));
-typedef float float8_t __attribute__((ext_vector_type(8)));
-typedef uint32_t u32x2_t __attribute__((ext_vector_type(2)));
-typedef uint32_t u32x4_t __attribute__((ext_vector_type(4)));
-typedef uint32_t u32x8_t __attribute__((ext_vector_type(8)));
-
-// Kernels use these clang vector types rather than HIP's uint2 / uint4: the HIP types are
-// structs with unions, which stop the compiler from keeping arrays of them in registers
-// (they ended up in scratch memory, at a 2x cost in the prefill GEMM).
+using half2_t = ts_half2_v;
+using half8_t = ts_half8;
+using half16_t = ts_half16;
+using short8_t = ts_short8;
+using short16_t = ts_short16;
+using float8_t = ts_float8;
+using u32x2_t = ts_u32x2;
+using u32x4_t = ts_u32x4;
+using u32x8_t = ts_u32x8;
 
 // The 4 int8 of `word` as FP16 integers (two packed half2, exact). With u = q + 128 (q ^ 0x80) in
 // the low mantissa bits, the half 0x6400 | u is 1024 + u, so subtracting 1152 gives q.
@@ -51,10 +49,17 @@ __device__ __forceinline__ u32x2_t int8x4_to_f16(uint32_t word) {
   const uint32_t u = word ^ 0x80808080u;
   const uint32_t lo = (u & 0xffu) | ((u & 0xff00u) << 8) | 0x64006400u;
   const uint32_t hi = ((u >> 16) & 0xffu) | ((u >> 8) & 0xff0000u) | 0x64006400u;
-  const half2_t bias = {static_cast<_Float16>(1152.0f), static_cast<_Float16>(1152.0f)};
+#if defined(TS_DEVICE_CUDA)
+  const __half2 bias = __halves2half2(__float2half(1152.0f), __float2half(1152.0f));
+  const __half2 a = __hsub2(ts_bit_cast<__half2>(lo), bias);
+  const __half2 b = __hsub2(ts_bit_cast<__half2>(hi), bias);
+  return u32x2_t{ts_bit_cast<uint32_t>(a), ts_bit_cast<uint32_t>(b)};
+#else
+  const half2_t bias = {static_cast<ts_f16>(1152.0f), static_cast<ts_f16>(1152.0f)};
   const half2_t a = __builtin_bit_cast(half2_t, lo) - bias;
   const half2_t b = __builtin_bit_cast(half2_t, hi) - bias;
   return u32x2_t{__builtin_bit_cast(uint32_t, a), __builtin_bit_cast(uint32_t, b)};
+#endif
 }
 
 // The 4 int8 of `word` as BF16 integers (exact: |q| <= 127 needs 7 significant bits). Via float:

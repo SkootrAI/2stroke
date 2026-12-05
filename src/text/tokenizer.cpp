@@ -336,7 +336,7 @@ Result<std::unique_ptr<Tokenizer>> BpeTokenizer::from_json(std::string_view json
     // The pattern text and the normalizer together name the model family.
     const bool inkling = rx && rx->str == kSpecSplitPattern && !nfc;
     const bool qwen3 = rx && rx->str == kQwen3SplitPattern && nfc;
-    const bool qwen35 = rx && rx->str == kQwen35SplitPattern && nfc;
+    const bool qwen35 = rx && rx->str == kQwen35SplitPattern;  // Qwen3.5/3.8 (NFC) and Qwen4 (no normalizer)
     if (qwen3) kind = SplitKind::kQwen3;
     else if (qwen35) kind = SplitKind::kQwen35;
     pre_ok = (inkling || qwen3 || qwen35) && has_type(&split, "Split") && behavior && behavior->str == "Isolated" &&

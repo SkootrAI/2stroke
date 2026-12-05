@@ -49,6 +49,7 @@ Status BlockSampler::allocate(backend::Device& device, backend::Stream& stream, 
   if (shape.sample_rows != vocab_)
     return invalid_argument("sampler: made for %d rows, the model samples %d", vocab_, shape.sample_rows);
   if (limits.max_seqs < 1 || limits.max_rows < 1) return invalid_argument("sampler: no slots or rows");
+  dev_ = &device;
   limits_ = limits;
   logits_ld_ = shape.logits_ld;
   build_ = bs::select(vocab_, logits_ld_);
@@ -58,9 +59,13 @@ Status BlockSampler::allocate(backend::Device& device, backend::Stream& stream, 
   TS_ASSIGN_OR_RETURN(counts_, device.alloc(S * static_cast<size_t>(bs::counts_ld(vocab_)) * 2));
   TS_ASSIGN_OR_RETURN(seen_, device.alloc(S * static_cast<size_t>(bs::mask_words(vocab_)) * 4));
   TS_ASSIGN_OR_RETURN(rng_, device.alloc(S * 8));
+  TS_ASSIGN_OR_RETURN(rng_saved_, device.alloc(S * 8));
+  TS_ASSIGN_OR_RETURN(h_rng_, device.alloc(S * 8, backend::MemoryKind::kHostPinned));
   TS_ASSIGN_OR_RETURN(bias_ids_, device.alloc(B * bs::kMaxLogitBias * 4));
   TS_ASSIGN_OR_RETURN(bias_values_, device.alloc(B * bs::kMaxLogitBias * 4));
   TS_ASSIGN_OR_RETURN(ws_, device.alloc(bs::workspace_bytes(vocab_, limits.max_rows)));
+  TS_RETURN_IF_ERROR(device.fill_bytes_async(rng_, 0, 0, rng_.size(), stream));
+  TS_RETURN_IF_ERROR(device.fill_bytes_async(rng_saved_, 0, 0, rng_saved_.size(), stream));
   TS_RETURN_IF_ERROR(device.fill_bytes_async(bias_ids_, 0, 0xff, bias_ids_.size(), stream));
   TS_RETURN_IF_ERROR(device.fill_bytes_async(bias_values_, 0, 0, bias_values_.size(), stream));
   TS_LOG_INFO("sampler: %d ids, logits stride %d, build %s", vocab_, logits_ld_, build_.name);
@@ -112,6 +117,30 @@ Status BlockSampler::sample(backend::Stream& stream, const SampleArgs& a) {
   k.ws = ws_.data();
   k.ws_bytes = ws_.size();
   return build_.sample(stream, k);
+}
+
+Status BlockSampler::save_rng(backend::Stream& stream) {
+  if (!dev_ || !rng_.valid() || !rng_saved_.valid()) return Status::ok();
+  return dev_->copy_device_async(rng_saved_, 0, rng_, 0, rng_.size(), stream);
+}
+
+Status BlockSampler::restore_rng(backend::Stream& stream) {
+  if (!dev_ || !rng_.valid() || !rng_saved_.valid()) return Status::ok();
+  return dev_->copy_device_async(rng_, 0, rng_saved_, 0, rng_.size(), stream);
+}
+
+Status BlockSampler::copy_saved_rng_to_host(backend::Stream& stream, uint64_t* dst, int max_seqs) {
+  if (!dev_ || !rng_saved_.valid() || !dst || max_seqs <= 0) return Status::ok();
+  const size_t n = static_cast<size_t>(std::min(max_seqs, limits_.max_seqs)) * sizeof(uint64_t);
+  return dev_->copy_to_host_async(dst, rng_saved_, 0, n, stream);
+}
+
+Status BlockSampler::set_rng_step(backend::Stream& stream, int seq, uint64_t step) {
+  TS_RETURN_IF_ERROR(check_seq(seq));
+  if (!dev_ || !rng_.valid() || !h_rng_.valid()) return Status::ok();
+  h_rng_.as<uint64_t>()[static_cast<size_t>(seq)] = step;
+  return dev_->copy_to_device_async(rng_, static_cast<size_t>(seq) * sizeof(uint64_t),
+                                    h_rng_.as<uint64_t>() + static_cast<size_t>(seq), sizeof(uint64_t), stream);
 }
 
 }  // namespace lm

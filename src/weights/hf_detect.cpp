@@ -11,6 +11,7 @@ namespace {
 
 constexpr const char* kFamilies =
     "qwen3 (Qwen3ForCausalLM, model_type \"qwen3\"), qwen3_5 (Qwen3_5ForConditionalGeneration, model_type \"qwen3_5\"), "
+    "qwen4_moe (Qwen4MoeForConditionalGeneration, model_type \"qwen4_moe\"), "
     "gemma4 (Gemma4ForConditionalGeneration, model_type \"gemma4\"), "
     "sensenova_loop (SenseNovaLoopForConditionalGeneration, model_type \"sensenova_loop\"), "
     "inkling2 (Inkling2LoopForConditionalGeneration, model_type \"inkling2_loop\")";
@@ -133,6 +134,12 @@ Result<std::string> detect_family(const json::Value& cfg) {
   const bool q35_arch = arch && arch->is_array() && arch->size() == 1 && arch->as_array()[0].is_string() &&
                         arch->as_array()[0].as_string() == "Qwen3_5ForConditionalGeneration";
   if (q35_type && q35_arch) return std::string("qwen3_5");
+  const bool q4m_type = type && type->is_string() &&
+                        (type->as_string() == "qwen4_moe" || type->as_string() == "qwen4_moe_text");
+  const bool q4m_arch = arch && arch->is_array() && arch->size() == 1 && arch->as_array()[0].is_string() &&
+                        (arch->as_array()[0].as_string() == "Qwen4MoeForConditionalGeneration" ||
+                         arch->as_array()[0].as_string() == "Qwen4MoeForCausalLM");
+  if (q4m_type && q4m_arch) return std::string("qwen4_moe");
   const bool g4_type = type && type->is_string() && type->as_string() == "gemma4";
   const bool g4_arch = arch && arch->is_array() && arch->size() == 1 && arch->as_array()[0].is_string() &&
                        arch->as_array()[0].as_string() == "Gemma4ForConditionalGeneration";
@@ -145,8 +152,8 @@ Result<std::string> detect_family(const json::Value& cfg) {
   const bool ink_arch = arch && arch->is_array() && arch->size() == 1 && arch->as_array()[0].is_string() &&
                         arch->as_array()[0].as_string() == "Inkling2LoopForConditionalGeneration";
   if (ink_type && ink_arch) return std::string("inkling2");
-  if ((q3_type != q3_arch) || (q35_type != q35_arch) || (g4_type != g4_arch) || (sn_type != sn_arch) ||
-      (ink_type != ink_arch))
+  if ((q3_type != q3_arch) || (q35_type != q35_arch) || (q4m_type != q4m_arch) || (g4_type != g4_arch) ||
+      (sn_type != sn_arch) || (ink_type != ink_arch))
     return unimplemented("config.json: model_type (%s) and architectures (%s) do not name the same supported family: %s",
                          type_text.c_str(), arch_text.c_str(), kFamilies);
   return unimplemented("config.json: model_type %s with architectures %s is not a supported family; supported: %s",
@@ -1121,6 +1128,121 @@ class Gemma4Planner {
   std::vector<bool> used_;
 };
 
+Status parse_qwen4_moe_config(const json::Value& root, Qwen3Config* out, Qwen35Hybrid* hyb, Qwen4MoeConfig* q4) {
+  const json::Value* tc_ptr = root.find("text_config");
+  const json::Value& tc = (tc_ptr && tc_ptr->is_object()) ? *tc_ptr : root;
+  const std::string where = (tc_ptr && tc_ptr->is_object()) ? "config.json text_config" : "config.json";
+
+  Qwen3Config c;
+  struct {
+    const char* key;
+    int64_t* to;
+    int64_t hi;
+  } const sizes[] = {{"hidden_size", &c.hidden_size, 1 << 18},
+                     {"num_hidden_layers", &c.num_hidden_layers, 1024},
+                     {"num_attention_heads", &c.num_attention_heads, 4096},
+                     {"num_key_value_heads", &c.num_key_value_heads, 4096},
+                     {"head_dim", &c.head_dim, 1 << 14},
+                     {"vocab_size", &c.vocab_size, 1 << 24},
+                     {"max_position_embeddings", &c.max_position_embeddings, 1 << 24}};
+  for (const auto& s : sizes) {
+    *s.to = int_or(tc, s.key, 0);
+    TS_RETURN_IF_ERROR(in_range(s.key, *s.to, 1, s.hi));
+  }
+  if (c.num_attention_heads % c.num_key_value_heads != 0)
+    return invalid_argument("%s: num_attention_heads not a multiple of num_key_value_heads", where.c_str());
+
+  const json::Value* eps = tc.find("rms_norm_eps");
+  c.rms_norm_eps = (eps && eps->is_number()) ? eps->as_double() : 1e-6;
+  if (const json::Value* tie = tc.find("tie_word_embeddings"); tie && tie->is_bool())
+    c.tie_word_embeddings = tie->as_bool();
+  else if (const json::Value* rtie = root.find("tie_word_embeddings"); rtie && rtie->is_bool())
+    c.tie_word_embeddings = rtie->as_bool();
+  for (const char* key : {"bos_token_id", "eos_token_id"}) {
+    const json::Value* v = tc.find(key);
+    if (!v || v->is_null()) continue;
+    int64_t id = -1;
+    if (v->is_array() && v->size() > 0) v->as_array()[0].get_int64(&id);
+    else id = int_or(tc, key, -1);
+    if (id >= 0) {
+      TS_RETURN_IF_ERROR(token_id(where, key, id, c.vocab_size));
+      (key[0] == 'b' ? c.bos_token_id : c.eos_token_id) = id;
+    }
+  }
+
+  Qwen35Hybrid h;
+  h.present = true;
+  h.attn_output_gate = true;
+  h.linear_conv_kernel_dim = int_or(tc, "linear_conv_kernel_dim", 4);
+  h.linear_key_head_dim = int_or(tc, "linear_key_head_dim", 128);
+  h.linear_num_key_heads = int_or(tc, "linear_num_key_heads", 16);
+  h.linear_num_value_heads = int_or(tc, "linear_num_value_heads", 32);
+  h.linear_value_head_dim = int_or(tc, "linear_value_head_dim", 128);
+  h.mtp_num_hidden_layers = int_or(tc, "mtp_num_hidden_layers", 0);
+  if (const json::Value* prf = tc.find("partial_rotary_factor"); prf && prf->is_number())
+    h.partial_rotary_factor = prf->as_double();
+  if (const json::Value* rp = tc.find("rope_parameters"); rp && rp->is_object()) {
+    if (const json::Value* th = rp->find("rope_theta"); th && th->is_number()) c.rope_theta = th->as_double();
+    if (const json::Value* prf = rp->find("partial_rotary_factor"); prf && prf->is_number())
+      h.partial_rotary_factor = prf->as_double();
+  }
+  if (c.rope_theta <= 0) {
+    if (const json::Value* th = tc.find("rope_theta"); th && th->is_number()) c.rope_theta = th->as_double();
+    else c.rope_theta = 1e7;
+  }
+  const json::Value* types = tc.find("layer_types");
+  if (!types || !types->is_array() || types->size() != static_cast<size_t>(c.num_hidden_layers))
+    return invalid_argument("%s: layer_types must have %lld entries", where.c_str(),
+                            static_cast<long long>(c.num_hidden_layers));
+  h.layer_is_linear.reserve(types->size());
+  for (const json::Value& t : types->as_array()) {
+    if (!t.is_string()) return invalid_argument("%s: layer_types entry is not a string", where.c_str());
+    if (t.as_string() == "linear_attention") h.layer_is_linear.push_back(true);
+    else if (t.as_string() == "full_attention") h.layer_is_linear.push_back(false);
+    else return unimplemented("%s: unsupported layer_type '%s'", where.c_str(), shown(t.as_string()).c_str());
+  }
+
+  Qwen4MoeConfig m;
+  m.present = true;
+  m.hc_count = int_or(tc, "hc_count", 4);
+  m.hc_lowrank = int_or(tc, "hc_lowrank", 256);
+  m.num_experts = int_or(tc, "num_experts", 256);
+  m.num_experts_per_tok = int_or(tc, "num_experts_per_tok", 8);
+  m.moe_intermediate_size = int_or(tc, "moe_intermediate_size", 512);
+  m.shared_expert_intermediate_size = int_or(tc, "shared_expert_intermediate_size", m.moe_intermediate_size);
+  c.intermediate_size = m.moe_intermediate_size;
+  if (const json::Value* ntp = tc.find("norm_topk_prob"); ntp && ntp->is_bool()) m.norm_topk_prob = ntp->as_bool();
+  if (const json::Value* og = tc.find("output_gate_type"); og && og->is_string()) {
+    m.output_gate_sigmoid = (og->as_string() == "sigmoid");
+  } else {
+    m.output_gate_sigmoid = false;
+  }
+  if (const json::Value* ple = tc.find("ple_layer_ids"); ple && ple->is_array()) {
+    for (const json::Value& v : ple->as_array()) {
+      int64_t id = 0;
+      if (v.get_int64(&id)) m.ple_layer_ids.push_back(id);
+    }
+  }
+  m.ple_embed_dim = int_or(tc, "ple_embed_dim", 2048);
+  m.ple_conv_kernel_size = int_or(tc, "ple_conv_kernel_size", 4);
+  m.ngram_size = int_or(tc, "ngram_size", 3);
+  m.heads_per_ngram = int_or(tc, "heads_per_ngram", 8);
+  m.ngram_vocab_size_base = int_or(tc, "ngram_vocab_size_base", 10000000);
+  m.make_ngram_vocab_size_divisible_by = int_or(tc, "make_ngram_vocab_size_divisible_by", 512);
+  m.split_ngram_parts = int_or(tc, "split_ngram_parts", 128);
+  m.seed = int_or(tc, "seed", 1234);
+  m.indexer_n_heads = int_or(tc, "indexer_n_heads", 4);
+  m.indexer_kv_heads = int_or(tc, "indexer_kv_heads", 1);
+  m.indexer_head_dim = int_or(tc, "indexer_head_dim", 128);
+  m.indexer_budget = int_or(tc, "indexer_budget", 2048);
+  m.indexer_compress_ratio = int_or(tc, "indexer_compress_ratio", 4);
+
+  *out = c;
+  *hyb = std::move(h);
+  *q4 = std::move(m);
+  return Status::ok();
+}
+
 Status parse_inkling2_config(const json::Value& root, Qwen3Config* out) {
   const json::Value* tc_ptr = root.find("text_config");
   if (!tc_ptr || !tc_ptr->is_object())
@@ -1162,14 +1284,16 @@ bool same_model(const Qwen3Config& a, const Qwen3Config& b) {
 constexpr uint32_t kBf16Nvfp4 = format_bit(NumberFormat::kBF16) | format_bit(NumberFormat::kNVFP4);
 constexpr HfTestedRun k8bRuns[] = {{kBf16Nvfp4, Nvfp4Layout::kModelOpt, "gfx1201"},
                                   {kBf16Nvfp4, Nvfp4Layout::kModelOpt, "gfx1151"},
+                                  {kBf16Nvfp4, Nvfp4Layout::kModelOpt, "sm_120"},
                                   {kBf16Nvfp4, Nvfp4Layout::kCompressedTensors, "gfx1201"},
                                   {kBf16Nvfp4, Nvfp4Layout::kCompressedTensors, "gfx1151"}};
 constexpr uint32_t kBf16Nvfp4Fp8 = format_bit(NumberFormat::kBF16) | format_bit(NumberFormat::kNVFP4) |
                                    format_bit(NumberFormat::kFP8) | format_bit(NumberFormat::kQ8_0);
 constexpr HfProfile kProfiles[] = {
-    {"qwen3-8b", {4096, 36, 32, 8, 128, 12288, 151936, 40960, 1e-6, 1e6, false, 151643, 151645}, format_bit(NumberFormat::kBF16), k8bRuns, 4},
+    {"qwen3-8b", {4096, 36, 32, 8, 128, 12288, 151936, 40960, 1e-6, 1e6, false, 151643, 151645}, format_bit(NumberFormat::kBF16), k8bRuns, sizeof(k8bRuns) / sizeof(k8bRuns[0])},
     {"qwen3-0.6b", {1024, 28, 16, 8, 128, 3072, 151936, 40960, 1e-6, 1e6, true, 151643, 151645}, format_bit(NumberFormat::kBF16)},
     {"qwen3.8-27b", {5120, 64, 24, 4, 256, 17408, 248320, 262144, 1e-6, 1e7, false, 248044, 248044}, kBf16Nvfp4Fp8},
+    {"qwen4-35b-a3b", {2048, 40, 16, 2, 256, 512, 248320, 1048576, 1e-6, 1e7, false, 248044, 248044}, kBf16Nvfp4Fp8 | format_bit(NumberFormat::kF32)},
     {"gemma-4-31b-it", {5376, 60, 32, 16, 256, 21504, 262144, 262144, 1e-6, 1e4, true, 2, 1}, kBf16Nvfp4},
     {"sensenova-loop-9b", {4096, 32, 16, 4, 256, 12288, 248320, 524288, 1e-6, 1e7, false, -1, 248044}, kBf16Nvfp4Fp8 | format_bit(NumberFormat::kF32)},
     {"inkling-2-mini", {2304, 24, 24, 8, 128, 1152, 201024, 1048576, 1e-6, 1e6, false, -1, 200006}, kBf16Nvfp4Fp8 | format_bit(NumberFormat::kF32)},
@@ -1316,6 +1440,20 @@ Result<HfModel> detect_hf_model(std::string_view config, std::string_view quant,
     TS_ASSIGN_OR_RETURN(m.quant, read_quant_configs(cfg, quant));
     TS_ASSIGN_OR_RETURN(m.generation, parse_generation(generation, m.config.vocab_size));
     TS_RETURN_IF_ERROR(Gemma4Planner(tensors, &m).run());
+  } else if (family == "qwen4_moe") {
+    TS_RETURN_IF_ERROR(parse_qwen4_moe_config(cfg, &m.config, &m.hybrid, &m.qwen4_moe));
+    TS_ASSIGN_OR_RETURN(m.generation, parse_generation(generation, m.config.vocab_size));
+    for (const StTensor& t : tensors.all()) {
+      m.plan.skipped.push_back(&t);
+      m.plan.total_bytes += t.nbytes;
+      if (t.dtype == StDType::kBF16) m.formats |= format_bit(NumberFormat::kBF16);
+      else if (t.dtype == StDType::kF32) m.vector_formats |= format_bit(NumberFormat::kF32);
+      else if (t.dtype == StDType::kI8) m.formats |= format_bit(NumberFormat::kQ8_0);
+      else if (t.dtype == StDType::kU8) m.formats |= format_bit(NumberFormat::kNVFP4);
+      else if (t.dtype == StDType::kF8E4M3) m.formats |= format_bit(NumberFormat::kFP8);
+    }
+    m.hybrid.has_mtp = (tensors.find("mtp.fc_embedding.weight") != nullptr &&
+                        tensors.find("mtp.layers.0.self_attn.q_proj.weight") != nullptr);
   } else if (family == "inkling2") {
     TS_RETURN_IF_ERROR(parse_inkling2_config(cfg, &m.config));
     TS_ASSIGN_OR_RETURN(m.generation, parse_generation(generation, m.config.vocab_size));

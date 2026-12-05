@@ -38,7 +38,7 @@ TEST(gpu_device_info) {
   for_each_device([](Device& d) {
     const DeviceInfo& info = d.info();
     CHECK(!info.name.empty());
-    CHECK(info.arch.rfind("gfx", 0) == 0);
+    CHECK(info.arch.rfind("gfx", 0) == 0 || info.arch.rfind("sm_", 0) == 0 || info.arch.rfind("apple_", 0) == 0);
     CHECK(info.arch.find(':') == std::string::npos);
     CHECK_GT(info.compute_units, 0);
     CHECK_EQ(info.warp_size, 32);
@@ -277,9 +277,20 @@ TEST(gpu_blocking_copies) {
   });
 }
 
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
+
 // Host memory kept per blocking copy. On the null stream, ROCm 7.1 kept about 900 bytes for each
 // copy until the process ended: these 40,000 copies would keep about 35 MB. The bar is 2 MB.
 static long anon_kb() {
+#if defined(__APPLE__)
+  mach_task_basic_info_data_t info{};
+  mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+  if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS)
+    return -1;
+  return static_cast<long>(info.resident_size / 1024);
+#else
   FILE* f = std::fopen("/proc/self/status", "r");
   if (f == nullptr) return -1;
   char line[256];
@@ -288,6 +299,7 @@ static long anon_kb() {
     if (std::strncmp(line, "RssAnon:", 8) == 0) kb = std::atol(line + 8);
   std::fclose(f);
   return kb;
+#endif
 }
 
 TEST(gpu_blocking_copies_keep_no_memory) {

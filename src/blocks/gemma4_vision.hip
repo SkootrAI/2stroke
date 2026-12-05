@@ -432,8 +432,7 @@ Status Gemma4VisionEncoder::encode(const vision::Image& image, std::vector<uint1
   TS_ASSIGN_OR_RETURN(backend::Buffer b_out, d.device->alloc(static_cast<size_t>(m) * d.out_dim * 2));
 
   TS_RETURN_IF_ERROR(d.device->copy_to_device(b_patches, 0, h_patches.data(), h_patches.size() * 2));
-  hipStream_t hs = static_cast<hipStream_t>(d.stream->native_handle());
-  (void)hipMemsetAsync(b_mlp.data(), 0, static_cast<size_t>(n) * Impl::kFfnPad * 2, hs);
+  TS_RETURN_IF_ERROR(d.device->fill_bytes_async(b_mlp, 0, 0, static_cast<size_t>(n) * Impl::kFfnPad * 2, *d.stream));
 
   auto gemm = [&](const uint16_t* w, const uint16_t* x, uint16_t* y, int rows_m, int out_n, int in_k) {
     GemmBf16Args ga;
@@ -451,43 +450,48 @@ Status Gemma4VisionEncoder::encode(const vision::Image& image, std::vector<uint1
 
   // 3. Patch embed + 2D pos embed.
   TS_RETURN_IF_ERROR(gemm(d.input_proj, b_patches.as<uint16_t>(), b_x.as<uint16_t>(), n, Impl::kHidden, Impl::kPatchDim));
-  hipLaunchKernelGGL(g4v::add_pos2d_kernel, dim3((Impl::kHidden + 255) / 256, n), dim3(256), 0, hs,
-                     b_x.as<uint16_t>(), d.pos_table, Impl::kPosSize, gh, gw, Impl::kHidden);
+  TS_RETURN_IF_ERROR(TS_LAUNCH(g4v::add_pos2d_kernel, dim3((Impl::kHidden + 255) / 256, n), dim3(256), 0, *d.stream,
+                               b_x.as<uint16_t>(), d.pos_table, Impl::kPosSize, gh, gw, Impl::kHidden));
 
   // 4. 27 bidirectional ViT layers.
   for (int l = 0; l < Impl::kDepth; ++l) {
     const auto& ly = d.layers[l];
-    hipLaunchKernelGGL(g4v::rmsnorm_bf16_kernel, dim3(n), dim3(256), 0, hs, b_x.as<uint16_t>(), Impl::kHidden,
-                       ly.input_norm, b_h.as<uint16_t>(), Impl::kHidden, n, Impl::kHidden, Impl::kEps);
+    TS_RETURN_IF_ERROR(TS_LAUNCH(g4v::rmsnorm_bf16_kernel, dim3(n), dim3(256), 0, *d.stream, b_x.as<uint16_t>(),
+                                 Impl::kHidden, ly.input_norm, b_h.as<uint16_t>(), Impl::kHidden, n, Impl::kHidden,
+                                 Impl::kEps));
     TS_RETURN_IF_ERROR(gemm(ly.q_proj, b_h.as<uint16_t>(), b_q.as<uint16_t>(), n, Impl::kHidden, Impl::kHidden));
     TS_RETURN_IF_ERROR(gemm(ly.k_proj, b_h.as<uint16_t>(), b_k.as<uint16_t>(), n, Impl::kHidden, Impl::kHidden));
     TS_RETURN_IF_ERROR(gemm(ly.v_proj, b_h.as<uint16_t>(), b_v.as<uint16_t>(), n, Impl::kHidden, Impl::kHidden));
-    hipLaunchKernelGGL(g4v::qkv_norm_rope2d_kernel, dim3(n, Impl::kHeads), dim3(128), 0, hs,
-                       b_q.as<uint16_t>(), b_k.as<uint16_t>(), b_v.as<uint16_t>(), ly.q_norm, ly.k_norm,
-                       gh, gw, Impl::kHeads, Impl::kHeadDim, Impl::kRopeTheta, Impl::kEps);
-    hipLaunchKernelGGL(g4v::bidir_attn_kernel, dim3(n, Impl::kHeads), dim3(128), 0, hs,
-                       b_q.as<uint16_t>(), b_k.as<uint16_t>(), b_v.as<uint16_t>(), b_att.as<uint16_t>(),
-                       n, Impl::kHeads, Impl::kHeadDim);
+    TS_RETURN_IF_ERROR(TS_LAUNCH(g4v::qkv_norm_rope2d_kernel, dim3(n, Impl::kHeads), dim3(128), 0, *d.stream,
+                                 b_q.as<uint16_t>(), b_k.as<uint16_t>(), b_v.as<uint16_t>(), ly.q_norm, ly.k_norm,
+                                 gh, gw, Impl::kHeads, Impl::kHeadDim, Impl::kRopeTheta, Impl::kEps));
+    TS_RETURN_IF_ERROR(TS_LAUNCH(g4v::bidir_attn_kernel, dim3(n, Impl::kHeads), dim3(128), 0, *d.stream,
+                                 b_q.as<uint16_t>(), b_k.as<uint16_t>(), b_v.as<uint16_t>(), b_att.as<uint16_t>(),
+                                 n, Impl::kHeads, Impl::kHeadDim));
     TS_RETURN_IF_ERROR(gemm(ly.o_proj, b_att.as<uint16_t>(), b_tmp.as<uint16_t>(), n, Impl::kHidden, Impl::kHidden));
-    hipLaunchKernelGGL(g4v::rmsnorm_bf16_kernel, dim3(n), dim3(256), 0, hs, b_tmp.as<uint16_t>(), Impl::kHidden,
-                       ly.post_attn_norm, b_h.as<uint16_t>(), Impl::kHidden, n, Impl::kHidden, Impl::kEps);
+    TS_RETURN_IF_ERROR(TS_LAUNCH(g4v::rmsnorm_bf16_kernel, dim3(n), dim3(256), 0, *d.stream, b_tmp.as<uint16_t>(),
+                                 Impl::kHidden, ly.post_attn_norm, b_h.as<uint16_t>(), Impl::kHidden, n, Impl::kHidden,
+                                 Impl::kEps));
     TS_RETURN_IF_ERROR(bf16_add_scale(*d.stream, b_x.as<uint16_t>(), b_h.as<uint16_t>(), nullptr, n, Impl::kHidden, Impl::kHidden));
 
-    hipLaunchKernelGGL(g4v::rmsnorm_bf16_kernel, dim3(n), dim3(256), 0, hs, b_x.as<uint16_t>(), Impl::kHidden,
-                       ly.pre_ffn_norm, b_h.as<uint16_t>(), Impl::kHidden, n, Impl::kHidden, Impl::kEps);
+    TS_RETURN_IF_ERROR(TS_LAUNCH(g4v::rmsnorm_bf16_kernel, dim3(n), dim3(256), 0, *d.stream, b_x.as<uint16_t>(),
+                                 Impl::kHidden, ly.pre_ffn_norm, b_h.as<uint16_t>(), Impl::kHidden, n, Impl::kHidden,
+                                 Impl::kEps));
     TS_RETURN_IF_ERROR(gemm(ly.gate_proj, b_h.as<uint16_t>(), b_gate.as<uint16_t>(), n, Impl::kFfn, Impl::kHidden));
     TS_RETURN_IF_ERROR(gemm(ly.up_proj, b_h.as<uint16_t>(), b_up.as<uint16_t>(), n, Impl::kFfn, Impl::kHidden));
     TS_RETURN_IF_ERROR(geglu_mul(*d.stream, b_gate.as<uint16_t>(), b_up.as<uint16_t>(), b_mlp.as<uint16_t>(), n, Impl::kFfn,
                                  Impl::kFfn, Impl::kFfnPad));
     TS_RETURN_IF_ERROR(gemm(ly.down_proj, b_mlp.as<uint16_t>(), b_tmp.as<uint16_t>(), n, Impl::kHidden, Impl::kFfnPad));
-    hipLaunchKernelGGL(g4v::rmsnorm_bf16_kernel, dim3(n), dim3(256), 0, hs, b_tmp.as<uint16_t>(), Impl::kHidden,
-                       ly.post_ffn_norm, b_h.as<uint16_t>(), Impl::kHidden, n, Impl::kHidden, Impl::kEps);
+    TS_RETURN_IF_ERROR(TS_LAUNCH(g4v::rmsnorm_bf16_kernel, dim3(n), dim3(256), 0, *d.stream, b_tmp.as<uint16_t>(),
+                                 Impl::kHidden, ly.post_ffn_norm, b_h.as<uint16_t>(), Impl::kHidden, n, Impl::kHidden,
+                                 Impl::kEps));
     TS_RETURN_IF_ERROR(bf16_add_scale(*d.stream, b_x.as<uint16_t>(), b_h.as<uint16_t>(), nullptr, n, Impl::kHidden, Impl::kHidden));
   }
 
   // 5. 3x3 average pool + sqrt(hidden) + standardize + scaleless RMSNorm + projection to LM width.
-  hipLaunchKernelGGL(g4v::pool3x3_std_norm_kernel, dim3(m), dim3(256), 0, hs,
-                     b_x.as<uint16_t>(), d.std_bias, d.std_scale, b_pool.as<uint16_t>(), gh, gw, Impl::kHidden, Impl::kEps);
+  TS_RETURN_IF_ERROR(TS_LAUNCH(g4v::pool3x3_std_norm_kernel, dim3(m), dim3(256), 0, *d.stream,
+                               b_x.as<uint16_t>(), d.std_bias, d.std_scale, b_pool.as<uint16_t>(), gh, gw,
+                               Impl::kHidden, Impl::kEps));
   TS_RETURN_IF_ERROR(gemm(d.embed_proj, b_pool.as<uint16_t>(), b_out.as<uint16_t>(), m, d.out_dim, Impl::kHidden));
   TS_RETURN_IF_ERROR(d.stream->synchronize());
 

@@ -39,6 +39,7 @@ struct FolderPlan {
   std::shared_ptr<const constrain::Vocabulary> vocab;  // null: --constrained=false
   lm::LmEngineOptions engine;
   server::ApiServerOptions server;
+  bool spec_auto = false;           // resolve --spec-tokens=auto from device info in start()
   std::vector<std::string> report;  // startup lines: the model, its formats, the defaults in force
 };
 

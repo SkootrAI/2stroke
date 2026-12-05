@@ -119,6 +119,7 @@ Result<DeviceModel> upload_inkling2_mini_source(backend::Device& device, const M
   DeviceModel dm;
   ModelConfig cfg{};
   std::vector<TensorInfo> tensors;
+  std::unordered_map<std::string, float> host_scalars;
   uint64_t total_bytes = 0;
   int slot = 0;
 
@@ -138,6 +139,11 @@ Result<DeviceModel> upload_inkling2_mini_source(backend::Device& device, const M
         return Status::ok();
       },
       [&](const TensorInfo& ti, const uint8_t* data, size_t nbytes) -> Status {
+        if (ti.dtype == DType::kF32 && nbytes == sizeof(float)) {
+          float v = 1.0f;
+          std::memcpy(&v, data, sizeof(float));
+          host_scalars[ti.name] = v;
+        }
         size_t pos = 0;
         while (pos < nbytes) {
           const size_t n = std::min(piece, nbytes - pos);
@@ -157,8 +163,12 @@ Result<DeviceModel> upload_inkling2_mini_source(backend::Device& device, const M
   TS_RETURN_IF_ERROR(s);
   TS_RETURN_IF_ERROR(sync);
 
-  const uint32_t q8_group = convert_options.dense == DenseMode::kQ8 ? static_cast<uint32_t>(convert_options.group) : 0;
-  TS_RETURN_IF_ERROR(bind_model_weights(cfg, convert_options.dense, q8_group, tensors, dm.buffer.data(), &dm.weights));
+  const uint32_t q8_group =
+      (convert_options.dense == DenseMode::kQ8 || convert_options.dense == DenseMode::kNvfp4)
+          ? static_cast<uint32_t>(convert_options.group)
+          : 0;
+  TS_RETURN_IF_ERROR(
+      bind_model_weights(cfg, convert_options.dense, q8_group, tensors, dm.buffer.data(), &dm.weights, &host_scalars));
   dm.stats.bytes = total_bytes;
   dm.stats.seconds = timer.elapsed_s();
   size_t free1 = 0;

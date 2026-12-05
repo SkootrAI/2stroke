@@ -25,6 +25,7 @@ constexpr const char* kAllowTemplateFlag = "allow-unknown-template";
 
 const char* const kFlags[] = {
     "model", "device", "host", "port", "api-key-file", "max-seqs", "max-context", "served-model-name", "kv-dtype", "kv-gb",
+    "ngram-offload",
     "default-max-tokens", "prefill-budget", "prefill-chunk", "max-queued", "prefix-cache", "prefix-cache-ttl", "warm-graphs",
     "max-connections", "max-body", "constrained", "tenant-header", "tenant-from-user", "single-tenant", "default-reasoning",
     "default-reasoning-effort", "default-reasoning-budget", "max-reasoning-budget", "reasoning-answer-reserve",
@@ -146,6 +147,14 @@ Result<std::unique_ptr<FolderPlan>> plan_folder(const Config& cfg, const std::ve
   TS_ASSIGN_OR_RETURN(p.create.allow_untested, cfg.get_bool(kAllowUntestedFlag, false));
   TS_ASSIGN_OR_RETURN(const bool allow_template, cfg.get_bool(kAllowTemplateFlag, false));
   TS_ASSIGN_OR_RETURN(p.create.kv_type, lm::parse_kv_type(cfg.get_string("kv-dtype", "fp16")));
+  {
+    const std::string no = cfg.get_string("ngram-offload", "auto");
+    if (no == "auto") p.create.ngram_offload = family::NgramOffload::kAuto;
+    else if (no == "gpu") p.create.ngram_offload = family::NgramOffload::kGpu;
+    else if (no == "ram") p.create.ngram_offload = family::NgramOffload::kRam;
+    else if (no == "disk") p.create.ngram_offload = family::NgramOffload::kDisk;
+    else return invalid_argument("--ngram-offload must be auto, gpu, ram, or disk, got '%s'", weights::shown(no).c_str());
+  }
   lm::CoreOptions& co = p.engine.core;
   sched::SchedulerOptions& so = p.engine.scheduler;
   TS_ASSIGN_OR_RETURN(co.max_seqs, int_flag(cfg, "max-seqs", 16, 1, 64));
@@ -158,12 +167,47 @@ Result<std::unique_ptr<FolderPlan>> plan_folder(const Config& cfg, const std::ve
   TS_ASSIGN_OR_RETURN(const int ttl, int_flag(cfg, "prefix-cache-ttl", 30, 0, 10080));
   so.prefix_cache_ttl_s = 60.0 * ttl;
   TS_ASSIGN_OR_RETURN(so.single_tenant, cfg.get_bool("single-tenant", false));
-  const bool has_spec_tokens = cfg.get("spec-tokens").has_value();
+  const auto raw_spec_tokens = cfg.get("spec-tokens");
   TS_ASSIGN_OR_RETURN(const bool spec_flag, cfg.get_bool("spec", false));
-  TS_ASSIGN_OR_RETURN(const int req_spec_tokens, int_flag(cfg, "spec-tokens", 3, 0, 8));
-  const bool spec_enabled = has_spec_tokens ? (req_spec_tokens > 0) : spec_flag;
-  so.spec_tokens = spec_enabled ? req_spec_tokens : 0;
-  TS_ASSIGN_OR_RETURN(so.spec_max_batch, int_flag(cfg, "spec-max-batch", 1, 1, 16));
+  int req_spec_single = 2;
+  int req_spec_batch = 1;
+  bool spec_enabled = spec_flag;
+  bool spec_auto = spec_flag && !raw_spec_tokens.has_value();
+  if (raw_spec_tokens.has_value()) {
+    const std::string& v = *raw_spec_tokens;
+    auto parse_k = [](const std::string& s, int lo, int hi) -> Result<int> {
+      if (s.empty()) return invalid_argument("empty --spec-tokens value");
+      char* end = nullptr;
+      const long val = std::strtol(s.c_str(), &end, 10);
+      if (!end || *end != '\0' || val < lo || val > hi)
+        return invalid_argument("--spec-tokens: expected %d..%d, got '%s'", lo, hi, s.c_str());
+      return static_cast<int>(val);
+    };
+    if (v == "off" || v == "false" || v == "0") {
+      spec_enabled = false;
+      spec_auto = false;
+      req_spec_single = 0;
+      req_spec_batch = 0;
+    } else if (v == "auto" || v == "on" || v == "true") {
+      spec_enabled = true;
+      spec_auto = true;
+    } else if (const size_t colon = v.find(':'); colon != std::string::npos) {
+      TS_ASSIGN_OR_RETURN(req_spec_single, parse_k(v.substr(0, colon), 1, 8));
+      TS_ASSIGN_OR_RETURN(req_spec_batch, parse_k(v.substr(colon + 1), 0, 8));
+      spec_enabled = true;
+      spec_auto = false;
+    } else {
+      TS_ASSIGN_OR_RETURN(const int k, parse_k(v, 0, 8));
+      spec_enabled = (k > 0);
+      spec_auto = false;
+      req_spec_single = k;
+      req_spec_batch = k;
+    }
+  }
+  p.spec_auto = spec_auto;
+  so.spec_tokens = spec_enabled ? req_spec_single : 0;
+  so.spec_batch_tokens = spec_enabled ? req_spec_batch : 0;
+  TS_ASSIGN_OR_RETURN(so.spec_max_batch, int_flag(cfg, "spec-max-batch", 8, 1, 16));
   TS_ASSIGN_OR_RETURN(so.spec_default, cfg.get_bool("spec-default", spec_enabled));
   TS_ASSIGN_OR_RETURN(so.spec_truncated, cfg.get_bool("spec-truncated", true));
   TS_ASSIGN_OR_RETURN(const bool constrained, cfg.get_bool("constrained", true));
@@ -225,7 +269,7 @@ Result<std::unique_ptr<FolderPlan>> plan_folder(const Config& cfg, const std::ve
   info.id = cfg.get_string("served-model-name", spec.name);
   info.max_context = co.max_context;
   info.vocab_size = spec.sample_rows;
-  info.reply = p.chat->reply_format();
+  info.reply = (serve.reply.think_open >= 0 && !serve.reply.forced_close.empty()) ? serve.reply : p.chat->reply_format();
   info.reply.end_of_turn = serve.stop_ids;  // the model's own end ids
   info.end_of_turn = serve.stop_ids[0];
   info.content_thinking = info.reply.think_open;
@@ -292,6 +336,19 @@ Result<std::unique_ptr<FolderServer>> FolderServer::start(std::unique_ptr<Folder
     return m.status().message().find("allow_untested") != std::string::npos ? m.status().with_context(std::string("--") + kAllowUntestedFlag + " serves it")
                                                                              : m.status().with_context("loading the model");
   p.model.reset();  // the weights are on the device
+  if (p.spec_auto) {
+    const backend::DeviceInfo& di = device.info();
+    const bool is_apu = di.integrated || di.arch == "gfx1151" || di.arch.rfind("apple", 0) == 0;
+    if (is_apu) {
+      p.engine.scheduler.spec_tokens = 1;
+      p.engine.scheduler.spec_batch_tokens = 0;
+    } else {
+      p.engine.scheduler.spec_tokens = 1;
+      p.engine.scheduler.spec_batch_tokens = 1;
+    }
+    TS_LOG_INFO("2stroke-serve: speculative decoding auto -> %d:%d (%s, %s)", p.engine.scheduler.spec_tokens,
+                p.engine.scheduler.spec_batch_tokens, is_apu ? "APU/unified" : "discrete GPU", di.name.c_str());
+  }
   auto e = lm::create_lm_engine(device, std::move(m).value(), p.engine);
   if (!e.is_ok()) return e.status().with_context("starting the engine");
   s->engine_ = std::move(e).value();
@@ -315,7 +372,7 @@ FolderServer::~FolderServer() { stop(0); }
 
 const char* folder_usage() {
   return "  a model folder takes: --model --device --host --port --api-key-file --max-seqs --max-context --served-model-name\n"
-         "  --kv-dtype --kv-gb --default-max-tokens --prefill-budget --prefill-chunk --max-queued --prefix-cache\n"
+         "  --kv-dtype --kv-gb --ngram-offload=auto|gpu|ram|disk --default-max-tokens --prefill-budget --prefill-chunk --max-queued --prefix-cache\n"
          "  --prefix-cache-ttl --warm-graphs --max-connections --max-body --constrained --tenant-header --tenant-from-user\n"
          "  --single-tenant --debug-log --debug-log-file, the reasoning flags, --allow-untested-model,\n"
          "  --allow-unknown-template, and --default-{temperature,top-p,top-k,min-p,presence-penalty,frequency-penalty,\n"

@@ -32,16 +32,39 @@ struct GemmParams {
   int m_first;
   Segments seg;
   Segments seg_up;
+  const uint8_t* next_codes;
+  const uint8_t* next_scales;
+  int next_n;
+  int next_k;
 };
 
-// Eight codes (one word) times a block scale (e4m3_f, which carries 2^14) as eight BF16 values.
+// Eight codes (one word) times a block scale as eight BF16 values.
 TS_DEVICE dev::u32x4 expand_word(uint32_t word, float s) {
   dev::u32x4 o;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && \
+    (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
+  uint32_t pr[4];
+  asm("{ .reg .b8 b0, b1, b2, b3; \n"
+      "  mov.b32 {b0, b1, b2, b3}, %4; \n"
+      "  cvt.rn.f16x2.e2m1x2 %0, b0; \n"
+      "  cvt.rn.f16x2.e2m1x2 %1, b1; \n"
+      "  cvt.rn.f16x2.e2m1x2 %2, b2; \n"
+      "  cvt.rn.f16x2.e2m1x2 %3, b3; }\n"
+      : "=r"(pr[0]), "=r"(pr[1]), "=r"(pr[2]), "=r"(pr[3])
+      : "r"(word));
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float f0 = half_lo(pr[j]) * s;
+    const float f1 = half_hi(pr[j]) * s;
+    o[j] = (__float_as_uint(f0) >> 16) | (__float_as_uint(f1) & 0xffff0000u);
+  }
+#else
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     const uint32_t pr = e2m1_pair(word, j);
     o[j] = (__float_as_uint(half_lo(pr) * s) >> 16) | (__float_as_uint(half_hi(pr) * s) & 0xffff0000u);
   }
+#endif
   return o;
 }
 
@@ -79,7 +102,13 @@ struct Nvfp4Source {
   TS_DEVICE void put(dev::u32x4* d) const {
 #pragma unroll
     for (int i = 0; i < kC; ++i) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && \
+    (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
+      const float s0 = half_lo(((s[i] & 0x7fu) << 7) | ((s[i] & 0x80u) << 8)) * 256.0f;
+      const float s1 = half_lo((((s[i] >> 8) & 0x7fu) << 7) | (((s[i] >> 8) & 0x80u) << 8)) * 256.0f;
+#else
       const float s0 = e4m3_f(s[i]), s1 = e4m3_f(s[i] >> 8);
+#endif
 #pragma unroll
       for (int w = 0; w < 4; ++w) d[i * 4 + w] = expand_word(q[i][w], w < 2 ? s0 : s1);
     }

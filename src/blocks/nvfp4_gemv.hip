@@ -57,6 +57,10 @@ Status plan_gemv(const Nvfp4Args& a, GemvParams* out, int* blocks) {
   p.residual = a.residual;
   p.ld_residual = a.ld_residual;
   p.glu = a.glu ? 1 : 0;
+  p.x_seg[0] = a.x_seg[0];
+  p.x_seg[1] = a.x_seg[1];
+  p.seg_row[0] = a.seg_row[0];
+  p.seg_row[1] = a.seg_row[1];
   // The smallest K split that gives enough warps, with at least 4 steps a slice.
   const int bands = a.w.n / 16;
   const int most = a.glu ? 2 : 3;  // SwiGLU needs two row warps a block
@@ -79,14 +83,17 @@ Status plan_gemv_on(backend::Stream& s, const Nvfp4Args& a, GemvParams* p, int* 
 }  // namespace nvfp4_detail
 
 Status nvfp4_gemv(backend::Stream& s, const Nvfp4Args& a) {
-  if (nvfp4_split(device_arch(s), a.w.k) >= 0 && has_nvfp4_gemv_copy(a)) return nvfp4_gemv_copy(s, a);
+  if (!a.x_seg[0] && a.tokens <= 4 && nvfp4_split(device_arch(s), a.w.k) >= 0 && has_nvfp4_gemv_copy(a))
+    return nvfp4_gemv_copy(s, a);
   nvfp4_detail::GemvParams p;
   int blocks = 0;
   TS_RETURN_IF_ERROR(nvfp4_detail::plan_gemv_on(s, a, &p, &blocks));
   switch (a.tokens) {
     case 1: return nvfp4_detail::launch_gemv<1, dev::RuntimeShape>(s, p, blocks);
     case 2: return nvfp4_detail::launch_gemv<2, dev::RuntimeShape>(s, p, blocks);
-    default: return nvfp4_detail::launch_gemv<4, dev::RuntimeShape>(s, p, blocks);
+    case 3:
+    case 4: return nvfp4_detail::launch_gemv<4, dev::RuntimeShape>(s, p, blocks);
+    default: return nvfp4_detail::launch_gemv<8, dev::RuntimeShape>(s, p, blocks);
   }
 }
 

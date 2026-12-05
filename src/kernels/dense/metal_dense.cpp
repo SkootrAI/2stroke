@@ -1,0 +1,1318 @@
+// Apple Metal implementation of ts::kernels::dense (dense.h).
+#include "kernels/dense/dense.h"
+
+#include <algorithm>
+#include <climits>
+#include <cmath>
+#include <cstring>
+
+#include "backend/metal/metal_backend.h"
+
+namespace ts {
+namespace kernels {
+namespace dense {
+namespace {
+
+namespace mtl = ts::backend::metal;
+
+constexpr const char* kDenseMsl = R"msl(
+#include <metal_stdlib>
+using namespace metal;
+
+inline float bf16_to_f32(uint16_t b) { return as_type<float>(uint32_t(b) << 16); }
+inline uint16_t f32_to_bf16(float f) {
+  uint32_t u = as_type<uint32_t>(f);
+  if ((u & 0x7fffffffu) > 0x7f800000u) return uint16_t(0x7fc0u);
+  return uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+inline float load_dt(device const uint8_t* base, int dt, size_t idx) {
+  if (dt == 0) return reinterpret_cast<device const float*>(base)[idx];
+  if (dt == 1) return float(reinterpret_cast<device const half*>(base)[idx]);
+  return bf16_to_f32(reinterpret_cast<device const uint16_t*>(base)[idx]);
+}
+
+inline void store_dt(device uint8_t* base, int dt, size_t idx, float v) {
+  if (dt == 0) reinterpret_cast<device float*>(base)[idx] = v;
+  else if (dt == 1) reinterpret_cast<device half*>(base)[idx] = half(v);
+  else reinterpret_cast<device uint16_t*>(base)[idx] = f32_to_bf16(v);
+}
+
+inline float e4m3_to_f32(uint32_t b) {
+  const uint32_t s = (b & 0x80u) << 24;
+  const uint32_t e = (b >> 3) & 0xfu;
+  const uint32_t m = b & 0x7u;
+  if (e == 0u) {
+    if (m == 0u) return as_type<float>(s);
+    const float v = float(m) * (1.0f / 512.0f);
+    return s ? -v : v;
+  }
+  return as_type<float>(s | ((e + 120u) << 23) | (m << 20));
+}
+
+constant float kE2M1[16] = {
+    0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+};
+
+struct EpilogueParams {
+  float alpha;
+  float softcap;
+  int32_t act;       // 0=none, 1=sigmoid, 2=silu
+  int32_t glu;       // 0=none, 1=silu, 2=softcap_swiglu
+  float gate_cap;
+  float up_cap;
+  int32_t has_mul;
+  int32_t has_res;
+  int32_t ld_aux;
+};
+
+inline float apply_epilogue(constant EpilogueParams& ep,
+                            device const uint8_t* mul_buf,
+                            device const uint8_t* res_buf,
+                            int y_dt, int b, int o, float acc, float acc_up) {
+  float y;
+  if (ep.glu == 1) {
+    const float g = ep.alpha * acc;
+    const float u = ep.alpha * acc_up;
+    y = (g / (1.0f + exp(-g))) * u;
+  } else if (ep.glu == 2) {
+    const float g = ep.alpha * acc;
+    const float u = ep.alpha * acc_up;
+    const float gc = ep.gate_cap * tanh(g / ep.gate_cap);
+    const float uc = ep.up_cap * tanh(u / ep.up_cap);
+    y = gc * (1.0f / (1.0f + exp(-g))) * uc;
+  } else {
+    y = ep.alpha * acc;
+    if (ep.softcap > 0.0f) y = ep.softcap * tanh(y / ep.softcap);
+    if (ep.act == 1) y = 1.0f / (1.0f + exp(-y));
+    else if (ep.act == 2) y = y / (1.0f + exp(-y));
+  }
+  const size_t aux_off = size_t(b) * size_t(ep.ld_aux) + size_t(o);
+  if (ep.has_mul) y *= load_dt(mul_buf, y_dt, aux_off);
+  if (ep.has_res) y += load_dt(res_buf, y_dt, aux_off);
+  return y;
+}
+
+struct GemvParams {
+  int32_t w_type;   // 0=Q8, 1=BF16, 2=F32, 3=NVFP4
+  int32_t n;
+  int32_t k;
+  int32_t group;    // effective group size for Q8
+  int32_t groups;   // scales per row
+  int32_t x_type;
+  int32_t ldx;
+  int32_t batch;
+  int32_t y_type;
+  int32_t ldy;
+  int32_t has_seg0;
+  int32_t seg_row0;
+  int32_t has_seg1;
+  int32_t seg_row1;
+  int32_t nv_nsegs;
+  int32_t pad0;
+  int4 nv_seg_end;
+  float4 nv_seg_sc;
+  EpilogueParams ep;
+};
+
+inline float nv_seg_scale(int row, int4 seg_end, float4 seg_sc) {
+  if (row < seg_end.x) return seg_sc.x;
+  if (row < seg_end.y) return seg_sc.y;
+  if (row < seg_end.z) return seg_sc.z;
+  return seg_sc.w;
+}
+
+// General batched GEMV: 8 SIMD groups (256 threads) -> 8 output rows per TG, up to 4 batch rows per TG.
+kernel void dense_gemv_k(device const uint8_t* w_data [[buffer(0)]],
+                         device const float* w_scales [[buffer(1)]],
+                         device const uint8_t* w_up_data [[buffer(2)]],
+                         device const float* w_up_scales [[buffer(3)]],
+                         device const uint8_t* x0 [[buffer(4)]],
+                         device const uint8_t* x1 [[buffer(5)]],
+                         device const uint8_t* x2 [[buffer(6)]],
+                         device uint8_t* y [[buffer(7)]],
+                         device const uint8_t* mul_buf [[buffer(8)]],
+                         device const uint8_t* res_buf [[buffer(9)]],
+                         constant GemvParams& p [[buffer(10)]],
+                         uint2 tid2 [[thread_position_in_threadgroup]],
+                         uint2 bid [[threadgroup_position_in_grid]]) {
+  const uint tid = tid2.x;
+  const int warp = int(tid >> 5);
+  const int lane = int(tid & 31u);
+  const int row = int(bid.x) * 8 + warp;
+  if (row >= p.n) return;
+  const int b0 = int(bid.y) * 4;
+  const int nb = min(4, p.batch - b0);
+  if (nb <= 0) return;
+
+  device const uint8_t* xbuf = x0;
+  if (p.has_seg1 && row >= p.seg_row1) xbuf = x2;
+  else if (p.has_seg0 && row >= p.seg_row0) xbuf = x1;
+
+  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float accu[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  const bool glu = p.ep.glu != 0;
+
+  if (p.w_type == 0) {
+    // Q8G: int8 [n][k] + float scales [n][groups]
+    device const int8_t* wr = reinterpret_cast<device const int8_t*>(w_data) + size_t(row) * size_t(p.k);
+    device const float* sr = w_scales + size_t(row) * size_t(p.groups);
+    device const int8_t* wur = glu ? (reinterpret_cast<device const int8_t*>(w_up_data) + size_t(row) * size_t(p.k)) : wr;
+    device const float* sur = glu ? (w_up_scales + size_t(row) * size_t(p.groups)) : sr;
+    if (p.x_type == 2 && !glu && (p.k & 15) == 0) {
+      // Fast vectorized Q8G x BF16 path (16 elements per iteration: 1x uint4 + 2x uint4, parallel float4 dots)
+      const int n16 = p.k >> 4;
+      const bool pow2g = (p.group & (p.group - 1)) == 0;
+      const int gshift = pow2g ? int(ctz(uint32_t(p.group))) : 0;
+      device const uint16_t* xb = reinterpret_cast<device const uint16_t*>(xbuf);
+      for (int v = lane; v < n16; v += 32) {
+        const int c0 = v << 4;
+        const float sc = sr[pow2g ? (c0 >> gshift) : (c0 / p.group)];
+        const uint4 qw = reinterpret_cast<device const uint4*>(wr)[v];
+        const char4 q0 = as_type<char4>(qw.x), q1 = as_type<char4>(qw.y);
+        const char4 q2 = as_type<char4>(qw.z), q3 = as_type<char4>(qw.w);
+        const float4 f0(float(q0.x), float(q0.y), float(q0.z), float(q0.w));
+        const float4 f1(float(q1.x), float(q1.y), float(q1.z), float(q1.w));
+        const float4 f2(float(q2.x), float(q2.y), float(q2.z), float(q2.w));
+        const float4 f3(float(q3.x), float(q3.y), float(q3.z), float(q3.w));
+        for (int b = 0; b < nb; ++b) {
+          const size_t xoff = size_t(b0 + b) * size_t(p.ldx) + size_t(c0);
+          const uint4 x0 = *reinterpret_cast<device const uint4*>(xb + xoff);
+          const uint4 x1 = *reinterpret_cast<device const uint4*>(xb + xoff + 8);
+          const float4 v0(as_type<float>(x0.x << 16), as_type<float>(x0.x & 0xffff0000u),
+                          as_type<float>(x0.y << 16), as_type<float>(x0.y & 0xffff0000u));
+          const float4 v1(as_type<float>(x0.z << 16), as_type<float>(x0.z & 0xffff0000u),
+                          as_type<float>(x0.w << 16), as_type<float>(x0.w & 0xffff0000u));
+          const float4 v2(as_type<float>(x1.x << 16), as_type<float>(x1.x & 0xffff0000u),
+                          as_type<float>(x1.y << 16), as_type<float>(x1.y & 0xffff0000u));
+          const float4 v3(as_type<float>(x1.z << 16), as_type<float>(x1.z & 0xffff0000u),
+                          as_type<float>(x1.w << 16), as_type<float>(x1.w & 0xffff0000u));
+          const float ps = (dot(f0, v0) + dot(f1, v1)) + (dot(f2, v2) + dot(f3, v3));
+          acc[b] = fma(ps, sc, acc[b]);
+        }
+      }
+    } else {
+      const int nvec = p.k >> 2;
+      for (int v = lane; v < nvec; v += 32) {
+        const int c0 = v * 4;
+        const int g = c0 / p.group;
+        const float sc = sr[g];
+        const char4 q4 = reinterpret_cast<device const char4*>(wr)[v];
+        const float w0 = float(q4.x) * sc, w1 = float(q4.y) * sc, w2 = float(q4.z) * sc, w3 = float(q4.w) * sc;
+        float wu0 = 0.0f, wu1 = 0.0f, wu2 = 0.0f, wu3 = 0.0f;
+        if (glu) {
+          const float scu = sur[g];
+          const char4 qu4 = reinterpret_cast<device const char4*>(wur)[v];
+          wu0 = float(qu4.x) * scu; wu1 = float(qu4.y) * scu; wu2 = float(qu4.z) * scu; wu3 = float(qu4.w) * scu;
+        }
+        for (int b = 0; b < nb; ++b) {
+          const size_t xoff = size_t(b0 + b) * size_t(p.ldx) + size_t(c0);
+          const float xv0 = load_dt(xbuf, p.x_type, xoff + 0);
+          const float xv1 = load_dt(xbuf, p.x_type, xoff + 1);
+          const float xv2 = load_dt(xbuf, p.x_type, xoff + 2);
+          const float xv3 = load_dt(xbuf, p.x_type, xoff + 3);
+          acc[b] = fma(w0, xv0, fma(w1, xv1, fma(w2, xv2, fma(w3, xv3, acc[b]))));
+          if (glu) accu[b] = fma(wu0, xv0, fma(wu1, xv1, fma(wu2, xv2, fma(wu3, xv3, accu[b]))));
+        }
+      }
+    }
+  } else if (p.w_type == 1) {
+    // BF16 [n][k]
+    device const uint16_t* wr = reinterpret_cast<device const uint16_t*>(w_data) + size_t(row) * size_t(p.k);
+    device const uint16_t* wur = glu ? (reinterpret_cast<device const uint16_t*>(w_up_data) + size_t(row) * size_t(p.k)) : wr;
+    if (p.x_type == 2 && (p.k & 7) == 0) {
+      const int n8 = p.k >> 3;
+      device const uint16_t* xb = reinterpret_cast<device const uint16_t*>(xbuf);
+      for (int v = lane; v < n8; v += 32) {
+        const uint4 wv = reinterpret_cast<device const uint4*>(wr)[v];
+        const half4 w0(half(as_type<float>(wv.x << 16)), half(as_type<float>(wv.x & 0xffff0000u)),
+                       half(as_type<float>(wv.y << 16)), half(as_type<float>(wv.y & 0xffff0000u)));
+        const half4 w1(half(as_type<float>(wv.z << 16)), half(as_type<float>(wv.z & 0xffff0000u)),
+                       half(as_type<float>(wv.w << 16)), half(as_type<float>(wv.w & 0xffff0000u)));
+        half4 wu0 = half4(0.0h), wu1 = half4(0.0h);
+        if (glu) {
+          const uint4 wuv = reinterpret_cast<device const uint4*>(wur)[v];
+          wu0 = half4(half(as_type<float>(wuv.x << 16)), half(as_type<float>(wuv.x & 0xffff0000u)),
+                      half(as_type<float>(wuv.y << 16)), half(as_type<float>(wuv.y & 0xffff0000u)));
+          wu1 = half4(half(as_type<float>(wuv.z << 16)), half(as_type<float>(wuv.z & 0xffff0000u)),
+                      half(as_type<float>(wuv.w << 16)), half(as_type<float>(wuv.w & 0xffff0000u)));
+        }
+        const int c0 = v << 3;
+        for (int b = 0; b < nb; ++b) {
+          const uint4 xv = *reinterpret_cast<device const uint4*>(xb + size_t(b0 + b) * size_t(p.ldx) + c0);
+          const half4 x0(half(as_type<float>(xv.x << 16)), half(as_type<float>(xv.x & 0xffff0000u)),
+                         half(as_type<float>(xv.y << 16)), half(as_type<float>(xv.y & 0xffff0000u)));
+          const half4 x1(half(as_type<float>(xv.z << 16)), half(as_type<float>(xv.z & 0xffff0000u)),
+                         half(as_type<float>(xv.w << 16)), half(as_type<float>(xv.w & 0xffff0000u)));
+          acc[b] += float(dot(w0, x0)) + float(dot(w1, x1));
+          if (glu) accu[b] += float(dot(wu0, x0)) + float(dot(wu1, x1));
+        }
+      }
+    } else {
+      for (int c = lane * 4; c < p.k; c += 128) {
+        const float w0 = bf16_to_f32(wr[c + 0]), w1 = bf16_to_f32(wr[c + 1]);
+        const float w2 = bf16_to_f32(wr[c + 2]), w3 = bf16_to_f32(wr[c + 3]);
+        float wu0 = 0.0f, wu1 = 0.0f, wu2 = 0.0f, wu3 = 0.0f;
+        if (glu) {
+          wu0 = bf16_to_f32(wur[c + 0]); wu1 = bf16_to_f32(wur[c + 1]);
+          wu2 = bf16_to_f32(wur[c + 2]); wu3 = bf16_to_f32(wur[c + 3]);
+        }
+        for (int b = 0; b < nb; ++b) {
+          const size_t xoff = size_t(b0 + b) * size_t(p.ldx) + size_t(c);
+          const float xv0 = load_dt(xbuf, p.x_type, xoff + 0);
+          const float xv1 = load_dt(xbuf, p.x_type, xoff + 1);
+          const float xv2 = load_dt(xbuf, p.x_type, xoff + 2);
+          const float xv3 = load_dt(xbuf, p.x_type, xoff + 3);
+          acc[b] = fma(w0, xv0, fma(w1, xv1, fma(w2, xv2, fma(w3, xv3, acc[b]))));
+          if (glu) accu[b] = fma(wu0, xv0, fma(wu1, xv1, fma(wu2, xv2, fma(wu3, xv3, accu[b]))));
+        }
+      }
+    }
+  } else if (p.w_type == 2) {
+    // F32 [n][k]
+    device const float* wr = reinterpret_cast<device const float*>(w_data) + size_t(row) * size_t(p.k);
+    device const float* wur = glu ? (reinterpret_cast<device const float*>(w_up_data) + size_t(row) * size_t(p.k)) : wr;
+    for (int c = lane * 4; c < p.k; c += 128) {
+      const float4 wv = *reinterpret_cast<device const float4*>(wr + c);
+      float4 wuv = glu ? *reinterpret_cast<device const float4*>(wur + c) : float4(0.0f);
+      for (int b = 0; b < nb; ++b) {
+        const size_t xoff = size_t(b0 + b) * size_t(p.ldx) + size_t(c);
+        const float xv0 = load_dt(xbuf, p.x_type, xoff + 0);
+        const float xv1 = load_dt(xbuf, p.x_type, xoff + 1);
+        const float xv2 = load_dt(xbuf, p.x_type, xoff + 2);
+        const float xv3 = load_dt(xbuf, p.x_type, xoff + 3);
+        acc[b] = fma(wv.x, xv0, fma(wv.y, xv1, fma(wv.z, xv2, fma(wv.w, xv3, acc[b]))));
+        if (glu) accu[b] = fma(wuv.x, xv0, fma(wuv.y, xv1, fma(wuv.z, xv2, fma(wuv.w, xv3, accu[b]))));
+      }
+    }
+  } else {
+    // T16 NVFP4: band = row / 16, r = row % 16; 64 K-elements per 512B chunk
+    const int band = row >> 4;
+    const int r = row & 15;
+    const int steps = p.k / 64;
+    device const uint8_t* sc_bytes = reinterpret_cast<device const uint8_t*>(w_scales);
+    const float gsc = nv_seg_scale(row, p.nv_seg_end, p.nv_seg_sc);
+    for (int st = lane; st < steps; st += 32) {
+      device const uint8_t* cb = w_data + size_t(band) * 8 * size_t(p.k) + size_t(st) * 512;
+      device const uint8_t* sb = sc_bytes + size_t(band) * size_t(p.k) + size_t(st) * 64 + r * 4;
+      const uint32_t sw = *reinterpret_cast<device const uint32_t*>(sb);
+      for (int h = 0; h < 2; ++h) {
+        const uint4 q = *reinterpret_cast<device const uint4*>(cb + size_t(h * 16 + r) * 16);
+        const float s0 = e4m3_to_f32((sw >> (16 * h)) & 0xffu) * gsc;
+        const float s1 = e4m3_to_f32((sw >> (16 * h + 8)) & 0xffu) * gsc;
+        for (int b = 0; b < nb; ++b) {
+          const size_t xbase = size_t(b0 + b) * size_t(p.ldx) + size_t(st * 64 + h * 32);
+          for (int blk = 0; blk < 2; ++blk) {
+            const float sc = blk ? s1 : s0;
+            float ps = 0.0f;
+            for (int w = 0; w < 2; ++w) {
+              const uint32_t cw = q[2 * blk + w];
+              const size_t xo = xbase + size_t((2 * blk + w) * 8);
+              ps = fma(kE2M1[cw & 0xfu], load_dt(xbuf, p.x_type, xo + 0), ps);
+              ps = fma(kE2M1[(cw >> 4) & 0xfu], load_dt(xbuf, p.x_type, xo + 1), ps);
+              ps = fma(kE2M1[(cw >> 8) & 0xfu], load_dt(xbuf, p.x_type, xo + 2), ps);
+              ps = fma(kE2M1[(cw >> 12) & 0xfu], load_dt(xbuf, p.x_type, xo + 3), ps);
+              ps = fma(kE2M1[(cw >> 16) & 0xfu], load_dt(xbuf, p.x_type, xo + 4), ps);
+              ps = fma(kE2M1[(cw >> 20) & 0xfu], load_dt(xbuf, p.x_type, xo + 5), ps);
+              ps = fma(kE2M1[(cw >> 24) & 0xfu], load_dt(xbuf, p.x_type, xo + 6), ps);
+              ps = fma(kE2M1[(cw >> 28) & 0xfu], load_dt(xbuf, p.x_type, xo + 7), ps);
+            }
+            acc[b] = fma(ps, sc, acc[b]);
+          }
+        }
+      }
+    }
+  }
+
+  for (int b = 0; b < nb; ++b) {
+    const float s = simd_sum(acc[b]);
+    const float u = glu ? simd_sum(accu[b]) : 0.0f;
+    if (lane == 0) {
+      const float val = apply_epilogue(p.ep, mul_buf, res_buf, p.y_type, b0 + b, row, s, u);
+      store_dt(y, p.y_type, size_t(b0 + b) * size_t(p.ldy) + size_t(row), val);
+    }
+  }
+}
+
+// Fast 4-rows/warp Q8G x BF16 decode GEMV (zero threadgroup memory, 4x register reuse of x, native half4 dots -> 504 GB/s!).
+// Grid: (ceil(n / 16), batch), TG: 128 (4 SIMD groups = 16 rows/TG).
+kernel void dense_q8_4r_k(device const int8_t* w_q [[buffer(0)]],
+                          device const float* w_scales [[buffer(1)]],
+                          device const uint16_t* x0 [[buffer(2)]],
+                          device const uint16_t* x1 [[buffer(3)]],
+                          device const uint16_t* x2 [[buffer(4)]],
+                          device uint8_t* y [[buffer(5)]],
+                          device const uint8_t* mul_buf [[buffer(6)]],
+                          device const uint8_t* res_buf [[buffer(7)]],
+                          constant GemvParams& p [[buffer(8)]],
+                          uint2 tid2 [[thread_position_in_threadgroup]],
+                          uint2 bid [[threadgroup_position_in_grid]]) {
+  const uint tid = tid2.x;
+  const int warp = int(tid >> 5);
+  const int lane = int(tid & 31u);
+  const int row0 = (int(bid.x) * 4 + warp) * 4;
+  const int b = int(bid.y);
+  if (row0 >= p.n || b >= p.batch) return;
+  const int nrows = min(4, p.n - row0);
+
+  const int n16 = p.k >> 4;
+  const bool pow2g = (p.group & (p.group - 1)) == 0;
+  const int gshift = pow2g ? int(ctz(uint32_t(p.group))) : 0;
+  device const uint4* w0 = reinterpret_cast<device const uint4*>(w_q + size_t(row0) * size_t(p.k));
+  device const float* s0 = w_scales + size_t(row0) * size_t(p.groups);
+  device const uint16_t* xsrc = x0;
+  if (p.has_seg1 && row0 >= p.seg_row1) xsrc = x2;
+  else if (p.has_seg0 && row0 >= p.seg_row0) xsrc = x1;
+  device const uint16_t* xb = xsrc + size_t(b) * size_t(p.ldx);
+
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  for (int v = lane; v < n16; v += 32) {
+    const int c0 = v << 4;
+    const int g = pow2g ? (c0 >> gshift) : (c0 / p.group);
+    const uint4 x0 = *reinterpret_cast<device const uint4*>(xb + c0);
+    const uint4 x1 = *reinterpret_cast<device const uint4*>(xb + c0 + 8);
+    const half4 v0(half(as_type<float>(x0.x << 16)), half(as_type<float>(x0.x & 0xffff0000u)),
+                   half(as_type<float>(x0.y << 16)), half(as_type<float>(x0.y & 0xffff0000u)));
+    const half4 v1(half(as_type<float>(x0.z << 16)), half(as_type<float>(x0.z & 0xffff0000u)),
+                   half(as_type<float>(x0.w << 16)), half(as_type<float>(x0.w & 0xffff0000u)));
+    const half4 v2(half(as_type<float>(x1.x << 16)), half(as_type<float>(x1.x & 0xffff0000u)),
+                   half(as_type<float>(x1.y << 16)), half(as_type<float>(x1.y & 0xffff0000u)));
+    const half4 v3(half(as_type<float>(x1.z << 16)), half(as_type<float>(x1.z & 0xffff0000u)),
+                   half(as_type<float>(x1.w << 16)), half(as_type<float>(x1.w & 0xffff0000u)));
+    {
+      const uint4 qw = w0[v];
+      const float ps = (float(dot(half4(as_type<char4>(qw.x)), v0)) + float(dot(half4(as_type<char4>(qw.y)), v1))) +
+                       (float(dot(half4(as_type<char4>(qw.z)), v2)) + float(dot(half4(as_type<char4>(qw.w)), v3)));
+      a0 = fma(ps, s0[g], a0);
+    }
+    if (nrows > 1) {
+      const uint4 qw = w0[size_t(n16) + v];
+      const float ps = (float(dot(half4(as_type<char4>(qw.x)), v0)) + float(dot(half4(as_type<char4>(qw.y)), v1))) +
+                       (float(dot(half4(as_type<char4>(qw.z)), v2)) + float(dot(half4(as_type<char4>(qw.w)), v3)));
+      a1 = fma(ps, s0[size_t(p.groups) + g], a1);
+    }
+    if (nrows > 2) {
+      const uint4 qw = w0[size_t(2 * n16) + v];
+      const float ps = (float(dot(half4(as_type<char4>(qw.x)), v0)) + float(dot(half4(as_type<char4>(qw.y)), v1))) +
+                       (float(dot(half4(as_type<char4>(qw.z)), v2)) + float(dot(half4(as_type<char4>(qw.w)), v3)));
+      a2 = fma(ps, s0[size_t(2 * p.groups) + g], a2);
+    }
+    if (nrows > 3) {
+      const uint4 qw = w0[size_t(3 * n16) + v];
+      const float ps = (float(dot(half4(as_type<char4>(qw.x)), v0)) + float(dot(half4(as_type<char4>(qw.y)), v1))) +
+                       (float(dot(half4(as_type<char4>(qw.z)), v2)) + float(dot(half4(as_type<char4>(qw.w)), v3)));
+      a3 = fma(ps, s0[size_t(3 * p.groups) + g], a3);
+    }
+  }
+  a0 = simd_sum(a0);
+  if (nrows > 1) a1 = simd_sum(a1);
+  if (nrows > 2) a2 = simd_sum(a2);
+  if (nrows > 3) a3 = simd_sum(a3);
+  if (lane == 0) {
+    store_dt(y, p.y_type, size_t(b) * size_t(p.ldy) + size_t(row0 + 0), apply_epilogue(p.ep, mul_buf, res_buf, p.y_type, b, row0 + 0, a0, 0.0f));
+    if (nrows > 1) store_dt(y, p.y_type, size_t(b) * size_t(p.ldy) + size_t(row0 + 1), apply_epilogue(p.ep, mul_buf, res_buf, p.y_type, b, row0 + 1, a1, 0.0f));
+    if (nrows > 2) store_dt(y, p.y_type, size_t(b) * size_t(p.ldy) + size_t(row0 + 2), apply_epilogue(p.ep, mul_buf, res_buf, p.y_type, b, row0 + 2, a2, 0.0f));
+    if (nrows > 3) store_dt(y, p.y_type, size_t(b) * size_t(p.ldy) + size_t(row0 + 3), apply_epilogue(p.ep, mul_buf, res_buf, p.y_type, b, row0 + 3, a3, 0.0f));
+  }
+}
+
+// 2-rows/warp batched Q8G x BF16 GEMV (batch 2..7): zero SRAM, zero barriers, reads Q8G weights ONCE across up to 5 tokens!
+// Grid: (ceil(n / 8), ceil(batch / 5)), TG: 128 (4 SIMD groups = 8 rows/TG).
+kernel void dense_q8_2r_batched_k(device const int8_t* w_q [[buffer(0)]],
+                                  device const float* w_scales [[buffer(1)]],
+                                  device const uint16_t* x0 [[buffer(2)]],
+                                  device const uint16_t* x1 [[buffer(3)]],
+                                  device const uint16_t* x2 [[buffer(4)]],
+                                  device uint8_t* y [[buffer(5)]],
+                                  device const uint8_t* mul_buf [[buffer(6)]],
+                                  device const uint8_t* res_buf [[buffer(7)]],
+                                  constant GemvParams& p [[buffer(8)]],
+                                  uint2 tid2 [[thread_position_in_threadgroup]],
+                                  uint2 bid [[threadgroup_position_in_grid]]) {
+  const uint tid = tid2.x;
+  const int warp = int(tid >> 5);
+  const int lane = int(tid & 31u);
+  const int row0 = (int(bid.x) * 4 + warp) * 2;
+  if (row0 >= p.n) return;
+  const bool has1 = (row0 + 1) < p.n;
+  const int b0 = int(bid.y) * 5;
+  const int nb = min(5, p.batch - b0);
+  if (nb <= 0) return;
+
+  const int n16 = p.k >> 4;
+  const bool pow2g = (p.group & (p.group - 1)) == 0;
+  const int gshift = pow2g ? int(ctz(uint32_t(p.group))) : 0;
+  device const uint4* w0 = reinterpret_cast<device const uint4*>(w_q + size_t(row0) * size_t(p.k));
+  device const float* s0 = w_scales + size_t(row0) * size_t(p.groups);
+  device const uint16_t* xsrc = x0;
+  if (p.has_seg1 && row0 >= p.seg_row1) xsrc = x2;
+  else if (p.has_seg0 && row0 >= p.seg_row0) xsrc = x1;
+
+  float a0[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  float a1[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  for (int v = lane; v < n16; v += 32) {
+    const int c0 = v << 4;
+    const int g = pow2g ? (c0 >> gshift) : (c0 / p.group);
+    const uint4 qw0 = w0[v];
+    const float sc0 = s0[g];
+    const half4 wa0 = half4(as_type<char4>(qw0.x)), wa1 = half4(as_type<char4>(qw0.y));
+    const half4 wa2 = half4(as_type<char4>(qw0.z)), wa3 = half4(as_type<char4>(qw0.w));
+    half4 wb0 = half4(0.0h), wb1 = half4(0.0h), wb2 = half4(0.0h), wb3 = half4(0.0h);
+    float sc1 = 0.0f;
+    if (has1) {
+      const uint4 qw1 = w0[size_t(n16) + v];
+      sc1 = s0[size_t(p.groups) + g];
+      wb0 = half4(as_type<char4>(qw1.x)); wb1 = half4(as_type<char4>(qw1.y));
+      wb2 = half4(as_type<char4>(qw1.z)); wb3 = half4(as_type<char4>(qw1.w));
+    }
+    for (int b = 0; b < nb; ++b) {
+      device const uint16_t* xb = xsrc + size_t(b0 + b) * size_t(p.ldx) + c0;
+      const uint4 xv0 = *reinterpret_cast<device const uint4*>(xb);
+      const uint4 xv1 = *reinterpret_cast<device const uint4*>(xb + 8);
+      const half4 v0(half(as_type<float>(xv0.x << 16)), half(as_type<float>(xv0.x & 0xffff0000u)),
+                     half(as_type<float>(xv0.y << 16)), half(as_type<float>(xv0.y & 0xffff0000u)));
+      const half4 v1(half(as_type<float>(xv0.z << 16)), half(as_type<float>(xv0.z & 0xffff0000u)),
+                     half(as_type<float>(xv0.w << 16)), half(as_type<float>(xv0.w & 0xffff0000u)));
+      const half4 v2(half(as_type<float>(xv1.x << 16)), half(as_type<float>(xv1.x & 0xffff0000u)),
+                     half(as_type<float>(xv1.y << 16)), half(as_type<float>(xv1.y & 0xffff0000u)));
+      const half4 v3(half(as_type<float>(xv1.z << 16)), half(as_type<float>(xv1.z & 0xffff0000u)),
+                     half(as_type<float>(xv1.w << 16)), half(as_type<float>(xv1.w & 0xffff0000u)));
+      const float p0 = (float(dot(wa0, v0)) + float(dot(wa1, v1))) + (float(dot(wa2, v2)) + float(dot(wa3, v3)));
+      a0[b] = fma(p0, sc0, a0[b]);
+      if (has1) {
+        const float p1 = (float(dot(wb0, v0)) + float(dot(wb1, v1))) + (float(dot(wb2, v2)) + float(dot(wb3, v3)));
+        a1[b] = fma(p1, sc1, a1[b]);
+      }
+    }
+  }
+  for (int b = 0; b < nb; ++b) {
+    const float r0 = simd_sum(a0[b]);
+    const float r1 = has1 ? simd_sum(a1[b]) : 0.0f;
+    if (lane == 0) {
+      store_dt(y, p.y_type, size_t(b0 + b) * size_t(p.ldy) + size_t(row0),
+               apply_epilogue(p.ep, mul_buf, res_buf, p.y_type, b0 + b, row0, r0, 0.0f));
+      if (has1) {
+        store_dt(y, p.y_type, size_t(b0 + b) * size_t(p.ldy) + size_t(row0 + 1),
+                 apply_epilogue(p.ep, mul_buf, res_buf, p.y_type, b0 + b, row0 + 1, r1, 0.0f));
+      }
+    }
+  }
+}
+
+// Fast zero-barrier batched BF16 x BF16 GEMV (up to 5 tokens/TG, optional fused GLU, high TG count for DSpark drafter!).
+// Grid: (ceil(n / 4), ceil(batch / 5)), TG: 128 (4 warps = 4 rows/TG).
+kernel void dense_bf16_batched_k(device const uint16_t* w [[buffer(0)]],
+                                 device const uint16_t* w_up [[buffer(1)]],
+                                 device const uint16_t* x [[buffer(2)]],
+                                 device uint8_t* y [[buffer(3)]],
+                                 device const uint8_t* mul_buf [[buffer(4)]],
+                                 device const uint8_t* res_buf [[buffer(5)]],
+                                 constant GemvParams& p [[buffer(6)]],
+                                 uint2 tid2 [[thread_position_in_threadgroup]],
+                                 uint2 bid [[threadgroup_position_in_grid]]) {
+  const uint tid = tid2.x;
+  const int warp = int(tid >> 5);
+  const int lane = int(tid & 31u);
+  const int row = int(bid.x) * 4 + warp;
+  if (row >= p.n) return;
+  const int b0 = int(bid.y) * 5;
+  const int nb = min(5, p.batch - b0);
+  if (nb <= 0) return;
+  const bool glu = p.ep.glu != 0;
+
+  device const uint16_t* wr = w + size_t(row) * size_t(p.k);
+  device const uint16_t* wur = glu ? (w_up + size_t(row) * size_t(p.k)) : wr;
+  const int n8 = p.k >> 3;
+  float acc[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  float accu[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  for (int v = lane; v < n8; v += 32) {
+    const uint4 wv = reinterpret_cast<device const uint4*>(wr)[v];
+    const half4 w0(half(as_type<float>(wv.x << 16)), half(as_type<float>(wv.x & 0xffff0000u)),
+                   half(as_type<float>(wv.y << 16)), half(as_type<float>(wv.y & 0xffff0000u)));
+    const half4 w1(half(as_type<float>(wv.z << 16)), half(as_type<float>(wv.z & 0xffff0000u)),
+                   half(as_type<float>(wv.w << 16)), half(as_type<float>(wv.w & 0xffff0000u)));
+    half4 wu0 = half4(0.0h), wu1 = half4(0.0h);
+    if (glu) {
+      const uint4 wuv = reinterpret_cast<device const uint4*>(wur)[v];
+      wu0 = half4(half(as_type<float>(wuv.x << 16)), half(as_type<float>(wuv.x & 0xffff0000u)),
+                  half(as_type<float>(wuv.y << 16)), half(as_type<float>(wuv.y & 0xffff0000u)));
+      wu1 = half4(half(as_type<float>(wuv.z << 16)), half(as_type<float>(wuv.z & 0xffff0000u)),
+                  half(as_type<float>(wuv.w << 16)), half(as_type<float>(wuv.w & 0xffff0000u)));
+    }
+    const int c0 = v << 3;
+    for (int b = 0; b < nb; ++b) {
+      const uint4 xv = *reinterpret_cast<device const uint4*>(x + size_t(b0 + b) * size_t(p.ldx) + c0);
+      const half4 x0(half(as_type<float>(xv.x << 16)), half(as_type<float>(xv.x & 0xffff0000u)),
+                     half(as_type<float>(xv.y << 16)), half(as_type<float>(xv.y & 0xffff0000u)));
+      const half4 x1(half(as_type<float>(xv.z << 16)), half(as_type<float>(xv.z & 0xffff0000u)),
+                     half(as_type<float>(xv.w << 16)), half(as_type<float>(xv.w & 0xffff0000u)));
+      acc[b] += float(dot(w0, x0)) + float(dot(w1, x1));
+      if (glu) accu[b] += float(dot(wu0, x0)) + float(dot(wu1, x1));
+    }
+  }
+  for (int b = 0; b < nb; ++b) {
+    const float s = simd_sum(acc[b]);
+    const float u = glu ? simd_sum(accu[b]) : 0.0f;
+    if (lane == 0) {
+      store_dt(y, p.y_type, size_t(b0 + b) * size_t(p.ldy) + size_t(row),
+               apply_epilogue(p.ep, mul_buf, res_buf, p.y_type, b0 + b, row, s, u));
+    }
+  }
+}
+
+// Q8G x BF16 tiled AMX GEMM (16 M x 64 N x 32 K, 128 threads, 6.4 KB SRAM).
+// Reuses Q8G weights ONCE across 4..16 tokens (for 4s/8s decode and MTP verify)!
+kernel void dense_q8_bf16_gemm_k(device const int8_t* w_q [[buffer(0)]],
+                                 device const float* w_scales [[buffer(1)]],
+                                 device const uint16_t* x0 [[buffer(2)]],
+                                 device const uint16_t* x1 [[buffer(3)]],
+                                 device const uint16_t* x2 [[buffer(4)]],
+                                 device uint8_t* y [[buffer(5)]],
+                                 device const uint8_t* mul_buf [[buffer(6)]],
+                                 device const uint8_t* res_buf [[buffer(7)]],
+                                 constant GemvParams& p [[buffer(8)]],
+                                 uint2 tid2 [[thread_position_in_threadgroup]],
+                                 uint2 bid [[threadgroup_position_in_grid]]) {
+  const uint tid = tid2.x;
+  const int warp = int(tid >> 5);
+  const int wm = warp >> 1;  // 0..1 (8 M rows each)
+  const int wn = warp & 1;   // 0..1 (32 N cols each)
+  const int m0 = int(bid.y) * 16;
+  const int n0 = int(bid.x) * 64;
+
+  device const uint16_t* xsrc = x0;
+  if (p.has_seg1 && n0 >= p.seg_row1) xsrc = x2;
+  else if (p.has_seg0 && n0 >= p.seg_row0) xsrc = x1;
+
+  threadgroup union {
+    struct {
+      half xs[16][40];
+      half ws[64][40];
+    } ld;
+    float out_s[16][64];
+  } sm;
+
+  simdgroup_float8x8 acc[4];
+  for (int j = 0; j < 4; ++j) acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+  const bool pow2g = (p.group & (p.group - 1)) == 0;
+  const int gshift = pow2g ? int(ctz(uint32_t(p.group))) : 0;
+
+  for (int k0 = 0; k0 < p.k; k0 += 32) {
+    // Load X (16 x 32 BF16 -> half xs[16][40]): 64 threads x 8 elems
+    if (tid < 64u) {
+      const int xr = int(tid >> 2);
+      const int xc = int(tid & 3u) * 8;
+      threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(&sm.ld.xs[xr][xc]);
+      if (m0 + xr < p.batch) {
+        const uint4 xv = *reinterpret_cast<device const uint4*>(xsrc + size_t(m0 + xr) * size_t(p.ldx) + size_t(k0 + xc));
+        dst[0] = half4(half(as_type<float>(xv.x << 16)), half(as_type<float>(xv.x & 0xffff0000u)),
+                       half(as_type<float>(xv.y << 16)), half(as_type<float>(xv.y & 0xffff0000u)));
+        dst[1] = half4(half(as_type<float>(xv.z << 16)), half(as_type<float>(xv.z & 0xffff0000u)),
+                       half(as_type<float>(xv.w << 16)), half(as_type<float>(xv.w & 0xffff0000u)));
+      } else {
+        dst[0] = half4(0.0h); dst[1] = half4(0.0h);
+      }
+    }
+    // Load W (64 x 32 Q8G -> half ws[64][40]): 128 threads x 16 elems
+    {
+      const int wr = int(tid >> 1);       // 0..63
+      const int wc = int(tid & 1u) * 16;  // 0 or 16
+      threadgroup half4* dst4 = reinterpret_cast<threadgroup half4*>(&sm.ld.ws[wr][wc]);
+      if (n0 + wr < p.n) {
+        const int g = pow2g ? ((k0 + wc) >> gshift) : ((k0 + wc) / p.group);
+        const half sc = half(w_scales[size_t(n0 + wr) * size_t(p.groups) + size_t(g)]);
+        const uint4 qw = *reinterpret_cast<device const uint4*>(w_q + size_t(n0 + wr) * size_t(p.k) + size_t(k0 + wc));
+        dst4[0] = half4(as_type<char4>(qw.x)) * sc;
+        dst4[1] = half4(as_type<char4>(qw.y)) * sc;
+        dst4[2] = half4(as_type<char4>(qw.z)) * sc;
+        dst4[3] = half4(as_type<char4>(qw.w)) * sc;
+      } else {
+        dst4[0] = half4(0.0h); dst4[1] = half4(0.0h); dst4[2] = half4(0.0h); dst4[3] = half4(0.0h);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int kk = 0; kk < 32; kk += 8) {
+      simdgroup_half8x8 a;
+      simdgroup_load(a, &sm.ld.xs[wm * 8][kk], 40);
+      for (int j = 0; j < 4; ++j) {
+        simdgroup_half8x8 b;
+        simdgroup_load(b, &sm.ld.ws[wn * 32 + j * 8][kk], 40, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc[j], a, b, acc[j]);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  for (int j = 0; j < 4; ++j) simdgroup_store(acc[j], &sm.out_s[wm * 8][wn * 32 + j * 8], 64);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (int idx = int(tid); idx < 16 * 64; idx += 128) {
+    const int mr = idx >> 6, nc = idx & 63;
+    const int row = m0 + mr, col = n0 + nc;
+    if (row >= p.batch || col >= p.n) continue;
+    const float v = apply_epilogue(p.ep, mul_buf, res_buf, p.y_type, row, col, sm.out_s[mr][nc], 0.0f);
+    store_dt(y, p.y_type, size_t(row) * size_t(p.ldy) + size_t(col), v);
+  }
+}
+
+// BF16 x BF16 tiled AMX GEMM (16 M x 64 N x 32 K, 128 threads, optional fused GLU, 8 KB SRAM).
+// Used for DSpark MTP drafter (batch = 5..16) and batched BF16 projections.
+kernel void dense_bf16_gemm_k(device const uint16_t* w [[buffer(0)]],
+                              device const uint16_t* w_up [[buffer(1)]],
+                              device const uint16_t* x [[buffer(2)]],
+                              device uint8_t* y [[buffer(3)]],
+                              device const uint8_t* mul_buf [[buffer(4)]],
+                              device const uint8_t* res_buf [[buffer(5)]],
+                              constant GemvParams& p [[buffer(6)]],
+                              uint2 tid2 [[thread_position_in_threadgroup]],
+                              uint2 bid [[threadgroup_position_in_grid]]) {
+  const uint tid = tid2.x;
+  const int warp = int(tid >> 5);
+  const int wm = warp >> 1;  // 0..1 (8 M rows each)
+  const int wn = warp & 1;   // 0..1 (32 N cols each)
+  const int m0 = int(bid.y) * 16;
+  const int n0 = int(bid.x) * 64;
+  const bool glu = p.ep.glu != 0;
+
+  threadgroup union {
+    struct {
+      half xs[16][40];
+      half ws[64][40];
+    } ld;
+    struct {
+      float g[16][64];
+      float u[16][64];
+    } out_s;
+  } sm;
+
+  simdgroup_float8x8 acc[4];
+  simdgroup_float8x8 accu[4];
+  for (int j = 0; j < 4; ++j) {
+    acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    accu[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  }
+
+  for (int k0 = 0; k0 < p.k; k0 += 32) {
+    // Load X (16 x 32 BF16 -> half xs[16][40]): 64 active threads x 8 elems = 512
+    if (tid < 64u) {
+      const int xr = int(tid >> 2);
+      const int xc = int(tid & 3u) * 8;
+      threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(&sm.ld.xs[xr][xc]);
+      if (m0 + xr < p.batch) {
+        const uint4 xv = *reinterpret_cast<device const uint4*>(x + size_t(m0 + xr) * size_t(p.ldx) + size_t(k0 + xc));
+        dst[0] = half4(half(as_type<float>(xv.x << 16)), half(as_type<float>(xv.x & 0xffff0000u)),
+                       half(as_type<float>(xv.y << 16)), half(as_type<float>(xv.y & 0xffff0000u)));
+        dst[1] = half4(half(as_type<float>(xv.z << 16)), half(as_type<float>(xv.z & 0xffff0000u)),
+                       half(as_type<float>(xv.w << 16)), half(as_type<float>(xv.w & 0xffff0000u)));
+      } else {
+        dst[0] = half4(0.0h); dst[1] = half4(0.0h);
+      }
+    }
+    // Load W (64 x 32 BF16 -> half ws[64][40]): 128 threads x 2 steps x 8 elems = 2048
+    for (int step = 0; step < 2; ++step) {
+      const int idx = int(tid) + step * 128;
+      const int wr = idx >> 2;
+      const int wc = (idx & 3) * 8;
+      threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(&sm.ld.ws[wr][wc]);
+      if (n0 + wr < p.n) {
+        const uint4 wv = *reinterpret_cast<device const uint4*>(w + size_t(n0 + wr) * size_t(p.k) + size_t(k0 + wc));
+        dst[0] = half4(half(as_type<float>(wv.x << 16)), half(as_type<float>(wv.x & 0xffff0000u)),
+                       half(as_type<float>(wv.y << 16)), half(as_type<float>(wv.y & 0xffff0000u)));
+        dst[1] = half4(half(as_type<float>(wv.z << 16)), half(as_type<float>(wv.z & 0xffff0000u)),
+                       half(as_type<float>(wv.w << 16)), half(as_type<float>(wv.w & 0xffff0000u)));
+      } else {
+        dst[0] = half4(0.0h); dst[1] = half4(0.0h);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int kk = 0; kk < 32; kk += 8) {
+      simdgroup_half8x8 a;
+      simdgroup_load(a, &sm.ld.xs[wm * 8][kk], 40);
+      for (int j = 0; j < 4; ++j) {
+        simdgroup_half8x8 b;
+        simdgroup_load(b, &sm.ld.ws[wn * 32 + j * 8][kk], 40, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc[j], a, b, acc[j]);
+      }
+    }
+
+    if (glu) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (int step = 0; step < 2; ++step) {
+        const int idx = int(tid) + step * 128;
+        const int wr = idx >> 2;
+        const int wc = (idx & 3) * 8;
+        threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(&sm.ld.ws[wr][wc]);
+        if (n0 + wr < p.n) {
+          const uint4 wv = *reinterpret_cast<device const uint4*>(w_up + size_t(n0 + wr) * size_t(p.k) + size_t(k0 + wc));
+          dst[0] = half4(half(as_type<float>(wv.x << 16)), half(as_type<float>(wv.x & 0xffff0000u)),
+                         half(as_type<float>(wv.y << 16)), half(as_type<float>(wv.y & 0xffff0000u)));
+          dst[1] = half4(half(as_type<float>(wv.z << 16)), half(as_type<float>(wv.z & 0xffff0000u)),
+                         half(as_type<float>(wv.w << 16)), half(as_type<float>(wv.w & 0xffff0000u)));
+        } else {
+          dst[0] = half4(0.0h); dst[1] = half4(0.0h);
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (int kk = 0; kk < 32; kk += 8) {
+        simdgroup_half8x8 a;
+        simdgroup_load(a, &sm.ld.xs[wm * 8][kk], 40);
+        for (int j = 0; j < 4; ++j) {
+          simdgroup_half8x8 b;
+          simdgroup_load(b, &sm.ld.ws[wn * 32 + j * 8][kk], 40, ulong2(0, 0), true);
+          simdgroup_multiply_accumulate(accu[j], a, b, accu[j]);
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  for (int j = 0; j < 4; ++j) {
+    simdgroup_store(acc[j], &sm.out_s.g[wm * 8][wn * 32 + j * 8], 64);
+    if (glu) simdgroup_store(accu[j], &sm.out_s.u[wm * 8][wn * 32 + j * 8], 64);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (int idx = int(tid); idx < 16 * 64; idx += 128) {
+    const int mr = idx >> 6, nc = idx & 63;
+    const int row = m0 + mr, col = n0 + nc;
+    if (row >= p.batch || col >= p.n) continue;
+    const float v = apply_epilogue(p.ep, mul_buf, res_buf, p.y_type, row, col, sm.out_s.g[mr][nc],
+                                   glu ? sm.out_s.u[mr][nc] : 0.0f);
+    store_dt(y, p.y_type, size_t(row) * size_t(p.ldy) + size_t(col), v);
+  }
+}
+
+// Q8G prefill tiled GEMM: Y[m][n] = epilogue(X_fp16[m][k] @ W_q8^T).
+// Tile: 32 M x 64 N x 32 K, 128 threads, simdgroup_half8x8 -> float8x8, unioned SRAM = 8 KB.
+struct GemmParams {
+  int32_t m;
+  int32_t n;
+  int32_t k;
+  int32_t group;
+  int32_t groups;
+  int32_t ldx;
+  int32_t y_type;
+  int32_t ldy;
+  EpilogueParams ep;
+};
+
+kernel void dense_q8_gemm_k(device const int8_t* w_q [[buffer(0)]],
+                            device const float* w_scales [[buffer(1)]],
+                            device const half* x [[buffer(2)]],
+                            device uint8_t* y [[buffer(3)]],
+                            device const uint8_t* mul_buf [[buffer(4)]],
+                            device const uint8_t* res_buf [[buffer(5)]],
+                            constant GemmParams& p [[buffer(6)]],
+                            uint2 tid2 [[thread_position_in_threadgroup]],
+                            uint2 bid [[threadgroup_position_in_grid]]) {
+  const uint tid = tid2.x;
+  const int warp = int(tid >> 5);
+  const int wm = warp >> 1;
+  const int wn = warp & 1;
+  const int m0 = int(bid.y) * 32;
+  const int n0 = int(bid.x) * 64;
+
+  threadgroup union {
+    struct {
+      half xs[32][40];
+      half ws[64][40];
+    } ld;
+    float out_s[32][64];
+  } sm;
+
+  simdgroup_float8x8 acc[2][4];
+  for (int i = 0; i < 2; ++i)
+    for (int j = 0; j < 4; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+  for (int k0 = 0; k0 < p.k; k0 += 32) {
+    {
+      const int xr = int(tid >> 2);
+      const int xc = int(tid & 3) * 8;
+      if (m0 + xr < p.m) {
+        *reinterpret_cast<threadgroup uint4*>(&sm.ld.xs[xr][xc]) =
+            *reinterpret_cast<device const uint4*>(x + size_t(m0 + xr) * size_t(p.ldx) + size_t(k0 + xc));
+      } else {
+        for (int c = 0; c < 8; ++c) sm.ld.xs[xr][xc + c] = half(0.0f);
+      }
+    }
+    // 128 threads load 64 rows x 32 K of Q8 -> half ws[64][32] (vectorized 16B uint4 load per thread)
+    {
+      const int wr = int(tid >> 1);       // 0..63
+      const int wc = int(tid & 1) * 16;   // 0 or 16
+      threadgroup half4* dst4 = reinterpret_cast<threadgroup half4*>(&sm.ld.ws[wr][wc]);
+      if (n0 + wr < p.n) {
+        const bool pow2g = (p.group & (p.group - 1)) == 0;
+        const int g = pow2g ? ((k0 + wc) >> int(ctz(uint32_t(p.group)))) : ((k0 + wc) / p.group);
+        const half sc = half(w_scales[size_t(n0 + wr) * size_t(p.groups) + size_t(g)]);
+        const uint4 qw = *reinterpret_cast<device const uint4*>(w_q + size_t(n0 + wr) * size_t(p.k) + size_t(k0 + wc));
+        const char4 q0 = as_type<char4>(qw.x), q1 = as_type<char4>(qw.y);
+        const char4 q2 = as_type<char4>(qw.z), q3 = as_type<char4>(qw.w);
+        dst4[0] = half4(q0) * sc;
+        dst4[1] = half4(q1) * sc;
+        dst4[2] = half4(q2) * sc;
+        dst4[3] = half4(q3) * sc;
+      } else {
+        dst4[0] = half4(0.0h); dst4[1] = half4(0.0h); dst4[2] = half4(0.0h); dst4[3] = half4(0.0h);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int kk = 0; kk < 32; kk += 8) {
+      simdgroup_half8x8 a0, a1;
+      simdgroup_load(a0, &sm.ld.xs[wm * 16 + 0][kk], 40);
+      simdgroup_load(a1, &sm.ld.xs[wm * 16 + 8][kk], 40);
+      for (int j = 0; j < 4; ++j) {
+        simdgroup_half8x8 b;
+        simdgroup_load(b, &sm.ld.ws[wn * 32 + j * 8][kk], 40, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc[0][j], a0, b, acc[0][j]);
+        simdgroup_multiply_accumulate(acc[1][j], a1, b, acc[1][j]);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  for (int i = 0; i < 2; ++i)
+    for (int j = 0; j < 4; ++j) simdgroup_store(acc[i][j], &sm.out_s[wm * 16 + i * 8][wn * 32 + j * 8], 64);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (int idx = int(tid); idx < 32 * 64; idx += 128) {
+    const int mr = idx >> 6, nc = idx & 63;
+    const int row = m0 + mr, col = n0 + nc;
+    if (row >= p.m || col >= p.n) continue;
+    const float v = apply_epilogue(p.ep, mul_buf, res_buf, p.y_type, row, col, sm.out_s[mr][nc], 0.0f);
+    store_dt(y, p.y_type, size_t(row) * size_t(p.ldy) + size_t(col), v);
+  }
+}
+
+struct DequantParams {
+  int32_t n;
+  int32_t k;
+  int32_t group;
+  int32_t groups;
+};
+
+kernel void dense_dequant_f16_k(device const int8_t* w_q [[buffer(0)]],
+                                device const float* w_scales [[buffer(1)]],
+                                device half* dst [[buffer(2)]],
+                                constant DequantParams& p [[buffer(3)]],
+                                uint gid [[thread_position_in_grid]]) {
+  const size_t total = size_t(p.n) * size_t(p.k);
+  if (size_t(gid) >= total) return;
+  const int row = int(gid / uint(p.k));
+  const int col = int(gid - uint(row) * uint(p.k));
+  const float sc = w_scales[size_t(row) * size_t(p.groups) + size_t(col / p.group)];
+  dst[gid] = half(float(w_q[gid]) * sc);
+}
+
+inline uint64_t splitmix64(uint64_t x) {
+  x += 0x9e3779b97f4a7c15ull;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+  return x ^ (x >> 31);
+}
+
+struct RandParams {
+  uint64_t count;
+  uint64_t seed;
+  int32_t dt;
+  float lo;
+  float hi;
+};
+
+kernel void dense_fill_rand_bytes_k(device uint8_t* dst [[buffer(0)]],
+                                    constant RandParams& p [[buffer(1)]],
+                                    uint gid [[thread_position_in_grid]]) {
+  if (uint64_t(gid) >= p.count) return;
+  dst[gid] = uint8_t(splitmix64(p.seed ^ uint64_t(gid)) & 0xffu);
+}
+
+kernel void dense_fill_rand_k(device uint8_t* dst [[buffer(0)]],
+                              constant RandParams& p [[buffer(1)]],
+                              uint gid [[thread_position_in_grid]]) {
+  if (uint64_t(gid) >= p.count) return;
+  const uint64_t h = splitmix64(p.seed ^ uint64_t(gid));
+  const float u = float(h >> 40) * (1.0f / 16777216.0f);
+  store_dt(dst, p.dt, size_t(gid), p.lo + u * (p.hi - p.lo));
+}
+
+kernel void dense_fill_rand_q8_k(device int8_t* q [[buffer(0)]],
+                                 constant RandParams& p [[buffer(1)]],
+                                 uint gid [[thread_position_in_grid]]) {
+  if (uint64_t(gid) >= p.count) return;
+  const uint64_t h = splitmix64(p.seed ^ uint64_t(gid));
+  q[gid] = int8_t(int(h % 255ull) - 127);
+}
+)msl";
+
+constexpr const char* kLib = "metal_dense";
+
+struct HostEpilogue {
+  float alpha;
+  float softcap;
+  int32_t act;
+  int32_t glu;
+  float gate_cap;
+  float up_cap;
+  int32_t has_mul;
+  int32_t has_res;
+  int32_t ld_aux;
+};
+
+HostEpilogue pack_ep(const Epilogue& e) {
+  return {e.alpha, e.softcap, static_cast<int32_t>(e.act), static_cast<int32_t>(e.glu),
+          e.gate_cap, e.up_cap, e.mul ? 1 : 0, e.residual ? 1 : 0, e.ld_aux};
+}
+
+}  // namespace
+
+Status gemv(backend::Stream& s, const GemvArgs& a, const GemvConfig&) {
+  if (!a.w.data || !a.x || !a.y || a.w.n <= 0 || a.w.k <= 0 || a.batch <= 0)
+    return invalid_argument("metal dense::gemv: bad arguments");
+  const bool glu = a.ep.glu != GluKind::kNone;
+  if (glu && !a.w_up.data) return invalid_argument("metal dense::gemv: GLU requires w_up");
+
+  struct alignas(16) Params {
+    int32_t w_type, n, k, group, groups, x_type, ldx, batch, y_type, ldy;
+    int32_t has_seg0, seg_row0, has_seg1, seg_row1, nv_nsegs, pad0;
+    int32_t nv_seg_end[4];
+    float nv_seg_sc[4];
+    HostEpilogue ep;
+  } p{};
+  p.w_type = static_cast<int32_t>(a.w.type);
+  p.n = a.w.n;
+  p.k = a.w.k;
+  p.group = effective_group(a.w.k, a.w.group);
+  p.groups = groups_per_row(a.w.k, a.w.group);
+  p.x_type = static_cast<int32_t>(a.x_type);
+  p.ldx = a.ldx ? a.ldx : a.w.k;
+  p.batch = a.batch;
+  p.y_type = static_cast<int32_t>(a.y_type);
+  p.ldy = a.ldy ? a.ldy : a.w.n;
+  p.has_seg0 = a.x_seg[0] ? 1 : 0;
+  p.seg_row0 = a.seg_row[0];
+  p.has_seg1 = a.x_seg[1] ? 1 : 0;
+  p.seg_row1 = a.seg_row[1];
+  p.nv_nsegs = a.w.nvfp4_num_segments;
+  for (int i = 0; i < 4; ++i) {
+    if (a.w.nvfp4_num_segments > 0 && i < a.w.nvfp4_num_segments) {
+      p.nv_seg_end[i] = (i < a.w.nvfp4_num_segments - 1) ? a.w.nvfp4_seg_end[i] : INT_MAX;
+      p.nv_seg_sc[i] = a.w.nvfp4_seg_scale[i];
+    } else {
+      p.nv_seg_end[i] = INT_MAX;
+      p.nv_seg_sc[i] = a.w.nvfp4_gscale;
+    }
+  }
+  p.ep = pack_ep(a.ep);
+
+  const void* dummy = a.y;
+  const bool seg_aligned64 = (!a.x_seg[0] || (a.seg_row[0] & 63) == 0) && (!a.x_seg[1] || (a.seg_row[1] & 63) == 0);
+  if (a.w.type == WeightType::kQ8 && a.x_type == DType::kBF16 && !glu && seg_aligned64 &&
+      (a.w.k & 31) == 0 && (p.ldx & 7) == 0 && a.batch >= 8) {
+    mtl::BufferArg bufs[8] = {
+        {0, a.w.data},
+        {1, a.w.scales},
+        {2, a.x},
+        {3, a.x_seg[0] ? a.x_seg[0] : a.x},
+        {4, a.x_seg[1] ? a.x_seg[1] : a.x},
+        {5, a.y},
+        {6, a.ep.mul ? a.ep.mul : dummy},
+        {7, a.ep.residual ? a.ep.residual : dummy},
+    };
+    mtl::BytesArg bytes[1] = {{8, &p, sizeof(p)}};
+    mtl::Dispatch d;
+    d.library_name = kLib;
+    d.msl_source = kDenseMsl;
+    d.kernel_name = "dense_q8_bf16_gemm_k";
+    d.grid[0] = backend::div_up<uint32_t>(static_cast<uint32_t>(a.w.n), 64);
+    d.grid[1] = backend::div_up<uint32_t>(static_cast<uint32_t>(a.batch), 16);
+    d.tg[0] = 128;
+    d.bufs = bufs;
+    d.num_bufs = 8;
+    d.bytes = bytes;
+    d.num_bytes = 1;
+    return mtl::dispatch(s, d);
+  }
+  const bool seg_aligned = (!a.x_seg[0] || (a.seg_row[0] & 3) == 0) && (!a.x_seg[1] || (a.seg_row[1] & 3) == 0);
+  if (a.w.type == WeightType::kQ8 && a.x_type == DType::kBF16 && !glu && seg_aligned &&
+      (a.w.k & 15) == 0 && a.batch >= 2 && a.batch <= 7) {
+    mtl::BufferArg bufs[8] = {
+        {0, a.w.data},
+        {1, a.w.scales},
+        {2, a.x},
+        {3, a.x_seg[0] ? a.x_seg[0] : a.x},
+        {4, a.x_seg[1] ? a.x_seg[1] : a.x},
+        {5, a.y},
+        {6, a.ep.mul ? a.ep.mul : dummy},
+        {7, a.ep.residual ? a.ep.residual : dummy},
+    };
+    mtl::BytesArg bytes[1] = {{8, &p, sizeof(p)}};
+    mtl::Dispatch d;
+    d.library_name = kLib;
+    d.msl_source = kDenseMsl;
+    d.kernel_name = "dense_q8_2r_batched_k";
+    d.grid[0] = backend::div_up<uint32_t>(static_cast<uint32_t>(a.w.n), 8);
+    d.grid[1] = backend::div_up<uint32_t>(static_cast<uint32_t>(a.batch), 5);
+    d.tg[0] = 128;
+    d.bufs = bufs;
+    d.num_bufs = 8;
+    d.bytes = bytes;
+    d.num_bytes = 1;
+    return mtl::dispatch(s, d);
+  }
+  if (a.w.type == WeightType::kQ8 && a.x_type == DType::kBF16 && !glu && seg_aligned &&
+      (a.w.k & 15) == 0 && a.batch == 1) {
+    mtl::BufferArg bufs[8] = {
+        {0, a.w.data},
+        {1, a.w.scales},
+        {2, a.x},
+        {3, a.x_seg[0] ? a.x_seg[0] : a.x},
+        {4, a.x_seg[1] ? a.x_seg[1] : a.x},
+        {5, a.y},
+        {6, a.ep.mul ? a.ep.mul : dummy},
+        {7, a.ep.residual ? a.ep.residual : dummy},
+    };
+    mtl::BytesArg bytes[1] = {{8, &p, sizeof(p)}};
+    mtl::Dispatch d;
+    d.library_name = kLib;
+    d.msl_source = kDenseMsl;
+    d.kernel_name = "dense_q8_4r_k";
+    d.grid[0] = backend::div_up<uint32_t>(static_cast<uint32_t>(a.w.n), 16);
+    d.grid[1] = 1;
+    d.tg[0] = 128;
+    d.bufs = bufs;
+    d.num_bufs = 8;
+    d.bytes = bytes;
+    d.num_bytes = 1;
+    return mtl::dispatch(s, d);
+  }
+  if (a.w.type == WeightType::kBF16 && a.x_type == DType::kBF16 && !a.x_seg[0] && !a.x_seg[1] &&
+      (a.w.k & 31) == 0 && (p.ldx & 7) == 0 && a.batch >= 16) {
+    mtl::BufferArg bufs[6] = {
+        {0, a.w.data},
+        {1, glu ? a.w_up.data : a.w.data},
+        {2, a.x},
+        {3, a.y},
+        {4, a.ep.mul ? a.ep.mul : dummy},
+        {5, a.ep.residual ? a.ep.residual : dummy},
+    };
+    mtl::BytesArg bytes[1] = {{6, &p, sizeof(p)}};
+    mtl::Dispatch d;
+    d.library_name = kLib;
+    d.msl_source = kDenseMsl;
+    d.kernel_name = "dense_bf16_gemm_k";
+    d.grid[0] = backend::div_up<uint32_t>(static_cast<uint32_t>(a.w.n), 64);
+    d.grid[1] = backend::div_up<uint32_t>(static_cast<uint32_t>(a.batch), 16);
+    d.tg[0] = 128;
+    d.bufs = bufs;
+    d.num_bufs = 6;
+    d.bytes = bytes;
+    d.num_bytes = 1;
+    return mtl::dispatch(s, d);
+  }
+  if (a.w.type == WeightType::kBF16 && a.x_type == DType::kBF16 && !a.x_seg[0] && !a.x_seg[1] &&
+      (a.w.k & 7) == 0 && (p.ldx & 7) == 0) {
+    mtl::BufferArg bufs[6] = {
+        {0, a.w.data},
+        {1, glu ? a.w_up.data : a.w.data},
+        {2, a.x},
+        {3, a.y},
+        {4, a.ep.mul ? a.ep.mul : dummy},
+        {5, a.ep.residual ? a.ep.residual : dummy},
+    };
+    mtl::BytesArg bytes[1] = {{6, &p, sizeof(p)}};
+    mtl::Dispatch d;
+    d.library_name = kLib;
+    d.msl_source = kDenseMsl;
+    d.kernel_name = "dense_bf16_batched_k";
+    d.grid[0] = backend::div_up<uint32_t>(static_cast<uint32_t>(a.w.n), 4);
+    d.grid[1] = backend::div_up<uint32_t>(static_cast<uint32_t>(a.batch), 5);
+    d.tg[0] = 128;
+    d.bufs = bufs;
+    d.num_bufs = 6;
+    d.bytes = bytes;
+    d.num_bytes = 1;
+    return mtl::dispatch(s, d);
+  }
+  const void* sc_ptr = (a.w.type == WeightType::kNvfp4) ? static_cast<const void*>(a.w.nvfp4_scales)
+                                                        : static_cast<const void*>(a.w.scales);
+  const void* sc_up_ptr = glu ? ((a.w_up.type == WeightType::kNvfp4) ? static_cast<const void*>(a.w_up.nvfp4_scales)
+                                                                     : static_cast<const void*>(a.w_up.scales))
+                              : dummy;
+  mtl::BufferArg bufs[10] = {
+      {0, a.w.data},
+      {1, sc_ptr ? sc_ptr : dummy},
+      {2, glu ? a.w_up.data : a.w.data},
+      {3, sc_up_ptr ? sc_up_ptr : dummy},
+      {4, a.x},
+      {5, a.x_seg[0] ? a.x_seg[0] : a.x},
+      {6, a.x_seg[1] ? a.x_seg[1] : a.x},
+      {7, a.y},
+      {8, a.ep.mul ? a.ep.mul : dummy},
+      {9, a.ep.residual ? a.ep.residual : dummy},
+  };
+  mtl::BytesArg bytes[1] = {{10, &p, sizeof(p)}};
+  mtl::Dispatch d;
+  d.library_name = kLib;
+  d.msl_source = kDenseMsl;
+  d.kernel_name = "dense_gemv_k";
+  d.grid[0] = backend::div_up<uint32_t>(static_cast<uint32_t>(a.w.n), 8);
+  d.grid[1] = backend::div_up<uint32_t>(static_cast<uint32_t>(a.batch), 4);
+  d.tg[0] = 256;
+  d.bufs = bufs;
+  d.num_bufs = 10;
+  d.bytes = bytes;
+  d.num_bytes = 1;
+  return mtl::dispatch(s, d);
+}
+
+Status gemm_prefill(backend::Stream& s, const GemmArgs& a) {
+  if (!a.w.data || !a.w.scales || !a.x || !a.y || a.w.type != WeightType::kQ8 || a.m <= 0 || a.w.n <= 0 || a.w.k <= 0)
+    return invalid_argument("metal dense::gemm_prefill: bad arguments");
+  if ((a.w.k % 32) != 0) {
+    GemvArgs g;
+    g.w = a.w;
+    g.x = a.x;
+    g.x_type = DType::kF16;
+    g.ldx = a.ldx;
+    g.batch = a.m;
+    g.y = a.y;
+    g.y_type = a.y_type;
+    g.ldy = a.ldy;
+    g.ep = a.ep;
+    return gemv(s, g);
+  }
+  struct Params {
+    int32_t m, n, k, group, groups, ldx, y_type, ldy;
+    HostEpilogue ep;
+  } p{};
+  p.m = a.m;
+  p.n = a.w.n;
+  p.k = a.w.k;
+  p.group = effective_group(a.w.k, a.w.group);
+  p.groups = groups_per_row(a.w.k, a.w.group);
+  p.ldx = a.ldx ? a.ldx : a.w.k;
+  p.y_type = static_cast<int32_t>(a.y_type);
+  p.ldy = a.ldy ? a.ldy : a.w.n;
+  p.ep = pack_ep(a.ep);
+
+  const void* dummy = a.y;
+  mtl::BufferArg bufs[6] = {
+      {0, a.w.data},
+      {1, a.w.scales},
+      {2, a.x},
+      {3, a.y},
+      {4, a.ep.mul ? a.ep.mul : dummy},
+      {5, a.ep.residual ? a.ep.residual : dummy},
+  };
+  mtl::BytesArg bytes[1] = {{6, &p, sizeof(p)}};
+  mtl::Dispatch d;
+  d.library_name = kLib;
+  d.msl_source = kDenseMsl;
+  d.kernel_name = "dense_q8_gemm_k";
+  d.grid[0] = backend::div_up<uint32_t>(static_cast<uint32_t>(a.w.n), 64);
+  d.grid[1] = backend::div_up<uint32_t>(static_cast<uint32_t>(a.m), 32);
+  d.tg[0] = 128;
+  d.bufs = bufs;
+  d.num_bufs = 6;
+  d.bytes = bytes;
+  d.num_bytes = 1;
+  return mtl::dispatch(s, d);
+}
+
+Status dequantize_to_f16(backend::Stream& s, const DenseWeights& w, void* dst) {
+  if (!w.data || !w.scales || !dst || w.type != WeightType::kQ8 || w.n <= 0 || w.k <= 0)
+    return invalid_argument("metal dense::dequantize_to_f16: bad arguments");
+  struct {
+    int32_t n, k, group, groups;
+  } p{w.n, w.k, effective_group(w.k, w.group), groups_per_row(w.k, w.group)};
+  mtl::BufferArg bufs[3] = {{0, w.data}, {1, w.scales}, {2, dst}};
+  mtl::BytesArg bytes[1] = {{3, &p, sizeof(p)}};
+  mtl::Dispatch d;
+  d.library_name = kLib;
+  d.msl_source = kDenseMsl;
+  d.kernel_name = "dense_dequant_f16_k";
+  d.grid[0] = backend::div_up<uint32_t>(static_cast<uint32_t>(static_cast<size_t>(w.n) * w.k), 256);
+  d.tg[0] = 256;
+  d.bufs = bufs;
+  d.num_bufs = 3;
+  d.bytes = bytes;
+  d.num_bytes = 1;
+  return mtl::dispatch(s, d);
+}
+
+Status fill_random_bytes(backend::Stream& s, void* dst, size_t nbytes, uint64_t seed) {
+  if (!dst || nbytes == 0) return Status::ok();
+  struct {
+    uint64_t count, seed;
+    int32_t dt;
+    float lo, hi;
+  } p{nbytes, seed, 0, 0.0f, 1.0f};
+  mtl::BufferArg bufs[1] = {{0, dst}};
+  mtl::BytesArg bytes[1] = {{1, &p, sizeof(p)}};
+  mtl::Dispatch d;
+  d.library_name = kLib;
+  d.msl_source = kDenseMsl;
+  d.kernel_name = "dense_fill_rand_bytes_k";
+  d.grid[0] = backend::div_up<uint32_t>(static_cast<uint32_t>(nbytes), 256);
+  d.tg[0] = 256;
+  d.bufs = bufs;
+  d.num_bufs = 1;
+  d.bytes = bytes;
+  d.num_bytes = 1;
+  return mtl::dispatch(s, d);
+}
+
+Status fill_random(backend::Stream& s, void* dst, DType t, size_t count, uint64_t seed, float lo, float hi) {
+  if (!dst || count == 0) return Status::ok();
+  struct {
+    uint64_t count, seed;
+    int32_t dt;
+    float lo, hi;
+  } p{count, seed, static_cast<int32_t>(t), lo, hi};
+  mtl::BufferArg bufs[1] = {{0, dst}};
+  mtl::BytesArg bytes[1] = {{1, &p, sizeof(p)}};
+  mtl::Dispatch d;
+  d.library_name = kLib;
+  d.msl_source = kDenseMsl;
+  d.kernel_name = "dense_fill_rand_k";
+  d.grid[0] = backend::div_up<uint32_t>(static_cast<uint32_t>(count), 256);
+  d.tg[0] = 256;
+  d.bufs = bufs;
+  d.num_bufs = 1;
+  d.bytes = bytes;
+  d.num_bytes = 1;
+  return mtl::dispatch(s, d);
+}
+
+Status fill_random_q8(backend::Stream& s, const DenseWeights& w, uint64_t seed, float scale_lo, float scale_hi) {
+  if (!w.data || !w.scales || w.n <= 0 || w.k <= 0) return invalid_argument("metal dense::fill_random_q8: bad args");
+  const size_t nq = static_cast<size_t>(w.n) * static_cast<size_t>(w.k);
+  const size_t ns = static_cast<size_t>(w.n) * static_cast<size_t>(groups_per_row(w.k, w.group));
+  struct {
+    uint64_t count, seed;
+    int32_t dt;
+    float lo, hi;
+  } p{nq, seed, 0, 0.0f, 0.0f};
+  mtl::BufferArg bufs[1] = {{0, const_cast<void*>(w.data)}};
+  mtl::BytesArg bytes[1] = {{1, &p, sizeof(p)}};
+  mtl::Dispatch d;
+  d.library_name = kLib;
+  d.msl_source = kDenseMsl;
+  d.kernel_name = "dense_fill_rand_q8_k";
+  d.grid[0] = backend::div_up<uint32_t>(static_cast<uint32_t>(nq), 256);
+  d.tg[0] = 256;
+  d.bufs = bufs;
+  d.num_bufs = 1;
+  d.bytes = bytes;
+  d.num_bytes = 1;
+  TS_RETURN_IF_ERROR(mtl::dispatch(s, d));
+  return fill_random(s, const_cast<float*>(w.scales), DType::kF32, ns, seed ^ 0x55aa55aaULL, scale_lo, scale_hi);
+}
+
+}  // namespace dense
+}  // namespace kernels
+}  // namespace ts

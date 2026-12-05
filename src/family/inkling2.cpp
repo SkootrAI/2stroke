@@ -519,7 +519,8 @@ Family inkling2_family(Qwen3BlockOptions /*options*/) {
 
     // Stream text weights directly from ModelSource -> VRAM (0 B disk cache).
     weights::ConvertOptions co;
-    co.dense = weights::DenseMode::kQ8;
+    const char* dense_env = std::getenv("TWOSTROKE_INKLING_DENSE");
+    co.dense = (dense_env && std::strcmp(dense_env, "nvfp4") == 0) ? weights::DenseMode::kNvfp4 : weights::DenseMode::kQ8;
     co.vision = false;
     co.progress = false;
     auto dm_ptr = std::make_shared<weights::DeviceModel>();

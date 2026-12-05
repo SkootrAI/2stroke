@@ -436,49 +436,38 @@ mhc_merge_kernel(uint16_t* TS_RESTRICT res, const uint16_t* TS_RESTRICT branch_o
 
 Status mhc_enter(backend::Stream& stream, const uint16_t* x, uint16_t* res, int tokens, int width, int ld) {
   if (tokens < 1 || width < 1) return Status::ok();
-  hipStream_t hs = static_cast<hipStream_t>(stream.native_handle());
-  hipLaunchKernelGGL(mhc_enter_kernel, dim3((width + 255) / 256, tokens), dim3(256), 0, hs, x, res, tokens, width, ld);
-  return Status::ok();
+  return TS_LAUNCH(mhc_enter_kernel, dim3((width + 255) / 256, tokens), dim3(256), 0, stream, x, res, tokens, width, ld);
 }
 
 Status mhc_leave(backend::Stream& stream, const uint16_t* res, uint16_t* x, int tokens, int width, int ld) {
   if (tokens < 1 || width < 1) return Status::ok();
-  hipStream_t hs = static_cast<hipStream_t>(stream.native_handle());
-  hipLaunchKernelGGL(mhc_leave_kernel, dim3((width + 255) / 256, tokens), dim3(256), 0, hs, res, x, tokens, width, ld);
-  return Status::ok();
+  return TS_LAUNCH(mhc_leave_kernel, dim3((width + 255) / 256, tokens), dim3(256), 0, stream, res, x, tokens, width, ld);
 }
 
 Status mhc_route(backend::Stream& stream, const uint16_t* res, const float* weight, const float* bias,
                  uint16_t* branch, float* state, int tokens, int width, int ld, int iterations, float pre_scale) {
   if (tokens < 1 || width < 1) return Status::ok();
-  hipStream_t hs = static_cast<hipStream_t>(stream.native_handle());
-  hipLaunchKernelGGL(mhc_route_kernel, dim3(tokens), dim3(256), 0, hs, res, weight, bias, branch, state, tokens, width,
-                     ld, iterations, pre_scale);
-  return Status::ok();
+  return TS_LAUNCH(mhc_route_kernel, dim3(tokens), dim3(256), 0, stream, res, weight, bias, branch, state, tokens, width,
+                   ld, iterations, pre_scale);
 }
 
 Status mhc_route_norm(backend::Stream& stream, uint16_t* res, const uint16_t* prev_branch_out, const float* weight,
                       const float* bias, float* state, const uint16_t* norm_gain, uint16_t* h_out, int tokens,
                       int width, int ld, int iterations, float pre_scale, float norm_eps, float norm_gain_bias) {
   if (tokens < 1 || width < 1) return Status::ok();
-  hipStream_t hs = static_cast<hipStream_t>(stream.native_handle());
   if (prev_branch_out) {
-    hipLaunchKernelGGL(mhc_route_norm_kernel<true>, dim3(tokens), dim3(512), 0, hs, res, prev_branch_out, weight, bias,
-                       state, norm_gain, h_out, tokens, width, ld, iterations, pre_scale, norm_eps, norm_gain_bias);
-  } else {
-    hipLaunchKernelGGL(mhc_route_norm_kernel<false>, dim3(tokens), dim3(512), 0, hs, res, nullptr, weight, bias,
-                       state, norm_gain, h_out, tokens, width, ld, iterations, pre_scale, norm_eps, norm_gain_bias);
+    return TS_LAUNCH(mhc_route_norm_kernel<true>, dim3(tokens), dim3(512), 0, stream, res, prev_branch_out, weight, bias,
+                     state, norm_gain, h_out, tokens, width, ld, iterations, pre_scale, norm_eps, norm_gain_bias);
   }
-  return Status::ok();
+  return TS_LAUNCH(mhc_route_norm_kernel<false>, dim3(tokens), dim3(512), 0, stream, res, nullptr, weight, bias,
+                   state, norm_gain, h_out, tokens, width, ld, iterations, pre_scale, norm_eps, norm_gain_bias);
 }
 
 Status mhc_merge(backend::Stream& stream, uint16_t* res, const uint16_t* branch_out, const float* state,
                  int tokens, int width, int ld) {
   if (tokens < 1 || width < 1) return Status::ok();
-  hipStream_t hs = static_cast<hipStream_t>(stream.native_handle());
-  hipLaunchKernelGGL(mhc_merge_kernel, dim3((width + 255) / 256, tokens), dim3(256), 0, hs, res, branch_out, state,
-                     tokens, width, ld);
-  return Status::ok();
+  return TS_LAUNCH(mhc_merge_kernel, dim3((width + 255) / 256, tokens), dim3(256), 0, stream, res, branch_out, state,
+                   tokens, width, ld);
 }
 
 }  // namespace blocks

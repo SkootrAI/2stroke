@@ -59,6 +59,11 @@ Status KvPool::init_pool(backend::Device& device) {
   if (n < static_cast<size_t>(layout_.layers))
     return resource_exhausted("no room for a KV pool: %zu bytes hold %zu blocks, one position needs %d", want, n, layout_.layers);
   TS_ASSIGN_OR_RETURN(pool_, device.alloc(n * layout_.block_bytes));
+  {
+    TS_ASSIGN_OR_RETURN(std::unique_ptr<backend::Stream> zs, device.create_stream());
+    TS_RETURN_IF_ERROR(device.fill_bytes_async(pool_, 0, 0, pool_.size(), *zs));
+    TS_RETURN_IF_ERROR(zs->synchronize());
+  }
   num_blocks_ = static_cast<int>(n);
   view_.pool = pool_.data();
   view_.num_blocks = num_blocks_;

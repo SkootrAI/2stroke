@@ -92,7 +92,7 @@ add_executable(2stroke-quantize-nvfp4 EXCLUDE_FROM_ALL ${TS_W_ROOT}/tools/quanti
 target_link_libraries(2stroke-quantize-nvfp4 PRIVATE twostroke_weights twostroke_blocks_matrix)
 
 # Host-only fallback when the unified GPU binary is not built.
-if(NOT (TWOSTROKE_ENABLE_HIP AND ICU_FOUND))
+if(NOT ((TWOSTROKE_ENABLE_GPU OR TWOSTROKE_ENABLE_METAL) AND ICU_FOUND))
   add_executable(2stroke ${TS_W_ROOT}/src/cli/main.cpp)
   target_link_libraries(2stroke PRIVATE twostroke_weights twostroke_server)
   set_target_properties(2stroke PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
@@ -168,7 +168,7 @@ add_dependencies(tests twostroke_fuzz_sw2_replay)
 add_test(NAME fuzz_sw2_replay COMMAND twostroke_fuzz_sw2_replay 20000 1 ${TS_W_ROOT}/fuzz/corpus/sw2)
 set_tests_properties(fuzz_sw2_replay PROPERTIES LABELS host)
 
-if(TWOSTROKE_ENABLE_HIP)
+if(TWOSTROKE_ENABLE_GPU OR TWOSTROKE_ENABLE_METAL)
   add_library(twostroke_weights_loader STATIC ${TS_W_ROOT}/src/weights/loader.cpp)
   target_link_libraries(twostroke_weights_loader PUBLIC twostroke_weights twostroke_backend)
 

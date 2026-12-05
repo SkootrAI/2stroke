@@ -157,7 +157,7 @@ struct KvDevRunValues {
     const float scale = Run::byte_scale(r.byte);
     blk_half8 h;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) h[i] = static_cast<_Float16>(Run::value((r.codes >> (4 * i)) & 15u) * scale);  // exact
+    for (int i = 0; i < 8; ++i) h[i] = static_cast<ts_f16>(Run::value((r.codes >> (4 * i)) & 15u) * scale);  // exact
     return h;
   }
   TS_DEVICE static blk_half8 value_eight(const uint8_t* block, int kv_heads, int d, int g, int slot, int eight) {
@@ -282,7 +282,7 @@ struct KvDevRunKeys {
     const uint32_t word = r.codes[j];
     blk_half8 h;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) h[i] = static_cast<_Float16>(Run::value((word >> (4 * i)) & 15u) * scale);
+    for (int i = 0; i < 8; ++i) h[i] = static_cast<ts_f16>(Run::value((word >> (4 * i)) & 15u) * scale);
     return h;
   }
   TS_DEVICE static blk_half8 key_eight(const uint8_t* block, int kv_heads, int d, int g, int slot, int eight) {
@@ -291,7 +291,7 @@ struct KvDevRunKeys {
     const float scale = Run::byte_scale(static_cast<uint32_t>(block[p.bytes + static_cast<size_t>(eight >> 1)]));
     blk_half8 h;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) h[i] = static_cast<_Float16>(Run::value((word >> (4 * i)) & 15u) * scale);
+    for (int i = 0; i < 8; ++i) h[i] = static_cast<ts_f16>(Run::value((word >> (4 * i)) & 15u) * scale);
     return h;
   }
 };

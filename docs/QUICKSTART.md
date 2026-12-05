@@ -1,24 +1,26 @@
 # Quickstart
 
-Build 2stroke and start chatting or serving an OpenAI-compatible API in a few minutes. See [SERVING.md](SERVING.md) for the full flag reference.
+Install `2stroke` and start chatting or serving an OpenAI-compatible API in a few minutes. See [SERVING.md](SERVING.md) for the full CLI flag reference.
 
 ## 1. Prerequisites
 
-- Linux with an AMD Radeon AI PRO R9700 (`gfx1201`) or AMD Strix Halo iGPU (`gfx1151`)
-- ROCm HIP (tested with ROCm 7.1), `clang` 21 (`/usr/lib/llvm-21/bin/clang++`), CMake, and Ninja
-- System development packages for ICU, `libpng`, and `libjpeg`
-- `curl` (used by `2stroke pull` and `2stroke catalog` for Hugging Face downloads)
+- **Linux (AMD ROCm):** ROCm HIP, `clang` 21, CMake, Ninja, `curl`, and dev packages for ICU, `libpng`, `libjpeg`, `zlib`.
+- **Linux (NVIDIA CUDA):** NVIDIA CUDA Toolkit (12.0+, 13.0+ for Blackwell `sm_120`), CMake, Ninja, `curl`, and dev packages for ICU, `libpng`, `libjpeg`, `zlib`.
+- **macOS (Apple Silicon):** Xcode Command Line Tools (`xcode-select --install`), Homebrew (`cmake`, `ninja`, `icu4c`, `libpng`, `jpeg-turbo`).
 
 ## 2. Install
 
-One-line install (builds and installs `2stroke` to `~/.local/bin`):
+One-line installer (auto-detects ROCm, CUDA, or Apple Metal, installs missing dependencies, builds from source, and installs `2stroke` to `~/.local/bin`):
 
 ```bash
 curl -fsSL https://skootr.ai/2stroke.sh | bash
 ```
 
-Or build from a local checkout:
+Override backend detection with `TWOSTROKE_BACKEND=hip|cuda|metal` if needed. To check for newer releases and update later, run `2stroke update` (or `2stroke update --check`).
 
+### Build from a local checkout
+
+**AMD ROCm (Linux):**
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_CXX_COMPILER=/usr/lib/llvm-21/bin/clang++ \
@@ -27,7 +29,24 @@ ninja -C build 2stroke
 cmake --install build --prefix ~/.local
 ```
 
-By default the build targets both `gfx1201` and `gfx1151`. Pass `-DCMAKE_HIP_ARCHITECTURES=gfx1201` (or `gfx1151`) to build for a single architecture.
+**Apple Silicon Metal (macOS):**
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DTWOSTROKE_ENABLE_HIP=OFF -DTWOSTROKE_ENABLE_METAL=ON \
+      -DCMAKE_PREFIX_PATH="$(brew --prefix icu4c);$(brew --prefix jpeg-turbo);$(brew --prefix)"
+ninja -C build 2stroke
+cmake --install build --prefix ~/.local
+```
+
+**NVIDIA CUDA (Linux):**
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DTWOSTROKE_ENABLE_HIP=OFF -DTWOSTROKE_ENABLE_CUDA=ON \
+      -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc \
+      -DCMAKE_CUDA_ARCHITECTURES=120a
+ninja -C build 2stroke
+cmake --install build --prefix ~/.local
+```
 
 ## 3. Run interactively
 
@@ -35,50 +54,40 @@ By default the build targets both `gfx1201` and `gfx1151`. Pass `-DCMAKE_HIP_ARC
 2stroke
 ```
 
-The interactive menu detects your AMD GPUs on startup and lets you:
-- Select which compute device (GPU) to run on
-- Serve an installed `.2sw` model (API + built-in browser chat UI at `http://127.0.0.1:8080/`)
-- Chat directly in the terminal
-- Browse and pull LLM models from `https://huggingface.co/SkootrAI` or any Hugging Face URL
-- Import and convert a local model folder into `.2sw`
-- List, verify, or remove installed models
+The interactive menu detects your GPU on startup and lets you select a device, browse and pull models from Hugging Face (`https://huggingface.co/SkootrAI` or any repo URL), import/pack local folders into `.2sw`, verify models, chat in the terminal, or launch the HTTP server + browser UI.
 
-You can also list detected GPUs from the CLI with `2stroke devices`.
+List detected GPUs from the CLI with `2stroke devices`.
 
 ## 4. Command-line usage
 
-Every model runs from a `.2sw` weight file. If you pass a local Hugging Face folder or a Hugging Face repo/URL, `2stroke` automatically converts and verifies it into `~/.local/share/2stroke/models/<name>.2sw` on first load (and asks whether to remove the original weight files when interactive):
+Every model runs from a `.2sw` weight file. Passing a local Hugging Face folder or repo URL automatically packs and verifies it into `~/.local/share/2stroke/models/<name>.2sw` on first load.
 
 ```bash
-# Serve a model (name, .2sw file, local folder, or Hugging Face repo/URL)
-2stroke serve /path/to/Qwen3-8B --device=0 --port=8080
+# Pull a Skootr premix into your local library
+2stroke pull SkootrAI/Qwen4-35B-A3B-premix
 
-# Serve a model with turbo4 KV cache and bundled MTP speculative decoding
-2stroke serve Inkling-2-Mini-premix --kv-dtype=turbo4 --spec --device=0
+# Serve with 4-bit turbo4 KV cache and native MTP speculative decoding
+2stroke serve Qwen4-35B-A3B-premix --kv-dtype=turbo4 --spec --port=8080
 
 # Quick terminal chat
-2stroke chat Inkling-2-Mini-premix --device=0
+2stroke chat Qwen4-35B-A3B-premix
 
-# Pull a premix model into the local library without starting a server
-2stroke pull SkootrAI/Inkling-2-Mini-premix
-
-# Convert/pack a local folder explicitly (Inkling 2 Mini, SenseNova-Loop-9B, Gemma 4, Qwen3, Qwen3.8)
+# Pack a local Hugging Face folder explicitly
 2stroke pack /path/to/model-folder --out model.2sw
+2stroke models verify model.2sw
 ```
 
-Once serving, open `http://127.0.0.1:8080/` in a browser for quick chat, or call the API directly:
+Once serving, open `http://127.0.0.1:8080/` for the built-in browser chat UI, or call the API directly:
 
 ```bash
 curl -s http://127.0.0.1:8080/v1/chat/completions \
     -H 'Content-Type: application/json' \
-    -d '{"model":"qwen3-8b","messages":[{"role":"user","content":"Hello"}]}'
+    -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-## 5. Optional: authentication and gateway compatibility
+## 5. Gateway and production notes (LiteLLM)
 
-For multi-user or gateway deployments (such as LiteLLM):
-
-- Create a bearer key file (`umask 077; head -c 32 /dev/urandom | base64 > ~/.2stroke-key`) and pass `--api-key-file=$HOME/.2stroke-key`.
+- Create a bearer token file (`umask 077; head -c 32 /dev/urandom | base64 > ~/.2stroke-key`) and pass `--api-key-file=$HOME/.2stroke-key`.
 - Pass `--no-ui` to disable the browser chat page on `GET /`.
-- Bind to `127.0.0.1` or a private interface, keep `/metrics` off public networks, and pass `--tenant-from-user=false` if your gateway sets `X-2stroke-Tenant` for prefix-cache isolation.
-- With LiteLLM, point a `hosted_vllm/<model>` entry at `http://127.0.0.1:8080/v1`.
+- Keep the listen port on `127.0.0.1` or a private interface, and pass `--tenant-from-user=false` when a gateway injects `X-2stroke-Tenant` for prefix-cache isolation.
+- In LiteLLM, point a `hosted_vllm/<model>` entry at `http://127.0.0.1:8080/v1`.

@@ -2,6 +2,16 @@
 
 Versions use `YYYY.MM.DD` (with a letter suffix for a second release on the same day).
 
+## v2026.12.05
+
+### Highlights
+
+- **Multi-backend GPU support:** Added NVIDIA CUDA (including Blackwell `sm_120` native FP4/FP8 Tensor Core kernels) and Apple Silicon Metal backends alongside AMD ROCm/HIP.
+- **Qwen4-35B-A3B support across all 3 backends:** Full text, vision (27-block ViT + 3-axis mRoPE), native MTP speculative decoding, and Per-Layer Embedding (PLE) / n-gram table offload (`--ngram-offload=auto|gpu|ram|disk`) for fitting on 32 GB GPUs and 64 GB Macs.
+- **One-line installer for all platforms:** `tools/install.sh` now auto-detects AMD ROCm, NVIDIA CUDA, and Apple Silicon Metal (with Homebrew dependency handling on macOS).
+- **Self-update command:** Added `2stroke update` (with `--check`, `--yes`, and `--force`) to check GitHub for newer releases and rebuild/reinstall automatically.
+- **Vision & image pipeline on Metal:** Linked real PNG/JPEG/video decoding on macOS Metal alongside ROCm and CUDA.
+
 ## v2026.12.01
 
 Initial public release.

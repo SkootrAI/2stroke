@@ -1,3 +1,4 @@
+twostroke_mark_cuda_hip()
 # Scoring a model against reference logits on the device, and its tool. After src/family.
 add_library(twostroke_parity STATIC golden.cpp parity.cpp kv_compare.cpp)
 target_link_libraries(twostroke_parity PUBLIC twostroke_lm twostroke_server)
@@ -32,9 +33,9 @@ if(TARGET twostroke_ref_qwen3)
   set_tests_properties(assembly_thread PROPERTIES ENVIRONMENT "TWOSTROKE_HOST_EXEC=thread")
 endif()
 
-if(TWOSTROKE_ENABLE_HIP)
+if(TWOSTROKE_ENABLE_GPU)
   add_library(twostroke_blocks_score STATIC ${PROJECT_SOURCE_DIR}/src/blocks/score.hip)
-  target_link_libraries(twostroke_blocks_score PUBLIC twostroke_backend PRIVATE hip::device)
+  target_link_libraries(twostroke_blocks_score PUBLIC twostroke_backend PRIVATE ${TWOSTROKE_GPU_DEVICE_LIB})
   if(TWOSTROKE_BUILD_DEV_TOOLS)
     add_executable(2stroke-score ${PROJECT_SOURCE_DIR}/tools/2stroke-score/main.cpp)
     target_link_libraries(2stroke-score PRIVATE twostroke_parity twostroke_family_builtin twostroke_lm_blocks twostroke_blocks_score)

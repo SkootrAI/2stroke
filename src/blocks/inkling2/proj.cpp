@@ -5,6 +5,7 @@
 #include <map>
 #include <mutex>
 
+#include "blocks/nvfp4.h"
 #include "kernels/dense/dense.h"
 #include "kernels/misc/misc.h"
 
@@ -32,6 +33,32 @@ size_t align256(size_t n) { return (n + 255) & ~size_t{255}; }
 Status dense_rows(backend::Stream& s, const kernels::dense::DenseWeights& w, const uint16_t* x, int ldx, int T,
                   uint16_t* y, int ldy, const uint16_t* x16) {
   using namespace kernels::dense;
+  if (w.type == WeightType::kNvfp4) {
+    blocks::Nvfp4Args a{};
+    a.w.n = w.n;
+    a.w.k = w.k;
+    a.w.format = blocks::MatrixFormat::kNVFP4;
+    a.w.data = w.data;
+    a.w.scales = w.nvfp4_scales;
+    if (w.nvfp4_num_segments > 0) {
+      a.w.num_segments = w.nvfp4_num_segments;
+      int start = 0;
+      for (int i = 0; i < w.nvfp4_num_segments; ++i) {
+        a.w.segments[i] = {start, w.nvfp4_seg_end[i], 1, w.nvfp4_seg_scale[i]};
+        start = w.nvfp4_seg_end[i];
+      }
+    } else {
+      a.w.segments[0] = {0, w.n, 1, w.nvfp4_gscale};
+      a.w.num_segments = 1;
+    }
+    a.x = x;
+    a.ldx = ldx;
+    a.tokens = T;
+    a.y = y;
+    a.y_type = DType::kBF16;
+    a.ldy = ldy;
+    return T <= blocks::kNvfp4GemvMax ? blocks::nvfp4_gemv(s, a) : blocks::nvfp4_gemm(s, a);
+  }
   if (x16 && w.type == WeightType::kQ8 && T > kGemvMaxRows) {
     GemmArgs g;
     g.w = w;
@@ -155,6 +182,33 @@ Status project_fused(backend::Stream& stream, const VisitCtx& ctx) {
       !b.u[2])
     return kernels::attn::project(stream, ctx);
   using namespace kernels::dense;
+  if (packed.type == WeightType::kNvfp4) {
+    const int T = ctx.batch->tokens;
+    if (T > blocks::kNvfp4GemvMax) return kernels::attn::project(stream, ctx);
+    blocks::Nvfp4Args a{};
+    a.w.n = packed.n;
+    a.w.k = packed.k;
+    a.w.format = blocks::MatrixFormat::kNVFP4;
+    a.w.data = packed.data;
+    a.w.scales = packed.nvfp4_scales;
+    a.w.num_segments = packed.nvfp4_num_segments;
+    int start = 0;
+    for (int i = 0; i < packed.nvfp4_num_segments; ++i) {
+      a.w.segments[i] = {start, packed.nvfp4_seg_end[i], 1, packed.nvfp4_seg_scale[i]};
+      start = packed.nvfp4_seg_end[i];
+    }
+    a.x = b.u[0];
+    a.ldx = kHidden;
+    a.tokens = T;
+    a.y = b.proj;
+    a.y_type = DType::kBF16;
+    a.ldy = kProjLd;
+    a.x_seg[0] = b.u[1];
+    a.x_seg[1] = b.u[2];
+    a.seg_row[0] = kProjK;
+    a.seg_row[1] = kProjV;
+    return blocks::nvfp4_gemv(stream, a);
+  }
   GemvArgs g;
   g.w = packed;
   g.x = b.u[0];

@@ -30,6 +30,12 @@ namespace {
 using model::ExpertFormat;
 constexpr int kThreads = 256;
 constexpr int kWaves = kThreads / TS_WARP_SIZE;
+#if defined(TWOSTROKE_HAVE_CUDA)
+constexpr int kGateUpThreads = 64;
+#else
+constexpr int kGateUpThreads = 256;
+#endif
+constexpr int kGateUpWaves = kGateUpThreads / TS_WARP_SIZE;
 constexpr int kTileMax = 16;  // tokens per decode tile (MoeDispatch::tile_tokens)
 
 struct TileView {
@@ -57,6 +63,13 @@ struct Shape {
   static constexpr int kKPerChunk = F == ExpertFormat::kNvfp4 ? 32 : 16;
 };
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && \
+    (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
+#define TS_CUDA_FP4_CVT 1
+#else
+#define TS_CUDA_FP4_CVT 0
+#endif
+
 // Partial row sums of one band for the tokens xrow[0..len-1]: lane result before the final scale.
 // x rows are FP16 pair order, COLS wide.
 template <ExpertFormat F, int COLS, int MT>
@@ -72,7 +85,7 @@ TS_DEVICE void band_dot(const uint8_t* TS_RESTRICT cband, const uint8_t* TS_REST
 
 #pragma unroll 2
   for (int i = 0; i < S::kLoads; ++i) {
-    const dev::u32x4_t q = __builtin_nontemporal_load(reinterpret_cast<const dev::u32x4_t*>(cp + static_cast<size_t>(i) * 512));
+    const dev::u32x4_t q = ts_nt_load(reinterpret_cast<const dev::u32x4_t*>(cp + static_cast<size_t>(i) * 512));
     const int chunk = 2 * i + h;
     const int k0 = chunk * S::kKPerChunk;
     if constexpr (F == ExpertFormat::kNvfp4) {
@@ -80,11 +93,31 @@ TS_DEVICE void band_dot(const uint8_t* TS_RESTRICT cband, const uint8_t* TS_REST
       const uint32_t sw = *reinterpret_cast<const uint32_t*>(sband + i * 64 + r * 4);
       const float s0 = dev::e4m3_scaled(sw >> (16 * h));
       const float s1 = dev::e4m3_scaled(sw >> (16 * h + 8));
+#if TS_CUDA_FP4_CVT
+      uint32_t p[16];
+#pragma unroll
+      for (int w = 0; w < 4; ++w) {
+        uint32_t r0, r1, r2, r3;
+        asm("{ .reg .b8 b0, b1, b2, b3; \n"
+            "  mov.b32 {b0, b1, b2, b3}, %4; \n"
+            "  cvt.rn.f16x2.e2m1x2 %0, b0; \n"
+            "  cvt.rn.f16x2.e2m1x2 %1, b1; \n"
+            "  cvt.rn.f16x2.e2m1x2 %2, b2; \n"
+            "  cvt.rn.f16x2.e2m1x2 %3, b3; }\n"
+            : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+            : "r"(q[w]));
+        p[w * 4 + 0] = __byte_perm(r0, r2, 0x5410u);
+        p[w * 4 + 1] = __byte_perm(r0, r2, 0x7632u);
+        p[w * 4 + 2] = __byte_perm(r1, r3, 0x5410u);
+        p[w * 4 + 3] = __byte_perm(r1, r3, 0x7632u);
+      }
+#else
       uint32_t p[16];
 #pragma unroll
       for (int w = 0; w < 4; ++w)
 #pragma unroll
         for (int j = 0; j < 4; ++j) p[w * 4 + j] = dev::e2m1_pair(q[w], j);
+#endif
 #pragma unroll
       for (int t = 0; t < MT; ++t) {
         if (t < len) {
@@ -139,7 +172,11 @@ constexpr float kActScale = 256.0f;
 template <ExpertFormat F, bool kW2>
 TS_DEVICE float final_scale(const float* gscale, int e) {
   constexpr float kIn = kW2 ? 1.0f / kActScale : 1.0f;
+#if TS_CUDA_FP4_CVT
+  if constexpr (F == ExpertFormat::kNvfp4) return gscale[e] * (256.0f * kIn);
+#else
   if constexpr (F == ExpertFormat::kNvfp4) return gscale[e] * (4194304.0f * kIn);
+#endif
   return 256.0f * kIn;
 }
 
@@ -156,7 +193,7 @@ template <ExpertFormat F, int MT>
 TS_DEVICE void gate_up_band(const GateUpParams& p, int e, int b0, int len, const uint16_t* const (&xrow)[MT], int bx);
 
 template <ExpertFormat F, int MT>
-TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) gate_up_decode_kernel(GateUpParams p) {
+TS_GLOBAL void TS_LAUNCH_BOUNDS(kGateUpThreads) gate_up_decode_kernel(GateUpParams p) {
   const int tile = static_cast<int>(ts_block_y());
   if (tile >= *p.d.num_tiles) return;
   const int e = p.d.tile_expert[tile];
@@ -171,12 +208,12 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) gate_up_decode_kernel(GateUpParams p) 
   gate_up_band<F, MT>(p, e, b0, len, xrow, static_cast<int>(ts_block_x()));
 }
 
-// The 8 bands bx * 8 .. bx * 8 + 7 of expert e's W13 (one per wave) for the tile's tokens: rows b0 .. b0 + len - 1
+// The kGateUpWaves bands of expert e's W13 (one per wave) for the tile's tokens: rows b0 .. b0 + len - 1
 // of act, inputs xrow[t]. gate_up_decode_kernel and the fused router + gate_up kernel.
 template <ExpertFormat F, int MT>
 TS_DEVICE void gate_up_band(const GateUpParams& p, int e, int b0, int len, const uint16_t* const (&xrow)[MT], int bx) {
   using S = Shape<F, model::kHidden>;
-  const int band = bx * kWaves + static_cast<int>(ts_warp());
+  const int band = bx * kGateUpWaves + static_cast<int>(ts_warp());
   const int lane = static_cast<int>(ts_lane());
   const uint8_t* cband = p.w.codes + e * p.w.code_plane + static_cast<size_t>(band) * 16 * S::kRowCodeBytes;
   const uint8_t* sband = p.w.scales + e * p.w.scale_plane + static_cast<size_t>(band) * 16 * S::kRowScaleBytes;
@@ -205,9 +242,9 @@ TS_DEVICE void gate_up_band(const GateUpParams& p, int e, int b0, int len, const
 }
 
 // ---- fused router + gate_up (one token row) ------------------------------------------------------------
-constexpr int kRgRouteWgs = 16;                         // router workgroups, 8 experts each (one per wave)
-constexpr int kRgBandGroups = model::kW13Rows / 16 / kWaves;  // 18 gate_up workgroups per tile
-static_assert(kRgRouteWgs * kWaves == model::kExperts, "one router logit per wave");
+constexpr int kRgRouteWgs = model::kExperts / kGateUpWaves;      // router workgroups, kGateUpWaves experts each
+constexpr int kRgBandGroups = model::kW13Rows / 16 / kGateUpWaves;  // gate_up workgroups per tile
+static_assert(kRgRouteWgs * kGateUpWaves == model::kExperts, "one router logit per wave");
 // sync words: [0] ticket, [1] router workgroups done, [2 + i] tile i: expert + 1 (kRgNoTile: the row is not
 // routed), [10] workgroups finished. The waiting gate_up workgroups read their expert from their word.
 constexpr int kRgSyncWords = 2 + model::kTopK + 1;
@@ -231,11 +268,11 @@ struct RouteGateUpParams {
 TS_DEVICE uint32_t rg_wait(const uint32_t* w) {
   uint32_t v = 0;
   for (uint32_t i = 0; i < (1u << 24); ++i) {
-    v = __hip_atomic_load(w, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    v = ts_atomic_load_relaxed(w);
     if (v != 0) break;
-    __builtin_amdgcn_s_sleep(1);
+    ts_sleep_short();
   }
-  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+  ts_fence_agent_acquire();
   return v;
 }
 
@@ -253,7 +290,7 @@ TS_DEVICE void rg_route(const RouteGateUpParams& p, int split) {
   const int live = p.live_tokens ? min(*p.live_tokens, 1) : 1;
   const bool lv = 0 < live && (!p.tok_row || p.tok_row[0] >= 0);
   // 1. the input row (8 channels per thread step), and split 0 writes the fp16 pair-order copy
-  for (int i = tid; i < H / 8; i += kThreads) {
+  for (int i = tid; i < H / 8; i += kGateUpThreads) {
     const int c0 = i * 8;
     dev::u32x4_t v{0u, 0u, 0u, 0u};
     if (lv) v = *reinterpret_cast<const dev::u32x4_t*>(p.x + c0);
@@ -263,7 +300,7 @@ TS_DEVICE void rg_route(const RouteGateUpParams& p, int split) {
   ts_barrier();
   // 2. one logit per wave (moe::route's order: 9 groups of 256 channels, then the wave sum)
   {
-    const int e = split * kWaves + warp;
+    const int e = split * kGateUpWaves + warp;
     float acc = 0.0f;
     const uint16_t* wrow = p.router + static_cast<size_t>(e) * H;
 #pragma unroll 3
@@ -282,34 +319,34 @@ TS_DEVICE void rg_route(const RouteGateUpParams& p, int split) {
   }
   ts_fence_device();
   ts_barrier();
-  if (tid == 0) last = __hip_atomic_fetch_add(p.sync + 1, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == kRgRouteWgs - 1;
+  if (tid == 0) last = ts_atomic_fetch_add_acq_rel(p.sync + 1, 1u) == kRgRouteWgs - 1;
   ts_barrier();
   if (!last) return;
   ts_fence_device();
   // 3. the last router workgroup: selection and the one-token dispatch
   if (warp == 0) {
     dev::select_top8(p.bias, p.d.topk_expert, p.d.topk_weight, p.logits, 0, lv, selk, selk + E);
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+    ts_fence_wave_acquire();
     // Release the gate_up workgroups at once: tile i's word carries its expert.
     if (lane < K8) {
       const uint32_t w = lv ? static_cast<uint32_t>(p.d.topk_expert[lane]) + 1u : kRgNoTile;
-      __hip_atomic_store(p.sync + 2 + lane, w, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+      ts_atomic_store_release(p.sync + 2 + lane, w);
     }
   }
   ts_fence_device();
   ts_barrier();
   // One token: its 8 experts (ascending) are 8 tiles of one pair each; pair j is sorted position j.
-  if (tid <= E) {
+  for (int i = tid; i <= E; i += kGateUpThreads) {
     int below = 0;
     bool sel = false;
     if (lv)
       for (int j = 0; j < K8; ++j) {
         const int ej = p.d.topk_expert[j];
-        below += ej < tid ? 1 : 0;
-        sel = sel || ej == tid;
+        below += ej < i ? 1 : 0;
+        sel = sel || ej == i;
       }
-    p.d.expert_offset[tid] = tid == E ? (lv ? K8 : 0) : below;
-    if (tid < E) p.d.expert_count[tid] = sel ? 1 : 0;
+    p.d.expert_offset[i] = i == E ? (lv ? K8 : 0) : below;
+    if (i < E) p.d.expert_count[i] = sel ? 1 : 0;
   }
   if (tid < K8) {
     if (lv) {
@@ -323,9 +360,9 @@ TS_DEVICE void rg_route(const RouteGateUpParams& p, int split) {
 }
 
 template <ExpertFormat F>
-TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) route_gate_up_decode_kernel(RouteGateUpParams p) {
+TS_GLOBAL void TS_LAUNCH_BOUNDS(kGateUpThreads) route_gate_up_decode_kernel(RouteGateUpParams p) {
   TS_SHARED uint32_t ticket;
-  if (ts_thread_x() == 0) ticket = __hip_atomic_fetch_add(p.sync, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+  if (ts_thread_x() == 0) ticket = ts_atomic_fetch_add_acq_rel(p.sync, 1u);
   ts_barrier();
   const int id = static_cast<int>(ticket);
   if (id < kRgRouteWgs) {
@@ -336,7 +373,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) route_gate_up_decode_kernel(RouteGateU
     TS_SHARED uint32_t word;
     if (ts_thread_x() == 0) word = rg_wait(p.sync + 2 + tile);
     ts_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    ts_fence_agent_acquire();
     const uint32_t w = word;
     if (w != 0 && w != kRgNoTile) {
       const uint16_t* xrow[1] = {p.xh};  // one token: pair j of row 0 is sorted position j (= the tile)
@@ -346,7 +383,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) route_gate_up_decode_kernel(RouteGateU
   // The last workgroup to finish returns the sync words to zero.
   ts_barrier();
   TS_SHARED uint32_t fin;
-  if (ts_thread_x() == 0) fin = __hip_atomic_fetch_add(p.sync + kRgSyncFin, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+  if (ts_thread_x() == 0) fin = ts_atomic_fetch_add_acq_rel(p.sync + kRgSyncFin, 1u);
   ts_barrier();
   if (fin != static_cast<uint32_t>(ts_grid_dim_x()) - 1) return;
   if (ts_thread_x() < kRgSyncWords) p.sync[ts_thread_x()] = 0;
@@ -374,9 +411,10 @@ struct DownParams {
   uint16_t* x_out;
 };
 
-template <ExpertFormat F, int MT>
-TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) down_combine_decode_kernel(DownParams p) {
+template <ExpertFormat F, int MT, int kDownThreads = kThreads>
+TS_GLOBAL void TS_LAUNCH_BOUNDS(kDownThreads) down_combine_decode_kernel(DownParams p) {
   using S = Shape<F, model::kInter>;
+  constexpr int kDownWaves = kDownThreads / TS_WARP_SIZE;
   TS_SHARED float obuf[kMaxDecodeTokens * model::kTopK][16];
   TS_SHARED int inv[kMaxDecodeTokens * model::kTopK];
   const int band = static_cast<int>(ts_block_x());
@@ -384,10 +422,10 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) down_combine_decode_kernel(DownParams 
   const int warp = static_cast<int>(ts_warp());
   const int lane = static_cast<int>(ts_lane());
   const int npairs = p.expert_offset[model::kExperts];
-  for (int s = tid; s < npairs; s += kThreads) inv[p.d.sorted_pair[s]] = s;
+  for (int s = tid; s < npairs; s += kDownThreads) inv[p.d.sorted_pair[s]] = s;
 
   const int ntiles = *p.d.num_tiles;
-  for (int tile = warp; tile < ntiles; tile += kWaves) {
+  for (int tile = warp; tile < ntiles; tile += kDownWaves) {
     const int e = p.d.tile_expert[tile];
     const int b0 = p.d.tile_begin[tile];
     const int len = p.d.tile_len[tile];
@@ -410,7 +448,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) down_combine_decode_kernel(DownParams 
   ts_barrier();
 
   const int live = p.live_tokens ? min(*p.live_tokens, p.tokens) : p.tokens;
-  for (int idx = tid; idx < live * 16; idx += kThreads) {
+  for (int idx = tid; idx < live * 16; idx += kDownThreads) {
     // The weighted sum and the conv keep the reference's separate f32 roundings (no FMA contraction).
     const int t = idx >> 4;
     const int r = idx & 15;
@@ -477,25 +515,30 @@ int mt_for(int tile_tokens) { return tile_tokens <= 1 ? 1 : tile_tokens <= 2 ? 2
 
 template <ExpertFormat F>
 Status launch_gate_up(backend::Stream& s, const GateUpParams& p, int mt, int max_tiles) {
-  const dim3 grid(model::kW13Rows / 16 / kWaves, max_tiles);
+  const dim3 grid(model::kW13Rows / 16 / kGateUpWaves, max_tiles);
   switch (mt) {
-    case 1: return TS_LAUNCH((gate_up_decode_kernel<F, 1>), grid, dim3(kThreads), 0, s, p);
-    case 2: return TS_LAUNCH((gate_up_decode_kernel<F, 2>), grid, dim3(kThreads), 0, s, p);
-    case 4: return TS_LAUNCH((gate_up_decode_kernel<F, 4>), grid, dim3(kThreads), 0, s, p);
-    case 8: return TS_LAUNCH((gate_up_decode_kernel<F, 8>), grid, dim3(kThreads), 0, s, p);
-    default: return TS_LAUNCH((gate_up_decode_kernel<F, 16>), grid, dim3(kThreads), 0, s, p);
+    case 1: return TS_LAUNCH((gate_up_decode_kernel<F, 1>), grid, dim3(kGateUpThreads), 0, s, p);
+    case 2: return TS_LAUNCH((gate_up_decode_kernel<F, 2>), grid, dim3(kGateUpThreads), 0, s, p);
+    case 4: return TS_LAUNCH((gate_up_decode_kernel<F, 4>), grid, dim3(kGateUpThreads), 0, s, p);
+    case 8: return TS_LAUNCH((gate_up_decode_kernel<F, 8>), grid, dim3(kGateUpThreads), 0, s, p);
+    default: return TS_LAUNCH((gate_up_decode_kernel<F, 16>), grid, dim3(kGateUpThreads), 0, s, p);
   }
 }
 
 template <ExpertFormat F>
 Status launch_down(backend::Stream& s, const DownParams& p, int mt) {
   const dim3 grid(model::kHidden / 16);
+#if defined(TWOSTROKE_HAVE_CUDA)
+  constexpr int kMultiThreads = 512;
+#else
+  constexpr int kMultiThreads = kThreads;
+#endif
   switch (mt) {
-    case 1: return TS_LAUNCH((down_combine_decode_kernel<F, 1>), grid, dim3(kThreads), 0, s, p);
-    case 2: return TS_LAUNCH((down_combine_decode_kernel<F, 2>), grid, dim3(kThreads), 0, s, p);
-    case 4: return TS_LAUNCH((down_combine_decode_kernel<F, 4>), grid, dim3(kThreads), 0, s, p);
-    case 8: return TS_LAUNCH((down_combine_decode_kernel<F, 8>), grid, dim3(kThreads), 0, s, p);
-    default: return TS_LAUNCH((down_combine_decode_kernel<F, 16>), grid, dim3(kThreads), 0, s, p);
+    case 1: return TS_LAUNCH((down_combine_decode_kernel<F, 1, kThreads>), grid, dim3(kThreads), 0, s, p);
+    case 2: return TS_LAUNCH((down_combine_decode_kernel<F, 2, kMultiThreads>), grid, dim3(kMultiThreads), 0, s, p);
+    case 4: return TS_LAUNCH((down_combine_decode_kernel<F, 4, kMultiThreads>), grid, dim3(kMultiThreads), 0, s, p);
+    case 8: return TS_LAUNCH((down_combine_decode_kernel<F, 8, kMultiThreads>), grid, dim3(kMultiThreads), 0, s, p);
+    default: return TS_LAUNCH((down_combine_decode_kernel<F, 16, kMultiThreads>), grid, dim3(kMultiThreads), 0, s, p);
   }
 }
 
@@ -539,8 +582,8 @@ Status route_gate_up_decode(backend::Stream& stream, const RouteGateUpArgs& a) {
   p.sync = a.sync;
   const dim3 grid(kRgRouteWgs + kRgBandGroups * model::kTopK);
   return a.w.w13.format == ExpertFormat::kNvfp4
-             ? TS_LAUNCH(route_gate_up_decode_kernel<ExpertFormat::kNvfp4>, grid, dim3(kThreads), 0, stream, p)
-             : TS_LAUNCH(route_gate_up_decode_kernel<ExpertFormat::kMxfp8>, grid, dim3(kThreads), 0, stream, p);
+             ? TS_LAUNCH(route_gate_up_decode_kernel<ExpertFormat::kNvfp4>, grid, dim3(kGateUpThreads), 0, stream, p)
+             : TS_LAUNCH(route_gate_up_decode_kernel<ExpertFormat::kMxfp8>, grid, dim3(kGateUpThreads), 0, stream, p);
 }
 
 Status down_combine_decode(backend::Stream& stream, const DownCombineArgs& a) {

@@ -40,7 +40,7 @@ TS_DEVICE void load_q8_0_8(const uint8_t* table_u8, int id, int width, int c8, f
   const int sub = (c8 & 3) * 8;
   const uint8_t* bp = table_u8 + (static_cast<size_t>(id) * static_cast<size_t>(width >> 5) + blk) * 34;
   const uint16_t dbits = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8);
-  const float scale = static_cast<float>(__builtin_bit_cast(_Float16, dbits));
+  const float scale = ts_half_to_float(ts_bit_cast<ts_half>(dbits));
 #pragma unroll
   for (int i = 0; i < 8; ++i) out[i] = scale * static_cast<float>(static_cast<int8_t>(bp[2 + sub + i]));
 }

@@ -22,8 +22,13 @@ struct DenseWeights {
   int n = 0;                      // output rows
   int k = 0;                      // input elements
   int group = kDefaultGroup;      // kQ8: group size (0 = per row); ignored otherwise
-  const void* data = nullptr;     // [n][k] elements of `type`, 16-byte aligned
-  const float* scales = nullptr;  // kQ8: [n][groups_per_row(k, group)]
+  const void* data = nullptr;            // [n][k] elements of `type` (or T16 NVFP4 codes), 16-byte aligned
+  const float* scales = nullptr;         // kQ8: [n][groups_per_row(k, group)]
+  const uint8_t* nvfp4_scales = nullptr; // kNvfp4: T16 E4M3 block scales [n][k/16]
+  float nvfp4_gscale = 1.0f;             // kNvfp4: global FP32 scale (when nvfp4_num_segments == 0)
+  int nvfp4_num_segments = 0;            // kNvfp4: optional stacked row segments (e.g. packed QKV)
+  int nvfp4_seg_end[3] = {0, 0, 0};
+  float nvfp4_seg_scale[3] = {1.0f, 1.0f, 1.0f};
 
   // Bytes the kernels read per pass over this weight (data + scales).
   size_t bytes() const {
@@ -32,6 +37,7 @@ struct DenseWeights {
       case WeightType::kQ8: return elems + static_cast<size_t>(n) * groups_per_row(k, group) * sizeof(float);
       case WeightType::kBF16: return elems * 2;
       case WeightType::kF32: return elems * 4;
+      case WeightType::kNvfp4: return elems / 2 + elems / 16;
     }
     return 0;
   }

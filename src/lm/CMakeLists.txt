@@ -15,7 +15,7 @@ target_link_libraries(twostroke_lm PUBLIC twostroke_backend twostroke_sched twos
 set(TS_LM_ADAPTERS block_sampler.cpp block_ops.cpp block_attention.cpp dense_forward.cpp)
 add_library(twostroke_lm_adapters STATIC ${TS_LM_ADAPTERS})
 target_link_libraries(twostroke_lm_adapters PUBLIC twostroke_lm twostroke_blocks_matrix)
-if(TWOSTROKE_ENABLE_HIP)
+if(TWOSTROKE_ENABLE_GPU OR TWOSTROKE_ENABLE_METAL)
   # The same sources over the device libraries: a library of its own, so that it comes before the blocks it calls on every
   # link line. A program links this one or twostroke_lm_adapters, never both.
   add_library(twostroke_lm_blocks STATIC ${TS_LM_ADAPTERS} hybrid_forward.cpp)
@@ -93,7 +93,7 @@ target_include_directories(twostroke_sampler_record_host PRIVATE ${PROJECT_SOURC
 target_link_libraries(twostroke_sampler_record_host PRIVATE twostroke_backend_host twostroke_blocks_test_ref)
 add_dependencies(tests twostroke_sampler_record_host)
 
-if(TWOSTROKE_ENABLE_HIP)
+if(TWOSTROKE_ENABLE_GPU)
   # The core on a real device with copies in the place of kernels. Run under tools/gpu-guard.sh, on the R9700.
   add_executable(twostroke_tests_lm_gpu ${PROJECT_SOURCE_DIR}/tests/test_main.cpp ${PROJECT_SOURCE_DIR}/tests/lm/test_lm_smoke.cpp)
   target_compile_definitions(twostroke_tests_lm_gpu PRIVATE TWOSTROKE_LM_SMOKE_DEVICE=1)

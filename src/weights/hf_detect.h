@@ -109,6 +109,33 @@ struct LoopMhcConfig {
   double mhc_pre_scale = 1.0;
 };
 
+// Qwen4 MoE hybrid (GDN + QSA Full Attention + 4-stream Gated Residual + PLE N-gram + Sparse MoE).
+struct Qwen4MoeConfig {
+  bool present = false;
+  int64_t hc_count = 4;
+  int64_t hc_lowrank = 256;
+  int64_t num_experts = 256;
+  int64_t num_experts_per_tok = 8;
+  int64_t moe_intermediate_size = 512;
+  int64_t shared_expert_intermediate_size = 512;
+  bool norm_topk_prob = true;
+  bool output_gate_sigmoid = true;
+  std::vector<int64_t> ple_layer_ids;  // 1-based layer ids from config (e.g. {2} -> layer_idx 1)
+  int64_t ple_embed_dim = 2048;
+  int64_t ple_conv_kernel_size = 4;
+  int64_t ngram_size = 3;
+  int64_t heads_per_ngram = 8;
+  int64_t ngram_vocab_size_base = 10000000;
+  int64_t make_ngram_vocab_size_divisible_by = 512;
+  int64_t split_ngram_parts = 128;
+  int64_t seed = 1234;
+  int64_t indexer_n_heads = 4;
+  int64_t indexer_kv_heads = 1;
+  int64_t indexer_head_dim = 128;
+  int64_t indexer_budget = 2048;
+  int64_t indexer_compress_ratio = 4;
+};
+
 // Number formats that were measured on single devices only.
 struct HfTestedRun {
   uint32_t formats;   // format_bit()s: every matrix and vector is in one of these
@@ -139,11 +166,12 @@ struct DetectOptions {
 };
 
 struct HfModel {
-  std::string family;       // "qwen3", "qwen3_5", "gemma4", or "sensenova_loop"
+  std::string family;       // "qwen3", "qwen3_5", "qwen4_moe", "gemma4", "sensenova_loop", or "inkling2"
   Qwen3Config config;
   Qwen35Hybrid hybrid;
   Gemma4Config gemma4;
   LoopMhcConfig loop;
+  Qwen4MoeConfig qwen4_moe;
   HfGeneration generation;
   HfQuantConfig quant;
   const HfProfile* profile = nullptr;  // the known model with this config, or nullptr

@@ -77,7 +77,7 @@ TS_DEVICE void load_source(const RouteParams& p, int j, size_t at, float v[8]) {
 // owns channels 256 w .. 256 w + 255 (8 per lane) of every token; the per-source sums meet in LDS.
 // emit(t, x4) receives this lane's 8 bf16 of token t (2 per word). Not-live tokens give zeros.
 template <typename Emit>
-TS_DEVICE void depth_read_norm(const RouteParams& p, int t0, int live, Emit&& emit) {
+TS_DEVICE void depth_read_norm(const RouteParams& p, int t0, int nt, int live, Emit&& emit) {
   constexpr int NS = model::kMaxDepthSources;
   TS_SHARED float red[kWaves][kTT][NS][2];
   TS_SHARED float alpha[kTT][NS];   // softmax weight * rinv of each source
@@ -96,7 +96,7 @@ TS_DEVICE void depth_read_norm(const RouteParams& p, int t0, int live, Emit&& em
   // Pass 1: sum of squares and query dot of every (token, source). The loads of all sources of a token
   // are issued together (one memory latency per token).
 #pragma unroll 1
-  for (int t = 0; t < kTT; ++t) {
+  for (int t = 0; t < nt; ++t) {
     const int tt = t0 + t;
     const bool lv = tt < p.tokens && is_live(p, live, tt);
     float v[NS][8];
@@ -127,7 +127,7 @@ TS_DEVICE void depth_read_norm(const RouteParams& p, int t0, int live, Emit&& em
     }
   }
   ts_barrier();
-  if (tid < kTT) {
+  if (tid < nt) {
     float lg[NS], ri[NS];
     for (int j = 0; j < nsrc; ++j) {
       float ss = 0.0f, dq = 0.0f;
@@ -155,7 +155,7 @@ TS_DEVICE void depth_read_norm(const RouteParams& p, int t0, int live, Emit&& em
     w[0] = wa.x, w[1] = wa.y, w[2] = wa.z, w[3] = wa.w, w[4] = wb.x, w[5] = wb.y, w[6] = wb.z, w[7] = wb.w;
   }
 #pragma unroll 1
-  for (int t = 0; t < kTT; ++t) {
+  for (int t = 0; t < nt; ++t) {
     const int tt = t0 + t;
     const bool lv = tt < p.tokens && is_live(p, live, tt);
     float out[8];
@@ -197,7 +197,12 @@ TS_DEVICE void select_top8(const RouteParams& p, const float* lg, int t, bool li
 }
 
 TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) route_kernel(RouteParams p, int fmt) {
+#if defined(TS_DEVICE_CUDA)
+  extern __shared__ uint32_t xs_dyn[];
+  auto xs = reinterpret_cast<uint32_t (*)[H / 2]>(xs_dyn);
+#else
   TS_SHARED uint32_t xs[kTT][H / 2];   // bf16 inputs of the block's tokens
+#endif
   TS_SHARED float lgs[kTT][E];         // logits (one split only)
   TS_SHARED float selk[kWaves][E + K8];  // per-wave selection scratch
   TS_SHARED int flag;
@@ -207,6 +212,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) route_kernel(RouteParams p, int fmt) {
   const int splits = static_cast<int>(ts_grid_dim_y());
   const int split = static_cast<int>(ts_block_y());
   const int t0 = static_cast<int>(ts_block_x()) * kTT;
+  const int nt = min(kTT, p.tokens - t0);
   const int live = p.live_tokens ? min(*p.live_tokens, p.tokens) : p.tokens;
 
   // 1. inputs: wave w handles channel group w of all the block's tokens.
@@ -224,10 +230,9 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) route_kernel(RouteParams p, int fmt) {
       }
     };
     if (p.query) {
-      depth_read_norm(p, t0, live, emit);
+      depth_read_norm(p, t0, nt, live, emit);
     } else {
-#pragma unroll
-      for (int t = 0; t < kTT; ++t) {
+      for (int t = 0; t < nt; ++t) {
         const int tt = t0 + t;
         uint32_t x4[4] = {0u, 0u, 0u, 0u};
         if (tt < p.tokens && is_live(p, live, tt)) {
@@ -242,38 +247,55 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) route_kernel(RouteParams p, int fmt) {
 
   // 2. logits
   const int per = E / splits;
-  const int nt = min(kTT, p.tokens - t0);
   for (int e = split * per + warp; e < (split + 1) * per; e += kWaves) {
-    float acc[kTT];
-#pragma unroll
-    for (int t = 0; t < kTT; ++t) acc[t] = 0.0f;
     const uint16_t* wrow = p.router + static_cast<size_t>(e) * H;
+    if (nt == 1) {
+      float acc0 = 0.0f;
 #pragma unroll 3
-    for (int g = 0; g < kGroups; ++g) {
-      const int c0 = (g * TS_WARP_SIZE + lane) * 8;
-      const dev::u32x4_t wv = *reinterpret_cast<const dev::u32x4_t*>(wrow + c0);
-      float w[8];
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        w[2 * i] = __uint_as_float(wv[i] << 16);
-        w[2 * i + 1] = __uint_as_float(wv[i] & 0xffff0000u);
-      }
-#pragma unroll
-      for (int t = 0; t < kTT; ++t) {
-        const dev::u32x4_t xv = *reinterpret_cast<const dev::u32x4_t*>(&xs[t][c0 / 2]);
+      for (int g = 0; g < kGroups; ++g) {
+        const int c0 = (g * TS_WARP_SIZE + lane) * 8;
+        const dev::u32x4_t wv = *reinterpret_cast<const dev::u32x4_t*>(wrow + c0);
+        const dev::u32x4_t xv = *reinterpret_cast<const dev::u32x4_t*>(&xs[0][c0 / 2]);
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-          acc[t] = fmaf(w[2 * i], __uint_as_float(xv[i] << 16), acc[t]);
-          acc[t] = fmaf(w[2 * i + 1], __uint_as_float(xv[i] & 0xffff0000u), acc[t]);
+          acc0 = fmaf(__uint_as_float(wv[i] << 16), __uint_as_float(xv[i] << 16), acc0);
+          acc0 = fmaf(__uint_as_float(wv[i] & 0xffff0000u), __uint_as_float(xv[i] & 0xffff0000u), acc0);
         }
       }
-    }
+      const float v = ts_warp_sum(acc0);
+      if (lane == 0) {
+        p.logits[static_cast<size_t>(t0) * E + e] = v;
+        if (splits == 1) lgs[0][e] = v;
+      }
+    } else {
+      float acc[kTT];
 #pragma unroll
-    for (int t = 0; t < kTT; ++t) {
-      const float v = ts_warp_sum(acc[t]);
-      if (t < nt && lane == 0) {
-        p.logits[static_cast<size_t>(t0 + t) * E + e] = v;
-        if (splits == 1) lgs[t][e] = v;
+      for (int t = 0; t < kTT; ++t) acc[t] = 0.0f;
+#pragma unroll 3
+      for (int g = 0; g < kGroups; ++g) {
+        const int c0 = (g * TS_WARP_SIZE + lane) * 8;
+        const dev::u32x4_t wv = *reinterpret_cast<const dev::u32x4_t*>(wrow + c0);
+        float w[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          w[2 * i] = __uint_as_float(wv[i] << 16);
+          w[2 * i + 1] = __uint_as_float(wv[i] & 0xffff0000u);
+        }
+        for (int t = 0; t < nt; ++t) {
+          const dev::u32x4_t xv = *reinterpret_cast<const dev::u32x4_t*>(&xs[t][c0 / 2]);
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            acc[t] = fmaf(w[2 * i], __uint_as_float(xv[i] << 16), acc[t]);
+            acc[t] = fmaf(w[2 * i + 1], __uint_as_float(xv[i] & 0xffff0000u), acc[t]);
+          }
+        }
+      }
+      for (int t = 0; t < nt; ++t) {
+        const float v = ts_warp_sum(acc[t]);
+        if (lane == 0) {
+          p.logits[static_cast<size_t>(t0 + t) * E + e] = v;
+          if (splits == 1) lgs[t][e] = v;
+        }
       }
     }
   }
@@ -447,7 +469,13 @@ Status route(backend::Stream& stream, const RouteArgs& a) {
   p.d = d;
   const int blocks = (a.tokens + kTT - 1) / kTT;
   const int splits = blocks <= 8 ? kSplitMax : 1;
-  return TS_LAUNCH(route_kernel, dim3(blocks, splits), dim3(kThreads), 0, stream, p,
+  size_t dyn_smem = 0;
+#if defined(TS_DEVICE_CUDA)
+  const int smem_rows = a.tokens < kTT ? a.tokens : kTT;
+  dyn_smem = static_cast<size_t>(smem_rows) * (H / 2) * sizeof(uint32_t);
+  (void)cudaFuncSetAttribute(route_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(dyn_smem));
+#endif
+  return TS_LAUNCH(route_kernel, dim3(blocks, splits), dim3(kThreads), dyn_smem, stream, p,
                    a.format == model::ExpertFormat::kNvfp4 ? 0 : 1);
 }
 

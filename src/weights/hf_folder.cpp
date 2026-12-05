@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -106,8 +107,13 @@ Result<OpenFile> open_inside(const std::string& dir, const std::string& name) {
   f.size = static_cast<uint64_t>(now.st_size);
   f.dev = static_cast<uint64_t>(now.st_dev);
   f.inode = static_cast<uint64_t>(now.st_ino);
+#if defined(__APPLE__)
+  f.mtime_s = now.st_mtimespec.tv_sec;
+  f.mtime_ns = now.st_mtimespec.tv_nsec;
+#else
   f.mtime_s = now.st_mtim.tv_sec;
   f.mtime_ns = now.st_mtim.tv_nsec;
+#endif
   return f;
 }
 
@@ -210,7 +216,14 @@ Result<HfIndex> parse_hf_index(std::string_view text, const HfLimits& limits) {
       for (const json::Member& kv : m.value.as_object()) {
         uint64_t n = 0;
         if (kv.key == "total_size") {
-          if (!kv.value.get_uint64(&n)) return invalid_argument("metadata.total_size is not a non-negative integer");
+          if (!kv.value.get_uint64(&n)) {
+            if (kv.value.is_number() && std::isfinite(kv.value.as_double()) && kv.value.as_double() >= 0.0 &&
+                std::floor(kv.value.as_double()) == kv.value.as_double()) {
+              n = static_cast<uint64_t>(kv.value.as_double());
+            } else {
+              return invalid_argument("metadata.total_size is not a non-negative integer");
+            }
+          }
           out.has_total_size = true;
           out.total_size = n;
         } else if (kv.key == "total_parameters") {

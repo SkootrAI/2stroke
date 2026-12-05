@@ -134,6 +134,9 @@ Status down_combine(backend::Stream& stream, const model::VisitCtx& ctx) {
   a.tokens = ctx.batch->tokens;
   a.live_tokens = live_tokens(ctx);
   a.act = ctx.buf->act;
+#if defined(TWOSTROKE_HAVE_METAL)
+  a.expert_out = ctx.buf->expert_out;
+#endif
   a.conv = ctx.conv;
   a.slot = vi.slot;
   a.taps = ctx.layer->mlp_sconv_taps;

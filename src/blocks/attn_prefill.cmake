@@ -20,18 +20,18 @@ add_test(NAME attn_prefill_records COMMAND ${TS_ATTN_TESTS}/test_attn_prefill_re
          $<TARGET_FILE:twostroke_tests_attn_prefill_emu> $<TARGET_FILE:twostroke_tests_attn_prefill_check>)
 set_tests_properties(attn_prefill_records PROPERTIES LABELS host)
 
-if(TWOSTROKE_ENABLE_HIP)
+if(TWOSTROKE_ENABLE_GPU)
   add_library(twostroke_blocks_attn_prefill STATIC ${PROJECT_SOURCE_DIR}/src/blocks/attn_prefill.hip
               ${PROJECT_SOURCE_DIR}/src/blocks/attn_prefill_copy_32x8x128.hip
               ${PROJECT_SOURCE_DIR}/src/blocks/attn_prefill_copy_16x8x128.hip)
-  target_link_libraries(twostroke_blocks_attn_prefill PUBLIC twostroke_blocks_attn_host PRIVATE hip::device)
+  target_link_libraries(twostroke_blocks_attn_prefill PUBLIC twostroke_blocks_attn_host PRIVATE ${TWOSTROKE_GPU_DEVICE_LIB})
 
   # The builds for one exact shape (the 2 % gate, never linked into the engine) and the probe of the matrix steps.
   # Writes records to $TWOSTROKE_ATTN_REC; twostroke_tests_attn_prefill_check reads them without a device. Not a ctest.
   add_library(twostroke_attn_prefill_fixed STATIC ${TS_ATTN_TESTS}/test_prefill_fixed_32x8x128.hip
               ${TS_ATTN_TESTS}/test_prefill_fixed_16x8x128.hip
               ${TS_ATTN_TESTS}/test_wmma_probe.hip)
-  target_link_libraries(twostroke_attn_prefill_fixed PUBLIC twostroke_blocks_attn_prefill PRIVATE hip::device)
+  target_link_libraries(twostroke_attn_prefill_fixed PUBLIC twostroke_blocks_attn_prefill PRIVATE ${TWOSTROKE_GPU_DEVICE_LIB})
   add_executable(twostroke_tests_attn_prefill_gpu ${PROJECT_SOURCE_DIR}/tests/test_main.cpp
                  ${TS_ATTN_TESTS}/test_attn_prefill.cpp ${TS_ATTN_TESTS}/test_wmma_probe.cpp)
   target_compile_definitions(twostroke_tests_attn_prefill_gpu PRIVATE TS_ATTN_RECORD=1)

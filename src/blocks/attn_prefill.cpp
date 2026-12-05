@@ -7,9 +7,9 @@ size_t attn_prefill_workspace_bytes(const AttnShape& s, const AttnOptions& o, in
   if (tokens < 1 || kv_len < 1 || s.heads < 1 || s.head_dim < 1) return 0;
   const size_t T = static_cast<size_t>(tokens), H = static_cast<size_t>(s.heads), d = static_cast<size_t>(s.head_dim);
   const size_t q = (T * H * d * 2 + 255) / 256 * 256;
-  int chunk = o.chunk ? o.chunk : kAttnChunk;
-  if (!o.chunk && kv_len > chunk * 8) chunk = ((kv_len + 7) / 8 + 15) / 16 * 16;
-  const int nsplit = backend::div_up(kv_len, chunk);
+  const int chunk = attn_prefill_chunk(tokens, kv_len, o.chunk);
+  int nsplit = backend::div_up(kv_len, chunk);
+  if (!o.chunk && kv_len >= 64 && nsplit < 8) nsplit = 8;  // reserve room for small-batch verify splits
   return q + (nsplit > 1 ? T * H * static_cast<size_t>(nsplit) * (d + 4) * sizeof(float) : 0);
 }
 

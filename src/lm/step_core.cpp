@@ -22,6 +22,11 @@ constexpr int64_t kDefaultRecycleGfx1151 = 8192;
 
 size_t align256(size_t n) { return (n + 255) / 256 * 256; }
 
+bool can_fast_argmax(const SampleParams& p) {
+  return p.temperature <= 0.0f && !p.ban && !p.use_mask &&
+         p.presence_penalty == 0.0f && p.frequency_penalty == 0.0f && p.repetition_penalty == 1.0f;
+}
+
 }  // namespace
 
 int StepCore::kv_bucket(int len, int max_context) {
@@ -43,6 +48,12 @@ StepCore::~StepCore() {
   // Queued work may still use the buffers and graphs.
   if (stream_) (void)stream_->synchronize();
   graphs_.clear();
+  spec_graphs_.clear();
+  verify_graphs_.clear();
+  spec_draft_graphs_.clear();
+  spec_verify_graphs_.clear();
+  batch_draft_graphs_.clear();
+  batch_verify_graphs_.clear();
 }
 
 Result<std::unique_ptr<StepCore>> StepCore::create(backend::Device& device, LmModel model, const CoreOptions& options) {
@@ -135,15 +146,35 @@ Status StepCore::init() {
   seq_view_.cap = caps_.as<int32_t>();
   seq_view_.error = last_err_.as<uint32_t>() + S;
   seq_view_.max_seqs = opt_.max_seqs;
-  TS_RETURN_IF_ERROR(alloc(&logits_, B * static_cast<size_t>(shape_.logits_ld) * 4));
-  TS_RETURN_IF_ERROR(alloc(&out_token_, B * 4));
-  TS_RETURN_IF_ERROR(init_batch(&pf_, 1, limits_.max_tokens));
-  TS_RETURN_IF_ERROR(init_batch(&dec_, opt_.max_batch, opt_.max_batch));
-  TS_RETURN_IF_ERROR(init_batch(&head_, opt_.max_batch, opt_.max_batch));
+  spec_max_batch_ = 1;
   if (model_.forward->has_mtp()) {
-    TS_RETURN_IF_ERROR(init_batch(&mtp_, kMaxMtpDraft, kMaxMtpDraft));
-    if (fixed_view_.stride > 0) TS_RETURN_IF_ERROR(alloc(&spec_fixed_, static_cast<size_t>(kMaxMtpDraft) * fixed_view_.stride));
-    TS_RETURN_IF_ERROR(alloc(&spec_ids_, static_cast<size_t>(2 * (kMaxMtpDraft + 1)) * 4));
+    spec_max_batch_ = std::min(opt_.max_batch, 8);
+    if (fixed_view_.stride > 0) {
+      size_t free_b = 0, total_b = 0;
+      if (dev_.memory_usage(&free_b, &total_b).is_ok()) {
+        while (spec_max_batch_ > 1 &&
+               static_cast<size_t>(spec_max_batch_) * kMaxMtpDraft * fixed_view_.stride + (size_t{8} << 30) > free_b) {
+          spec_max_batch_ /= 2;
+        }
+      }
+    }
+  }
+  const int verify_rows = std::max(opt_.max_batch, spec_max_batch_ * (kMaxMtpDraft + 1));
+  if (model_.forward->has_mtp()) limits_.max_tokens = std::max(limits_.max_tokens, verify_rows);
+  TS_RETURN_IF_ERROR(alloc(&logits_, static_cast<size_t>(verify_rows) * static_cast<size_t>(shape_.logits_ld) * 4));
+  TS_RETURN_IF_ERROR(alloc(&out_token_, B * 4));
+  TS_RETURN_IF_ERROR(init_batch(&pf_, opt_.max_batch, limits_.max_tokens));
+  TS_RETURN_IF_ERROR(init_batch(&dec_, opt_.max_batch, opt_.max_batch));
+  TS_RETURN_IF_ERROR(init_batch(&head_, verify_rows, verify_rows));
+  if (model_.forward->has_mtp()) {
+    for (int j = 0; j < kMaxMtpDraft; ++j) TS_RETURN_IF_ERROR(init_batch(&mtp_[j], spec_max_batch_, spec_max_batch_));
+    if (fixed_view_.stride > 0)
+      TS_RETURN_IF_ERROR(
+          alloc(&spec_fixed_, static_cast<size_t>(spec_max_batch_) * static_cast<size_t>(kMaxMtpDraft) * fixed_view_.stride));
+    const size_t spec_id_bytes = static_cast<size_t>(2 * spec_max_batch_ * (kMaxMtpDraft + 1)) * 4;
+    TS_RETURN_IF_ERROR(alloc(&spec_ids_, spec_id_bytes));
+    TS_ASSIGN_OR_RETURN(h_spec_ids_, dev_.alloc(align256(spec_id_bytes), backend::MemoryKind::kHostPinned));
+    TS_ASSIGN_OR_RETURN(h_spec_rng_, dev_.alloc(align256(S * sizeof(uint64_t)), backend::MemoryKind::kHostPinned));
   }
   if (model_.forward->supports_images()) {
     TS_RETURN_IF_ERROR(alloc(&pf_embed_row_, static_cast<size_t>(limits_.max_tokens) * 4));
@@ -263,6 +294,7 @@ Status StepCore::truncate(int seq, int n) {
   st.fed.resize(static_cast<size_t>(n));
   st.sampled = false;
   st.last_id = -1;
+  TS_RETURN_IF_ERROR(model_.forward->sync_seq_history(*stream_, seq, st.fed));
   return Status::ok();
 }
 
@@ -366,6 +398,12 @@ ForwardArgs StepCore::forward_args(const Batch& b, int rows, int tokens, bool de
   a.seqs = seq_view_;
   a.kv = kv_.view();
   a.fixed = fixed_view_;
+  a.host_row_seq = b.h_seq;
+  a.host_row_npast = b.h_npast;
+  a.host_row_ntok = b.h_ntok;
+  a.host_row_tok0 = b.h_tok0;
+  a.host_row_logit = b.h_logit;
+  a.host_input_ids = b.h_ids;
   a.logits = head ? logits_.as<float>() : nullptr;
   return a;
 }
@@ -432,6 +470,7 @@ Status StepCore::run_prefill(int seq, const int32_t* ids, int n, bool want_logit
     }
     // Every prompt id counts for the repetition penalty, in whatever slices it comes.
     if (st.params.repetition_penalty != 1.0f) TS_RETURN_IF_ERROR(model_.sampler->add_prompt(s, seq, a.step.input_ids, T));
+    TS_RETURN_IF_ERROR(model_.forward->prepare_step(s, a));
     TS_RETURN_IF_ERROR(model_.forward->forward(s, a));
     if (sample && model_.forward->has_mtp()) TS_RETURN_IF_ERROR(model_.forward->commit_verify_hidden(s, seq, T - 1));
     if (sample) {
@@ -540,10 +579,18 @@ Status StepCore::run_decode(const std::vector<int>& seqs, const std::vector<bool
   int len = 1;
   for (int q : seqs) len = std::max(len, seqs_[static_cast<size_t>(q)].npast + 1);
   const int kvb = kv_bucket(len, opt_.max_context);
-  if (opt_.graphs) {
+  for (size_t i = 0; i < seqs.size(); ++i) {
+    const Seq& st = seqs_[static_cast<size_t>(seqs[i])];
+    dec_.h_npast[i] = st.npast;
+    dec_.h_ids[i] = st.last_id;
+  }
+  const ForwardArgs prep_args = forward_args(dec_, dec_rows_, dec_rows_, true, kvb, true);
+  if (opt_.graphs && model_.forward->supports_graphs()) {
     TS_ASSIGN_OR_RETURN(backend::Graph * g, graph(dec_rows_, kvb));
+    TS_RETURN_IF_ERROR(model_.forward->prepare_step(*stream_, prep_args));
     TS_RETURN_IF_ERROR(g->launch(*stream_));
   } else {
+    TS_RETURN_IF_ERROR(model_.forward->prepare_step(*stream_, prep_args));
     TS_RETURN_IF_ERROR(enqueue_decode(dec_rows_, kvb));
   }
   for (int q : seqs) {
@@ -552,10 +599,205 @@ Status StepCore::run_decode(const std::vector<int>& seqs, const std::vector<bool
     st.fed.push_back(st.last_id);
   }
   TS_RETURN_IF_ERROR(read_step(seqs, want_logits, out));
-  if (seqs.size() == 1 && model_.forward->has_mtp()) {
-    TS_RETURN_IF_ERROR(model_.forward->commit_verify_hidden(*stream_, seqs[0], 0));
+  if (model_.forward->has_mtp()) {
+    for (size_t i = 0; i < seqs.size(); ++i) {
+      TS_RETURN_IF_ERROR(model_.forward->commit_verify_hidden(*stream_, seqs[i], static_cast<int>(i)));
+    }
   }
   return Status::ok();
+}
+
+Status StepCore::enqueue_speculate(int k, int kv_len, bool greedy) {
+  backend::Stream& s = *stream_;
+  const bool couple = !greedy && model_.sampler->supports_spec_rng();
+  if (couple) TS_RETURN_IF_ERROR(model_.sampler->save_rng(s));
+  for (int j = 0; j < k; ++j) {
+    MtpDraftArgs ma;
+    ma.step = mtp_[j].view;
+    ma.step.input_ids = spec_ids_.as<int32_t>() + j;
+    ma.step.rows = 1;
+    ma.step.tokens = 1;
+    ma.step.decode = true;
+    ma.step.kv_len = kv_len;
+    ma.seqs = seq_view_;
+    ma.kv = kv_.view();
+    ma.use_last_hidden = (j == 0);
+    ma.logits = logits_.as<float>();
+    ma.out_id = couple ? nullptr : (spec_ids_.as<int32_t>() + j + 1);
+    TS_RETURN_IF_ERROR(model_.forward->mtp_draft(s, ma));
+    if (couple) {
+      SampleArgs dsa;
+      dsa.step = mtp_[j].view;
+      dsa.step.rows = 1;
+      dsa.step.tokens = 1;
+      dsa.seqs = seq_view_;
+      dsa.logits = logits_.as<float>();
+      dsa.params = params_pf_.data();
+      dsa.out_token = spec_ids_.as<int32_t>() + j + 1;
+      TS_RETURN_IF_ERROR(model_.sampler->sample(s, dsa));
+    }
+  }
+  if (couple) TS_RETURN_IF_ERROR(model_.sampler->restore_rng(s));
+
+  const int ntok = k + 1;
+  ForwardArgs fa = forward_args(pf_, 1, ntok, false, kv_len, false);
+  fa.step.input_ids = spec_ids_.as<int32_t>();
+  fa.save_steps = spec_fixed_.valid() ? spec_fixed_.data() : nullptr;
+  fa.save_step_stride = fixed_view_.stride;
+  fa.save_max_steps = k;
+  TS_RETURN_IF_ERROR(model_.forward->forward(s, fa));
+
+  const int head_chunk = std::min(limits_.max_rows, 32);
+  for (int off = 0; off < ntok; off += head_chunk) {
+    const int n = std::min(head_chunk, ntok - off);
+    ForwardArgs ha = forward_args(head_, n, n, true, kv_len, true);
+    ha.step.row_seq = head_.view.row_seq + off;
+    ha.step.row_logit = head_.view.row_logit + off;
+    ha.logits = logits_.as<float>() + static_cast<size_t>(off) * shape_.logits_ld;
+    TS_RETURN_IF_ERROR(model_.forward->head(s, ha));
+  }
+
+  const int target_off = kMaxMtpDraft + 1;
+  if (greedy) {
+    TS_RETURN_IF_ERROR(
+        model_.forward->argmax_logits(s, logits_.as<float>(), ntok, shape_.logits_ld, spec_ids_.as<int32_t>() + target_off));
+  } else {
+    for (int r = 0; r < ntok; ++r) {
+      SampleArgs sa;
+      sa.step = head_.view;
+      sa.step.rows = 1;
+      sa.step.tokens = 1;
+      sa.step.row_seq = head_.view.row_seq + r;
+      sa.step.row_logit = head_.view.row_logit + r;
+      sa.seqs = seq_view_;
+      sa.logits = logits_.as<float>() + static_cast<size_t>(r) * shape_.logits_ld;
+      sa.params = params_pf_.data();
+      sa.out_token = spec_ids_.as<int32_t>() + target_off + r;
+      TS_RETURN_IF_ERROR(model_.sampler->sample(s, sa));
+    }
+  }
+  return Status::ok();
+}
+
+Result<backend::Graph*> StepCore::spec_graph(int k, int kv_len, bool greedy) {
+  const auto key = std::make_tuple(k, kv_len, greedy ? 1 : 0);
+  auto it = spec_graphs_.find(key);
+  if (it != spec_graphs_.end()) return it->second.get();
+  TS_RETURN_IF_ERROR(sync());
+  TS_RETURN_IF_ERROR(stream_->begin_capture());
+  const Status s = enqueue_speculate(k, kv_len, greedy);
+  auto g = stream_->end_capture();  // always: the stream must leave the capture
+  if (!s.is_ok()) return s.with_context("capturing a speculate graph");
+  if (!g.is_ok()) return g.status();
+  backend::Graph* p = g.value().get();
+  spec_graphs_[key] = std::move(g).value();
+  return p;
+}
+
+Status StepCore::enqueue_spec_draft(int k, int kv_len, bool greedy) {
+  backend::Stream& s = *stream_;
+  const bool couple = !greedy && model_.sampler->supports_spec_rng();
+  if (couple) TS_RETURN_IF_ERROR(model_.sampler->save_rng(s));
+  for (int j = 0; j < k; ++j) {
+    MtpDraftArgs ma;
+    ma.step = mtp_[j].view;
+    ma.step.input_ids = spec_ids_.as<int32_t>() + j;
+    ma.step.rows = 1;
+    ma.step.tokens = 1;
+    ma.step.decode = true;
+    ma.step.kv_len = kv_len;
+    ma.seqs = seq_view_;
+    ma.kv = kv_.view();
+    ma.use_last_hidden = (j == 0);
+    ma.logits = logits_.as<float>();
+    ma.out_id = couple ? nullptr : (spec_ids_.as<int32_t>() + j + 1);
+    TS_RETURN_IF_ERROR(model_.forward->mtp_draft(s, ma));
+    if (couple) {
+      SampleArgs dsa;
+      dsa.step = mtp_[j].view;
+      dsa.step.rows = 1;
+      dsa.step.tokens = 1;
+      dsa.seqs = seq_view_;
+      dsa.logits = logits_.as<float>();
+      dsa.params = params_pf_.data();
+      dsa.out_token = spec_ids_.as<int32_t>() + j + 1;
+      TS_RETURN_IF_ERROR(model_.sampler->sample(s, dsa));
+    }
+  }
+  if (couple) TS_RETURN_IF_ERROR(model_.sampler->restore_rng(s));
+  return Status::ok();
+}
+
+Status StepCore::enqueue_spec_verify(int k, int kv_len, bool greedy) {
+  backend::Stream& s = *stream_;
+  const int ntok = k + 1;
+  ForwardArgs fa = forward_args(pf_, 1, ntok, false, kv_len, false);
+  fa.step.input_ids = spec_ids_.as<int32_t>();
+  fa.save_steps = spec_fixed_.valid() ? spec_fixed_.data() : nullptr;
+  fa.save_step_stride = fixed_view_.stride;
+  fa.save_max_steps = k;
+  TS_RETURN_IF_ERROR(model_.forward->forward(s, fa));
+
+  const int head_chunk = std::min(limits_.max_rows, 32);
+  for (int off = 0; off < ntok; off += head_chunk) {
+    const int n = std::min(head_chunk, ntok - off);
+    ForwardArgs ha = forward_args(head_, n, n, true, kv_len, true);
+    ha.step.row_seq = head_.view.row_seq + off;
+    ha.step.row_logit = head_.view.row_logit + off;
+    ha.logits = logits_.as<float>() + static_cast<size_t>(off) * shape_.logits_ld;
+    TS_RETURN_IF_ERROR(model_.forward->head(s, ha));
+  }
+
+  const int target_off = kMaxMtpDraft + 1;
+  if (greedy) {
+    TS_RETURN_IF_ERROR(model_.forward->argmax_logits(s, logits_.as<float>(), ntok, shape_.logits_ld,
+                                                     spec_ids_.as<int32_t>() + target_off));
+  } else {
+    for (int r = 0; r < ntok; ++r) {
+      SampleArgs sa;
+      sa.step = head_.view;
+      sa.step.rows = 1;
+      sa.step.tokens = 1;
+      sa.step.row_seq = head_.view.row_seq + r;
+      sa.step.row_logit = head_.view.row_logit + r;
+      sa.seqs = seq_view_;
+      sa.logits = logits_.as<float>() + static_cast<size_t>(r) * shape_.logits_ld;
+      sa.params = params_pf_.data();
+      sa.out_token = spec_ids_.as<int32_t>() + target_off + r;
+      TS_RETURN_IF_ERROR(model_.sampler->sample(s, sa));
+    }
+  }
+  return Status::ok();
+}
+
+Result<backend::Graph*> StepCore::spec_draft_graph(int k, int kv_len, bool greedy) {
+  const auto key = std::make_tuple(k, kv_len, greedy ? 1 : 0);
+  auto it = spec_draft_graphs_.find(key);
+  if (it != spec_draft_graphs_.end()) return it->second.get();
+  TS_RETURN_IF_ERROR(sync());
+  TS_RETURN_IF_ERROR(stream_->begin_capture());
+  const Status s = enqueue_spec_draft(k, kv_len, greedy);
+  auto g = stream_->end_capture();
+  if (!s.is_ok()) return s.with_context("capturing a spec draft graph");
+  if (!g.is_ok()) return g.status();
+  backend::Graph* p = g.value().get();
+  spec_draft_graphs_[key] = std::move(g).value();
+  return p;
+}
+
+Result<backend::Graph*> StepCore::spec_verify_graph(int k, int kv_len, bool greedy) {
+  const auto key = std::make_tuple(k, kv_len, greedy ? 1 : 0);
+  auto it = spec_verify_graphs_.find(key);
+  if (it != spec_verify_graphs_.end()) return it->second.get();
+  TS_RETURN_IF_ERROR(sync());
+  TS_RETURN_IF_ERROR(stream_->begin_capture());
+  const Status s = enqueue_spec_verify(k, kv_len, greedy);
+  auto g = stream_->end_capture();
+  if (!s.is_ok()) return s.with_context("capturing a spec verify graph");
+  if (!g.is_ok()) return g.status();
+  backend::Graph* p = g.value().get();
+  spec_verify_graphs_[key] = std::move(g).value();
+  return p;
 }
 
 Status StepCore::speculate(int seq, int k, const std::vector<int32_t>& stop_ids, std::vector<int32_t>* out_ids,
@@ -565,59 +807,43 @@ Status StepCore::speculate(int seq, int k, const std::vector<int32_t>& stop_ids,
   TS_RETURN_IF_ERROR(check(seq));
   Seq& st = seqs_[static_cast<size_t>(seq)];
   if (!st.sampled) return invalid_argument("speculate: sequence %d has not sampled yet", seq);
+  if (st.params.use_mask) return invalid_argument("speculate: sequence %d has an active allow mask", seq);
   if (k < 1 || k > kMaxMtpDraft || !out_ids || !out_err)
     return invalid_argument("speculate: k=%d (1..%d)", k, kMaxMtpDraft);
   if (st.npast + k + 1 > st.cap)
     return invalid_argument("speculate: position %d + %d exceeds cap %d", st.npast, k + 1, st.cap);
 
+  Status s = run_speculate(seq, k, stop_ids, out_ids, out_err);
+  if (!s.is_ok()) {
+    dec_seqs_.clear();
+    st.broken = true;
+  }
+  return s;
+}
+
+Status StepCore::run_speculate(int seq, int k, const std::vector<int32_t>& stop_ids, std::vector<int32_t>* out_ids,
+                               uint32_t* out_err) {
+  Seq& st = seqs_[static_cast<size_t>(seq)];
   dec_seqs_.clear();
   backend::Stream& s = *stream_;
   auto is_stop = [&](int32_t id) { return std::find(stop_ids.begin(), stop_ids.end(), id) != stop_ids.end(); };
 
-  // 1. Draft k tokens using 1-layer MTP with zero host syncs:
-  //    spec_ids_[0] = st.last_id, spec_ids_[1..k] = drafted tokens written directly by mtp_draft.
-  std::vector<int32_t> draft(static_cast<size_t>(k), 0);
-  for (int j = 0; j < k; ++j) {
-    const int mpos = std::max(0, st.npast - 1 + j);
-    mtp_.h_seq[j] = seq;
-    mtp_.h_npast[j] = mpos;
-    mtp_.h_ntok[j] = 1;
-    mtp_.h_tok0[j] = 0;
-    mtp_.h_logit[j] = 0;
-    mtp_.h_row[j] = 0;
-    mtp_.h_pos[j] = mpos;
-    mtp_.h_ids[j] = st.last_id;
-  }
-  mtp_.h_tok0[k] = 1;
-  TS_RETURN_IF_ERROR(dev_.copy_to_device_async(mtp_.dev, 0, mtp_.host.data(), mtp_.host.size(), s));
-  TS_RETURN_IF_ERROR(dev_.copy_to_device_async(spec_ids_, 0, mtp_.h_ids, 4, s));
-  for (int j = 0; j < k; ++j) {
-    const int mpos = std::max(0, st.npast - 1 + j);
-    MtpDraftArgs ma;
-    ma.step = mtp_.view;
-    ma.step.row_seq = mtp_.view.row_seq + j;
-    ma.step.row_npast = mtp_.view.row_npast + j;
-    ma.step.row_ntok = mtp_.view.row_ntok + j;
-    ma.step.row_tok0 = mtp_.view.row_tok0 + j;
-    ma.step.row_logit = mtp_.view.row_logit + j;
-    ma.step.tok_row = mtp_.view.tok_row + j;
-    ma.step.tok_pos = mtp_.view.tok_pos + j;
-    ma.step.input_ids = spec_ids_.as<int32_t>() + j;
-    ma.step.rows = 1;
-    ma.step.tokens = 1;
-    ma.step.decode = true;
-    ma.step.kv_len = mpos + 1;
-    ma.seqs = seq_view_;
-    ma.kv = kv_.view();
-    ma.seq = seq;
-    ma.use_last_hidden = (j == 0);
-    ma.logits = logits_.as<float>();
-    ma.out_id = spec_ids_.as<int32_t>() + j + 1;
-    TS_RETURN_IF_ERROR(model_.forward->mtp_draft(s, ma));
-  }
-
-  // 2. Verify all k + 1 tokens [last_id, draft[0..k-1]] in one batched forward pass (reading spec_ids_[0..k] directly).
+  // 1-3. Stage draft, verify forward, and verify head metadata before launching the CUDA graph.
   const int ntok = k + 1;
+  for (int j = 0; j < k; ++j) {
+    const int mpos = std::max(0, st.npast - 1 + j);
+    mtp_[j].h_seq[0] = seq;
+    mtp_[j].h_npast[0] = mpos;
+    mtp_[j].h_ntok[0] = 1;
+    mtp_[j].h_tok0[0] = 0;
+    mtp_[j].h_tok0[1] = 1;
+    mtp_[j].h_logit[0] = 0;
+    mtp_[j].h_row[0] = 0;
+    mtp_[j].h_pos[0] = mpos;
+    mtp_[j].h_ids[0] = st.last_id;
+    TS_RETURN_IF_ERROR(dev_.copy_to_device_async(mtp_[j].dev, 0, mtp_[j].host.data(), mtp_[j].host.size(), s));
+  }
+  TS_RETURN_IF_ERROR(dev_.copy_to_device_async(spec_ids_, 0, mtp_[0].h_ids, 4, s));
   pf_.h_seq[0] = seq;
   pf_.h_npast[0] = st.npast;
   pf_.h_ntok[0] = ntok;
@@ -629,137 +855,535 @@ Status StepCore::speculate(int seq, int k, const std::vector<int32_t>& stop_ids,
     pf_.h_pos[i] = st.npast + i;
     pf_.h_ids[i] = 0;
   }
-  TS_RETURN_IF_ERROR(dev_.copy_to_device_async(pf_.dev, 0, pf_.host.data(), pf_.host.size(), s));
-  ForwardArgs fa = forward_args(pf_, 1, ntok, false, st.npast + ntok, false);
-  fa.step.input_ids = spec_ids_.as<int32_t>();
-  fa.save_steps = spec_fixed_.valid() ? spec_fixed_.data() : nullptr;
-  fa.save_step_stride = fixed_view_.stride;
-  fa.save_max_steps = k;
-  TS_RETURN_IF_ERROR(model_.forward->forward(s, fa));
-
-  // 3. Compute logits for all k + 1 positions.
   for (int r = 0; r < head_.rows_cap; ++r) {
     const bool live = r < ntok;
     head_.h_seq[r] = live ? seq : -1;
     head_.h_logit[r] = live ? r : -1;
   }
+  TS_RETURN_IF_ERROR(dev_.copy_to_device_async(pf_.dev, 0, pf_.host.data(), pf_.host.size(), s));
   TS_RETURN_IF_ERROR(dev_.copy_to_device_async(head_.dev, 0, head_.host.data(), head_.host.size(), s));
-  ForwardArgs ha = forward_args(head_, ntok, ntok, true, st.npast + ntok, true);
-  TS_RETURN_IF_ERROR(model_.forward->head(s, ha));
 
-  // 4. Greedy / stochastic verification (one single sync per round).
+  const int kvb = kv_bucket(st.npast + ntok, opt_.max_context);
+  const bool greedy = can_fast_argmax(st.params);
+  if (!greedy) {
+    const size_t pb = model_.sampler->params_bytes();
+    uint8_t* hp = h_params_.as<uint8_t>() + static_cast<size_t>(opt_.max_batch) * pb;
+    model_.sampler->encode(st.params, hp);
+    TS_RETURN_IF_ERROR(dev_.copy_to_device_async(params_pf_, 0, hp, pb, s));
+  }
+  int32_t* h_draft = h_spec_ids_.as<int32_t>() + 1;
+  const int target_off = kMaxMtpDraft + 1;
+  int32_t* h_target = h_spec_ids_.as<int32_t>() + target_off;
+  if (model_.forward->needs_host_verify_ids()) {
+    // Two-phase graphed speculate: Phase 1 graph (k MTP drafts) -> D2H sync -> prepare_step (PLE) -> Phase 2 graph.
+    if (opt_.graphs && model_.forward->supports_graphs()) {
+      TS_ASSIGN_OR_RETURN(backend::Graph * dg, spec_draft_graph(k, kvb, greedy));
+      TS_RETURN_IF_ERROR(dg->launch(s));
+    } else {
+      TS_RETURN_IF_ERROR(enqueue_spec_draft(k, kvb, greedy));
+    }
+    TS_RETURN_IF_ERROR(dev_.copy_to_host_async(h_draft, spec_ids_, 4, static_cast<size_t>(k) * 4, s));
+    TS_RETURN_IF_ERROR(sync());
+    pf_.h_ids[0] = st.last_id;
+    for (int j = 0; j < k; ++j) pf_.h_ids[1 + j] = h_draft[j];
+    ForwardArgs fa = forward_args(pf_, 1, ntok, false, kvb, false);
+    TS_RETURN_IF_ERROR(model_.forward->prepare_step(s, fa));
+    if (opt_.graphs && model_.forward->supports_graphs()) {
+      TS_ASSIGN_OR_RETURN(backend::Graph * vg, spec_verify_graph(k, kvb, greedy));
+      TS_RETURN_IF_ERROR(vg->launch(s));
+    } else {
+      TS_RETURN_IF_ERROR(enqueue_spec_verify(k, kvb, greedy));
+    }
+  } else if (opt_.graphs && model_.forward->supports_graphs()) {
+    TS_ASSIGN_OR_RETURN(backend::Graph * g, spec_graph(k, kvb, greedy));
+    TS_RETURN_IF_ERROR(g->launch(s));
+  } else {
+    TS_RETURN_IF_ERROR(enqueue_speculate(k, kvb, greedy));
+  }
+
+  // 4. Greedy / Gumbel-coupled stochastic verification (all sampled on GPU; one tiny sync per round).
   out_ids->clear();
   *out_err = 0;
   const size_t S = static_cast<size_t>(opt_.max_seqs);
-  const int target_off = kMaxMtpDraft + 1;
-  TS_RETURN_IF_ERROR(dev_.copy_to_host_async(draft.data(), spec_ids_, 4, static_cast<size_t>(k) * 4, s));
-  if (st.params.temperature <= 0.0f) {
-    std::vector<int32_t> target(static_cast<size_t>(ntok), 0);
-    TS_RETURN_IF_ERROR(
-        model_.forward->argmax_logits(s, logits_.as<float>(), ntok, shape_.logits_ld, spec_ids_.as<int32_t>() + target_off));
-    TS_RETURN_IF_ERROR(dev_.copy_to_host_async(target.data(), spec_ids_, static_cast<size_t>(target_off) * 4,
-                                               static_cast<size_t>(ntok) * 4, s));
-    TS_RETURN_IF_ERROR(dev_.copy_to_host_async(out_err, last_err_, (S + static_cast<size_t>(seq)) * 4, 4, s));
-    TS_RETURN_IF_ERROR(sync());
-    if (*out_err != 0) {
-      out_ids->push_back(target[0]);
-      return Status::ok();
+  const bool couple = !greedy && model_.sampler->supports_spec_rng();
+  if (couple) {
+    TS_RETURN_IF_ERROR(model_.sampler->copy_saved_rng_to_host(s, h_spec_rng_.as<uint64_t>(), opt_.max_seqs));
+  }
+  TS_RETURN_IF_ERROR(dev_.copy_to_host_async(h_draft, spec_ids_, 4, static_cast<size_t>(k) * 4, s));
+  TS_RETURN_IF_ERROR(dev_.copy_to_host_async(h_target, spec_ids_, static_cast<size_t>(target_off) * 4,
+                                             static_cast<size_t>(ntok) * 4, s));
+  TS_RETURN_IF_ERROR(dev_.copy_to_host_async(h_last_.as<uint32_t>() + S + static_cast<size_t>(seq), last_err_,
+                                             (S + static_cast<size_t>(seq)) * 4, 4, s));
+  TS_RETURN_IF_ERROR(sync());
+  maybe_recycle_stream();
+  *out_err = h_last_.as<uint32_t>()[S + static_cast<size_t>(seq)];
+  if (*out_err != 0) {
+    if (couple) {
+      TS_RETURN_IF_ERROR(model_.sampler->set_rng_step(s, seq, h_spec_rng_.as<uint64_t>()[static_cast<size_t>(seq)]));
     }
-    int a = 0;
-    while (a < k && target[static_cast<size_t>(a)] == draft[static_cast<size_t>(a)]) {
-      out_ids->push_back(draft[static_cast<size_t>(a)]);
-      if (is_stop(draft[static_cast<size_t>(a)])) break;
-      ++a;
-    }
-    if (out_ids->empty() || !is_stop(out_ids->back())) {
-      out_ids->push_back(target[static_cast<size_t>(a)]);
-    }
-  } else {
-    // Stochastic: download k+1 logit rows and run exact temperature/top-k/top-p rejection sampling.
-    const size_t row_floats = static_cast<size_t>(shape_.logits_ld);
-    std::vector<float> h_logits(static_cast<size_t>(ntok) * row_floats);
-    TS_RETURN_IF_ERROR(dev_.copy_to_host_async(h_logits.data(), logits_, 0, h_logits.size() * 4, s));
-    TS_RETURN_IF_ERROR(dev_.copy_to_host_async(out_err, last_err_, (S + static_cast<size_t>(seq)) * 4, 4, s));
-    TS_RETURN_IF_ERROR(sync());
-    if (*out_err != 0) {
-      out_ids->push_back(0);
-      return Status::ok();
-    }
-    const int V = shape_.sample_rows;
-    auto sample_row = [&](int r, uint64_t step_seed) -> int32_t {
-      const float* row = h_logits.data() + static_cast<size_t>(r) * row_floats;
-      const float inv_t = 1.0f / st.params.temperature;
-      float mx = -INFINITY;
-      for (int i = 0; i < V; ++i) mx = std::max(mx, row[i]);
-      std::vector<std::pair<float, int32_t>> cand;
-      const int top_k = st.params.top_k > 0 && st.params.top_k < V ? st.params.top_k : 0;
-      if (top_k > 0) {
-        cand.reserve(static_cast<size_t>(V));
-        for (int i = 0; i < V; ++i) cand.push_back({row[i], i});
-        std::nth_element(cand.begin(), cand.begin() + top_k, cand.end(),
-                         [](const auto& a, const auto& b) { return a.first > b.first; });
-        cand.resize(static_cast<size_t>(top_k));
-      } else {
-        cand.reserve(static_cast<size_t>(V));
-        for (int i = 0; i < V; ++i) cand.push_back({row[i], i});
-      }
-      double sum = 0.0;
-      for (auto& c : cand) {
-        c.first = std::exp((c.first - mx) * inv_t);
-        sum += c.first;
-      }
-      if (st.params.top_p < 1.0f) {
-        std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-        double cum = 0.0;
-        size_t keep = 0;
-        const double thresh = static_cast<double>(st.params.top_p) * sum;
-        for (; keep < cand.size(); ++keep) {
-          cum += cand[keep].first;
-          if (cum >= thresh) {
-            ++keep;
-            break;
-          }
-        }
-        cand.resize(std::max<size_t>(1, keep));
-        sum = cum;
-      }
-      uint64_t x = step_seed * 6364136223846793005ull + 1442695040888963407ull;
-      x ^= x >> 33;
-      x *= 0xff51afd7ed558ccdull;
-      x ^= x >> 33;
-      const double u = static_cast<double>(x >> 11) * (1.0 / 9007199254740992.0) * sum;
-      double acc = 0.0;
-      for (const auto& c : cand) {
-        acc += c.first;
-        if (acc >= u) return c.second;
-      }
-      return cand.back().second;
-    };
-    int a = 0;
-    while (a < k) {
-      const int32_t tok = sample_row(a, st.params.seed ^ static_cast<uint64_t>(st.npast + a));
-      out_ids->push_back(tok);
-      if (tok != draft[static_cast<size_t>(a)] || is_stop(tok)) break;
-      ++a;
-    }
-    if (a == k && (out_ids->empty() || !is_stop(out_ids->back()))) {
-      out_ids->push_back(sample_row(k, st.params.seed ^ static_cast<uint64_t>(st.npast + k)));
-    }
+    TS_RETURN_IF_ERROR(model_.forward->sync_seq_history(s, seq, st.fed));
+    out_ids->push_back(h_target[0]);
+    return Status::ok();
+  }
+  int a = 0;
+  while (a < k && h_target[a] == h_draft[a]) {
+    out_ids->push_back(h_draft[a]);
+    if (is_stop(h_draft[a])) break;
+    ++a;
+  }
+  if (out_ids->empty() || !is_stop(out_ids->back())) {
+    out_ids->push_back(h_target[a]);
   }
 
-  // 5. Commit GDN state, hidden state, and sequence bookkeeping for the m committed tokens.
+  // 5. Commit GDN state, hidden state, RNG counter, and sequence bookkeeping for the m committed tokens.
   const int m = static_cast<int>(out_ids->size());
-  if (m - 1 < k && spec_fixed_.valid() && fixed_.valid()) {
-    TS_RETURN_IF_ERROR(dev_.copy_device_async(fixed_, static_cast<size_t>(seq) * fixed_view_.stride, spec_fixed_,
-                                              static_cast<size_t>(m - 1) * fixed_view_.stride, fixed_view_.stride, s));
+  if (couple) {
+    TS_RETURN_IF_ERROR(
+        model_.sampler->set_rng_step(s, seq, h_spec_rng_.as<uint64_t>()[static_cast<size_t>(seq)] + static_cast<uint64_t>(m)));
+  }
+  if (spec_fixed_.valid() && fixed_.valid()) {
+    if (model_.forward->uses_gdn_replay()) {
+      const int seq_arr[1] = {seq};
+      const int m_arr[1] = {m};
+      TS_RETURN_IF_ERROR(model_.forward->commit_fixed_states(s, fixed_.data(), fixed_view_.stride, spec_fixed_.data(),
+                                                             fixed_view_.stride, k, seq_arr, m_arr, 1));
+    } else if (m - 1 < k) {
+      TS_RETURN_IF_ERROR(dev_.copy_device_async(fixed_, static_cast<size_t>(seq) * fixed_view_.stride, spec_fixed_,
+                                                static_cast<size_t>(m - 1) * fixed_view_.stride, fixed_view_.stride, s));
+    }
   }
   TS_RETURN_IF_ERROR(model_.forward->commit_verify_hidden(s, seq, m - 1));
   st.fed.push_back(st.last_id);
   for (int i = 0; i < m - 1; ++i) st.fed.push_back((*out_ids)[static_cast<size_t>(i)]);
+  TS_RETURN_IF_ERROR(model_.forward->sync_seq_history(s, seq, st.fed));
   st.npast += m;
   st.last_id = out_ids->back();
-  TS_RETURN_IF_ERROR(dev_.copy_to_device_async(last_err_, static_cast<size_t>(seq) * 4, &st.last_id, 4, s));
+  h_last_.as<int32_t>()[static_cast<size_t>(seq)] = st.last_id;
+  TS_RETURN_IF_ERROR(dev_.copy_to_device_async(last_err_, static_cast<size_t>(seq) * 4,
+                                               h_last_.as<int32_t>() + static_cast<size_t>(seq), 4, s));
+  return Status::ok();
+}
+
+Status StepCore::enqueue_verify_batch(int B, int k, int kv_len, bool all_greedy) {
+  backend::Stream& s = *stream_;
+  const int ntok_per = k + 1;
+  const int ntok_tot = B * ntok_per;
+
+  // 1. Batched MTP draft: k steps, all B sequences in parallel (captured inside the same CUDA graph).
+  const bool couple = !all_greedy && model_.sampler->supports_spec_rng();
+  if (couple) TS_RETURN_IF_ERROR(model_.sampler->save_rng(s));
+  for (int j = 0; j < k; ++j) {
+    MtpDraftArgs ma;
+    ma.step = mtp_[j].view;
+    ma.step.input_ids = spec_ids_.as<int32_t>() + j * B;
+    ma.step.rows = B;
+    ma.step.tokens = B;
+    ma.step.decode = true;
+    ma.step.kv_len = kv_len;
+    ma.seqs = seq_view_;
+    ma.kv = kv_.view();
+    ma.use_last_hidden = (j == 0);
+    ma.logits = logits_.as<float>();
+    ma.out_id = couple ? nullptr : (spec_ids_.as<int32_t>() + (j + 1) * B);
+    TS_RETURN_IF_ERROR(model_.forward->mtp_draft(s, ma));
+    if (couple) {
+      SampleArgs dsa;
+      dsa.step = mtp_[j].view;
+      dsa.step.rows = B;
+      dsa.step.tokens = B;
+      dsa.seqs = seq_view_;
+      dsa.logits = logits_.as<float>();
+      dsa.params = params_dec_.data();
+      dsa.out_token = spec_ids_.as<int32_t>() + (j + 1) * B;
+      TS_RETURN_IF_ERROR(model_.sampler->sample(s, dsa));
+    }
+  }
+  if (couple) TS_RETURN_IF_ERROR(model_.sampler->restore_rng(s));
+  // Device-side transpose [k+1][B] -> pf_.d_ids[B][k+1] (zero host sync between draft and verify).
+  TS_RETURN_IF_ERROR(model_.forward->transpose_ids(s, spec_ids_.as<int32_t>(), pf_.d_ids, ntok_per, B));
+
+  ForwardArgs fa = forward_args(pf_, B, ntok_tot, false, kv_len, false);
+  fa.save_steps = spec_fixed_.valid() ? spec_fixed_.data() : nullptr;
+  fa.save_step_stride = fixed_view_.stride;
+  fa.save_max_steps = k;
+  TS_RETURN_IF_ERROR(model_.forward->forward(s, fa));
+
+  const int head_chunk = std::min(limits_.max_rows, 32);
+  for (int off = 0; off < ntok_tot; off += head_chunk) {
+    const int n = std::min(head_chunk, ntok_tot - off);
+    ForwardArgs ha = forward_args(head_, n, n, true, kv_len, true);
+    ha.step.row_seq = head_.view.row_seq + off;
+    ha.step.row_logit = head_.view.row_logit + off;
+    ha.logits = logits_.as<float>() + static_cast<size_t>(off) * shape_.logits_ld;
+    TS_RETURN_IF_ERROR(model_.forward->head(s, ha));
+  }
+
+  const int target_off = spec_max_batch_ * (kMaxMtpDraft + 1);
+  if (all_greedy) {
+    TS_RETURN_IF_ERROR(model_.forward->argmax_logits(s, logits_.as<float>(), ntok_tot, shape_.logits_ld,
+                                                     spec_ids_.as<int32_t>() + target_off));
+  } else {
+    // Position-major logits layout [k+1][B][logits_ld]: each position t has B distinct seq slots,
+    // so all B sequences sample in parallel in just k+1 launches instead of B*(k+1) serialized launches.
+    for (int t = 0; t < ntok_per; ++t) {
+      const int off = t * B;
+      SampleArgs sa;
+      sa.step = head_.view;
+      sa.step.rows = B;
+      sa.step.tokens = B;
+      sa.step.row_seq = head_.view.row_seq + off;
+      sa.step.row_logit = head_.view.row_logit + off;
+      sa.seqs = seq_view_;
+      sa.logits = logits_.as<float>() + static_cast<size_t>(off) * shape_.logits_ld;
+      sa.params = params_dec_.data();
+      sa.out_token = spec_ids_.as<int32_t>() + target_off + off;
+      TS_RETURN_IF_ERROR(model_.sampler->sample(s, sa));
+    }
+  }
+  return Status::ok();
+}
+
+Result<backend::Graph*> StepCore::verify_graph(int B, int k, int kv_len, bool all_greedy) {
+  const auto key = std::make_tuple(B, k, kv_len, all_greedy ? 1 : 0);
+  auto it = verify_graphs_.find(key);
+  if (it != verify_graphs_.end()) return it->second.get();
   TS_RETURN_IF_ERROR(sync());
+  TS_RETURN_IF_ERROR(stream_->begin_capture());
+  const Status s = enqueue_verify_batch(B, k, kv_len, all_greedy);
+  auto g = stream_->end_capture();  // always: the stream must leave the capture
+  if (!s.is_ok()) return s.with_context("capturing a batched verify graph");
+  if (!g.is_ok()) return g.status();
+  backend::Graph* p = g.value().get();
+  verify_graphs_[key] = std::move(g).value();
+  return p;
+}
+
+Status StepCore::enqueue_batch_draft(int B, int k, int kv_len, bool all_greedy) {
+  backend::Stream& s = *stream_;
+  const int ntok_per = k + 1;
+  const bool couple = !all_greedy && model_.sampler->supports_spec_rng();
+  if (couple) TS_RETURN_IF_ERROR(model_.sampler->save_rng(s));
+  for (int j = 0; j < k; ++j) {
+    MtpDraftArgs ma;
+    ma.step = mtp_[j].view;
+    ma.step.input_ids = spec_ids_.as<int32_t>() + j * B;
+    ma.step.rows = B;
+    ma.step.tokens = B;
+    ma.step.decode = true;
+    ma.step.kv_len = kv_len;
+    ma.seqs = seq_view_;
+    ma.kv = kv_.view();
+    ma.use_last_hidden = (j == 0);
+    ma.logits = logits_.as<float>();
+    ma.out_id = couple ? nullptr : (spec_ids_.as<int32_t>() + (j + 1) * B);
+    TS_RETURN_IF_ERROR(model_.forward->mtp_draft(s, ma));
+    if (couple) {
+      SampleArgs dsa;
+      dsa.step = mtp_[j].view;
+      dsa.step.rows = B;
+      dsa.step.tokens = B;
+      dsa.seqs = seq_view_;
+      dsa.logits = logits_.as<float>();
+      dsa.params = params_dec_.data();
+      dsa.out_token = spec_ids_.as<int32_t>() + (j + 1) * B;
+      TS_RETURN_IF_ERROR(model_.sampler->sample(s, dsa));
+    }
+  }
+  if (couple) TS_RETURN_IF_ERROR(model_.sampler->restore_rng(s));
+  return model_.forward->transpose_ids(s, spec_ids_.as<int32_t>(), pf_.d_ids, ntok_per, B);
+}
+
+Status StepCore::enqueue_batch_verify(int B, int k, int kv_len, bool all_greedy) {
+  backend::Stream& s = *stream_;
+  const int ntok_per = k + 1;
+  const int ntok_tot = B * ntok_per;
+  ForwardArgs fa = forward_args(pf_, B, ntok_tot, false, kv_len, false);
+  fa.save_steps = spec_fixed_.valid() ? spec_fixed_.data() : nullptr;
+  fa.save_step_stride = fixed_view_.stride;
+  fa.save_max_steps = k;
+  TS_RETURN_IF_ERROR(model_.forward->forward(s, fa));
+
+  const int head_chunk = std::min(limits_.max_rows, 32);
+  for (int off = 0; off < ntok_tot; off += head_chunk) {
+    const int n = std::min(head_chunk, ntok_tot - off);
+    ForwardArgs ha = forward_args(head_, n, n, true, kv_len, true);
+    ha.step.row_seq = head_.view.row_seq + off;
+    ha.step.row_logit = head_.view.row_logit + off;
+    ha.logits = logits_.as<float>() + static_cast<size_t>(off) * shape_.logits_ld;
+    TS_RETURN_IF_ERROR(model_.forward->head(s, ha));
+  }
+
+  const int target_off = spec_max_batch_ * (kMaxMtpDraft + 1);
+  if (all_greedy) {
+    TS_RETURN_IF_ERROR(model_.forward->argmax_logits(s, logits_.as<float>(), ntok_tot, shape_.logits_ld,
+                                                     spec_ids_.as<int32_t>() + target_off));
+  } else {
+    for (int t = 0; t < ntok_per; ++t) {
+      const int off = t * B;
+      SampleArgs sa;
+      sa.step = head_.view;
+      sa.step.rows = B;
+      sa.step.tokens = B;
+      sa.step.row_seq = head_.view.row_seq + off;
+      sa.step.row_logit = head_.view.row_logit + off;
+      sa.seqs = seq_view_;
+      sa.logits = logits_.as<float>() + static_cast<size_t>(off) * shape_.logits_ld;
+      sa.params = params_dec_.data();
+      sa.out_token = spec_ids_.as<int32_t>() + target_off + off;
+      TS_RETURN_IF_ERROR(model_.sampler->sample(s, sa));
+    }
+  }
+  return Status::ok();
+}
+
+Result<backend::Graph*> StepCore::batch_draft_graph(int B, int k, int kv_len, bool all_greedy) {
+  const auto key = std::make_tuple(B, k, kv_len, all_greedy ? 1 : 0);
+  auto it = batch_draft_graphs_.find(key);
+  if (it != batch_draft_graphs_.end()) return it->second.get();
+  TS_RETURN_IF_ERROR(sync());
+  TS_RETURN_IF_ERROR(stream_->begin_capture());
+  const Status s = enqueue_batch_draft(B, k, kv_len, all_greedy);
+  auto g = stream_->end_capture();
+  if (!s.is_ok()) return s.with_context("capturing a batched draft graph");
+  if (!g.is_ok()) return g.status();
+  backend::Graph* p = g.value().get();
+  batch_draft_graphs_[key] = std::move(g).value();
+  return p;
+}
+
+Result<backend::Graph*> StepCore::batch_verify_graph(int B, int k, int kv_len, bool all_greedy) {
+  const auto key = std::make_tuple(B, k, kv_len, all_greedy ? 1 : 0);
+  auto it = batch_verify_graphs_.find(key);
+  if (it != batch_verify_graphs_.end()) return it->second.get();
+  TS_RETURN_IF_ERROR(sync());
+  TS_RETURN_IF_ERROR(stream_->begin_capture());
+  const Status s = enqueue_batch_verify(B, k, kv_len, all_greedy);
+  auto g = stream_->end_capture();
+  if (!s.is_ok()) return s.with_context("capturing a batched verify-only graph");
+  if (!g.is_ok()) return g.status();
+  backend::Graph* p = g.value().get();
+  batch_verify_graphs_[key] = std::move(g).value();
+  return p;
+}
+
+Status StepCore::speculate_batch(const std::vector<int>& seqs, int k, const std::vector<int32_t>& stop_ids,
+                                 std::vector<std::vector<int32_t>>* out_ids, std::vector<uint32_t>* out_errs) {
+  if (seqs.empty() || !out_ids || !out_errs) return invalid_argument("speculate_batch: empty batch");
+  if (seqs.size() == 1) {
+    out_ids->assign(1, {});
+    out_errs->assign(1, 0);
+    return speculate(seqs[0], k, stop_ids, &(*out_ids)[0], &(*out_errs)[0]);
+  }
+  if (!lost_.is_ok()) return lost_;
+  if (!model_.forward->has_mtp()) return unimplemented("speculate_batch: model has no MTP head");
+  const int B = static_cast<int>(seqs.size());
+  if (B > spec_max_batch_) return invalid_argument("speculate_batch: batch %d exceeds max %d", B, spec_max_batch_);
+  if (k < 1 || k > kMaxMtpDraft) return invalid_argument("speculate_batch: k=%d (1..%d)", k, kMaxMtpDraft);
+
+  for (int b = 0; b < B; ++b) {
+    TS_RETURN_IF_ERROR(check(seqs[static_cast<size_t>(b)]));
+    const Seq& st = seqs_[static_cast<size_t>(seqs[static_cast<size_t>(b)])];
+    if (!st.sampled) return invalid_argument("speculate_batch: sequence %d has not sampled yet", seqs[static_cast<size_t>(b)]);
+    if (st.params.use_mask)
+      return invalid_argument("speculate_batch: sequence %d has an active allow mask", seqs[static_cast<size_t>(b)]);
+    if (st.npast + k + 1 > st.cap)
+      return invalid_argument("speculate_batch: sequence %d position %d + %d exceeds cap %d", seqs[static_cast<size_t>(b)],
+                              st.npast, k + 1, st.cap);
+    if (std::find(seqs.begin(), seqs.begin() + static_cast<long>(b), seqs[static_cast<size_t>(b)]) !=
+        seqs.begin() + static_cast<long>(b))
+      return invalid_argument("speculate_batch: sequence %d appears twice in the batch", seqs[static_cast<size_t>(b)]);
+  }
+
+  Status s = run_speculate_batch(seqs, k, stop_ids, out_ids, out_errs);
+  if (!s.is_ok()) {
+    dec_seqs_.clear();
+    for (int q : seqs) seqs_[static_cast<size_t>(q)].broken = true;
+  }
+  return s;
+}
+
+Status StepCore::run_speculate_batch(const std::vector<int>& seqs, int k, const std::vector<int32_t>& stop_ids,
+                                     std::vector<std::vector<int32_t>>* out_ids, std::vector<uint32_t>* out_errs) {
+  const int B = static_cast<int>(seqs.size());
+  int max_kv = 1;
+  bool all_greedy = true;
+  for (int b = 0; b < B; ++b) {
+    const Seq& st = seqs_[static_cast<size_t>(seqs[static_cast<size_t>(b)])];
+    max_kv = std::max(max_kv, st.npast + k + 1);
+    if (!can_fast_argmax(st.params)) all_greedy = false;
+  }
+
+  dec_seqs_.clear();
+  backend::Stream& s = *stream_;
+  auto is_stop = [&](int32_t id) { return std::find(stop_ids.begin(), stop_ids.end(), id) != stop_ids.end(); };
+  const int ntok_per = k + 1;
+  const int ntok_tot = B * ntok_per;
+  const int kvb = kv_bucket(max_kv, opt_.max_context);
+
+  // 1. Upload draft + verify + head + sampler metadata asynchronously (no mid-round sync).
+  for (int j = 0; j < k; ++j) {
+    for (int b = 0; b < B; ++b) {
+      const int sq = seqs[static_cast<size_t>(b)];
+      const int mpos = std::max(0, seqs_[static_cast<size_t>(sq)].npast - 1 + j);
+      mtp_[j].h_seq[b] = sq;
+      mtp_[j].h_npast[b] = mpos;
+      mtp_[j].h_ntok[b] = 1;
+      mtp_[j].h_tok0[b] = b;
+      mtp_[j].h_logit[b] = b;
+      mtp_[j].h_row[b] = b;
+      mtp_[j].h_pos[b] = mpos;
+      mtp_[j].h_ids[b] = seqs_[static_cast<size_t>(sq)].last_id;
+    }
+    mtp_[j].h_tok0[B] = B;
+    TS_RETURN_IF_ERROR(dev_.copy_to_device_async(mtp_[j].dev, 0, mtp_[j].host.data(), mtp_[j].host.size(), s));
+  }
+  TS_RETURN_IF_ERROR(dev_.copy_to_device_async(spec_ids_, 0, mtp_[0].h_ids, static_cast<size_t>(B) * 4, s));
+
+  for (int b = 0; b < B; ++b) {
+    const int sq = seqs[static_cast<size_t>(b)];
+    const Seq& st = seqs_[static_cast<size_t>(sq)];
+    pf_.h_seq[b] = sq;
+    pf_.h_npast[b] = st.npast;
+    pf_.h_ntok[b] = ntok_per;
+    pf_.h_tok0[b] = b * ntok_per;
+    pf_.h_logit[b] = -1;
+    for (int j = 0; j < ntok_per; ++j) {
+      pf_.h_row[b * ntok_per + j] = b;
+      pf_.h_pos[b * ntok_per + j] = st.npast + j;
+      pf_.h_ids[b * ntok_per + j] = 0;
+    }
+  }
+  pf_.h_tok0[B] = ntok_tot;
+  // Position-major head layout: row (t * B + b) gathers hidden token (b * ntok_per + t) for seqs[b].
+  for (int r = 0; r < head_.rows_cap; ++r) {
+    head_.h_seq[r] = -1;
+    head_.h_logit[r] = -1;
+  }
+  for (int t = 0; t < ntok_per; ++t) {
+    for (int b = 0; b < B; ++b) {
+      head_.h_seq[t * B + b] = seqs[static_cast<size_t>(b)];
+      head_.h_logit[t * B + b] = b * ntok_per + t;
+    }
+  }
+  TS_RETURN_IF_ERROR(dev_.copy_to_device_async(pf_.dev, 0, pf_.host.data(), pf_.host.size(), s));
+  TS_RETURN_IF_ERROR(dev_.copy_to_device_async(head_.dev, 0, head_.host.data(), head_.host.size(), s));
+
+  const size_t pb = model_.sampler->params_bytes();
+  if (!all_greedy) {
+    for (int b = 0; b < B; ++b) {
+      model_.sampler->encode(seqs_[static_cast<size_t>(seqs[static_cast<size_t>(b)])].params,
+                             h_params_.as<uint8_t>() + static_cast<size_t>(b) * pb);
+    }
+    TS_RETURN_IF_ERROR(dev_.copy_to_device_async(params_dec_, 0, h_params_.data(), static_cast<size_t>(B) * pb, s));
+  }
+
+  int32_t* h_draft_kb = h_spec_ids_.as<int32_t>() + B;
+  const int target_off = spec_max_batch_ * (kMaxMtpDraft + 1);
+  int32_t* h_target = h_spec_ids_.as<int32_t>() + target_off;
+
+  // 2. Single CUDA graph (or two-phase graphed for host-PLE models like Qwen4): k batched MTP drafts -> transpose -> verify.
+  if (model_.forward->needs_host_verify_ids()) {
+    if (opt_.graphs && model_.forward->supports_graphs()) {
+      TS_ASSIGN_OR_RETURN(backend::Graph * dg, batch_draft_graph(B, k, kvb, all_greedy));
+      TS_RETURN_IF_ERROR(dg->launch(s));
+    } else {
+      TS_RETURN_IF_ERROR(enqueue_batch_draft(B, k, kvb, all_greedy));
+    }
+    TS_RETURN_IF_ERROR(
+        dev_.copy_to_host_async(h_draft_kb, spec_ids_, static_cast<size_t>(B) * 4, static_cast<size_t>(k * B) * 4, s));
+    TS_RETURN_IF_ERROR(sync());
+    for (int b = 0; b < B; ++b) {
+      const int sq = seqs[static_cast<size_t>(b)];
+      pf_.h_ids[b * ntok_per + 0] = seqs_[static_cast<size_t>(sq)].last_id;
+      for (int j = 0; j < k; ++j) pf_.h_ids[b * ntok_per + 1 + j] = h_draft_kb[j * B + b];
+    }
+    ForwardArgs fa = forward_args(pf_, B, ntok_tot, false, kvb, false);
+    TS_RETURN_IF_ERROR(model_.forward->prepare_step(s, fa));
+    if (opt_.graphs && model_.forward->supports_graphs()) {
+      TS_ASSIGN_OR_RETURN(backend::Graph * vg, batch_verify_graph(B, k, kvb, all_greedy));
+      TS_RETURN_IF_ERROR(vg->launch(s));
+    } else {
+      TS_RETURN_IF_ERROR(enqueue_batch_verify(B, k, kvb, all_greedy));
+    }
+  } else if (opt_.graphs && model_.forward->supports_graphs()) {
+    TS_ASSIGN_OR_RETURN(backend::Graph * g, verify_graph(B, k, kvb, all_greedy));
+    TS_RETURN_IF_ERROR(g->launch(s));
+  } else {
+    TS_RETURN_IF_ERROR(enqueue_verify_batch(B, k, kvb, all_greedy));
+  }
+
+  const size_t S = static_cast<size_t>(opt_.max_seqs);
+  const bool couple = !all_greedy && model_.sampler->supports_spec_rng();
+  if (couple) {
+    TS_RETURN_IF_ERROR(model_.sampler->copy_saved_rng_to_host(s, h_spec_rng_.as<uint64_t>(), opt_.max_seqs));
+  }
+  TS_RETURN_IF_ERROR(
+      dev_.copy_to_host_async(h_draft_kb, spec_ids_, static_cast<size_t>(B) * 4, static_cast<size_t>(k * B) * 4, s));
+  TS_RETURN_IF_ERROR(dev_.copy_to_host_async(h_target, spec_ids_, static_cast<size_t>(target_off) * 4,
+                                             static_cast<size_t>(ntok_tot) * 4, s));
+  TS_RETURN_IF_ERROR(dev_.copy_to_host_async(h_last_.data(), last_err_, 0, S * 8, s));
+  TS_RETURN_IF_ERROR(sync());
+  maybe_recycle_stream();
+
+  // 5. Accept/reject per sequence (target is position-major [t * B + b]), restore GDN checkpoints, commit hidden states.
+  out_ids->assign(static_cast<size_t>(B), {});
+  out_errs->assign(static_cast<size_t>(B), 0);
+  const bool use_replay = spec_fixed_.valid() && fixed_.valid() && model_.forward->uses_gdn_replay();
+  bool any_replay = false;
+  int replay_seqs[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+  int replay_m[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  for (int b = 0; b < B; ++b) {
+    const int sq = seqs[static_cast<size_t>(b)];
+    Seq& st = seqs_[static_cast<size_t>(sq)];
+    const uint32_t err = h_last_.as<uint32_t>()[S + static_cast<size_t>(sq)];
+    (*out_errs)[static_cast<size_t>(b)] = err;
+    auto& ids_b = (*out_ids)[static_cast<size_t>(b)];
+    if (err != 0) {
+      if (couple) {
+        TS_RETURN_IF_ERROR(model_.sampler->set_rng_step(s, sq, h_spec_rng_.as<uint64_t>()[static_cast<size_t>(sq)]));
+      }
+      TS_RETURN_IF_ERROR(model_.forward->sync_seq_history(s, sq, st.fed));
+      ids_b.push_back(h_target[b]);
+      continue;
+    }
+    int a = 0;
+    while (a < k && h_target[a * B + b] == h_draft_kb[a * B + b]) {
+      const int32_t d = h_draft_kb[a * B + b];
+      ids_b.push_back(d);
+      if (is_stop(d)) break;
+      ++a;
+    }
+    if (ids_b.empty() || !is_stop(ids_b.back())) {
+      ids_b.push_back(h_target[a * B + b]);
+    }
+    const int m = static_cast<int>(ids_b.size());
+    if (couple) {
+      TS_RETURN_IF_ERROR(
+          model_.sampler->set_rng_step(s, sq, h_spec_rng_.as<uint64_t>()[static_cast<size_t>(sq)] + static_cast<uint64_t>(m)));
+    }
+    if (use_replay) {
+      replay_seqs[b] = sq;
+      replay_m[b] = m;
+      any_replay = true;
+    } else if (m - 1 < k && spec_fixed_.valid() && fixed_.valid()) {
+      TS_RETURN_IF_ERROR(dev_.copy_device_async(fixed_, static_cast<size_t>(sq) * fixed_view_.stride, spec_fixed_,
+                                                static_cast<size_t>(b * k + (m - 1)) * fixed_view_.stride,
+                                                fixed_view_.stride, s));
+    }
+    TS_RETURN_IF_ERROR(model_.forward->commit_verify_hidden(s, sq, b * ntok_per + (m - 1)));
+    st.fed.push_back(st.last_id);
+    for (int i = 0; i < m - 1; ++i) st.fed.push_back(ids_b[static_cast<size_t>(i)]);
+    TS_RETURN_IF_ERROR(model_.forward->sync_seq_history(s, sq, st.fed));
+    st.npast += m;
+    st.last_id = ids_b.back();
+    h_last_.as<int32_t>()[static_cast<size_t>(sq)] = st.last_id;
+    TS_RETURN_IF_ERROR(dev_.copy_to_device_async(last_err_, static_cast<size_t>(sq) * 4,
+                                                 h_last_.as<int32_t>() + static_cast<size_t>(sq), 4, s));
+  }
+  if (use_replay && any_replay) {
+    TS_RETURN_IF_ERROR(model_.forward->commit_fixed_states(s, fixed_.data(), fixed_view_.stride, spec_fixed_.data(),
+                                                           fixed_view_.stride, k, replay_seqs, replay_m, B));
+  }
   return Status::ok();
 }
 
@@ -851,6 +1475,11 @@ Status StepCore::read_step(const std::vector<int>& seqs, const std::vector<bool>
                                          out->logits[b].size() * 4));
   }
   // The runtime keeps records for every step the host waits for, until the stream is destroyed.
+  maybe_recycle_stream();
+  return Status::ok();
+}
+
+void StepCore::maybe_recycle_stream() {
   ++token_reads_;
   if (recycle_every_ > 0 && token_reads_ % static_cast<uint64_t>(recycle_every_) == 0) {
     Status r = stream_->recycle();
@@ -861,7 +1490,6 @@ Status StepCore::read_step(const std::vector<int>& seqs, const std::vector<bool>
       TS_LOG_WARN("lm: replacing the stream failed (%s); it is tried again later", r.to_string().c_str());
     }
   }
-  return Status::ok();
 }
 
 Status StepCore::score_prompt(int seq, const int32_t* ids, int n, const std::vector<int>& positions, const LogitsFn& fn) {
@@ -928,7 +1556,7 @@ Status StepCore::score_decode(const std::vector<int>& seqs, const std::vector<in
       len = std::max(len, positions.back() + 1);
     }
     const int kvb = kv_bucket(len, opt_.max_context);
-    if (opt_.graphs) {
+    if (opt_.graphs && model_.forward->supports_graphs()) {
       TS_ASSIGN_OR_RETURN(backend::Graph * g, graph(dec_rows_, kvb));
       TS_RETURN_IF_ERROR(g->launch(*stream_));
     } else {
@@ -952,7 +1580,7 @@ Status StepCore::score_decode(const std::vector<int>& seqs, const std::vector<in
 
 Status StepCore::warm_graphs(int max_len) {
   if (!lost_.is_ok()) return lost_;
-  if (!opt_.graphs) return Status::ok();
+  if (!opt_.graphs || !model_.forward->supports_graphs()) return Status::ok();
   const int top = kv_bucket(std::max(1, std::min(max_len, opt_.max_context)), opt_.max_context);
   for (int rows = 1;; rows = row_bucket(rows + 1, opt_.max_batch)) {
     for (int len = 1;;) {

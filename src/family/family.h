@@ -20,9 +20,17 @@
 namespace ts {
 namespace family {
 
+enum class NgramOffload : uint8_t {
+  kAuto = 0,  // gpu if VRAM headroom allows, else ram if host RAM allows, else disk (mmap)
+  kGpu = 1,   // resident in GPU VRAM (zero PCIe/CPU roundtrip)
+  kRam = 2,   // pre-faulted in host RAM (DRAM latency, zero GPU VRAM)
+  kDisk = 3,  // on-demand mmap from storage (minimal VRAM and RAM)
+};
+
 struct CreateOptions {
   bool allow_untested = false;  // --allow-untested-model
   lm::KvType kv_type = lm::KvType::kFp16;
+  NgramOffload ngram_offload = NgramOffload::kAuto;  // --ngram-offload=auto|gpu|ram|disk
   // The tokenizer's id count. Needed for a model without a compiled profile; checked against the profile otherwise.
   int tokenizer_ids = 0;
 };

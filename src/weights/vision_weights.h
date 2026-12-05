@@ -11,7 +11,7 @@
 #include "core/status.h"
 #include "weights/file.h"
 
-#if defined(TWOSTROKE_HAVE_HIP)
+#if defined(TWOSTROKE_HAVE_GPU)
 #include "backend/backend.h"
 #endif
 
@@ -63,7 +63,7 @@ inline const uint16_t* host_bf16(const WeightFile& file, const TensorInfo* t) {
   return reinterpret_cast<const uint16_t*>(file.data(*t));
 }
 
-#if defined(TWOSTROKE_HAVE_HIP)
+#if defined(TWOSTROKE_HAVE_GPU)
 // Copies data-section bytes [v.begin, v.end) to a new device buffer through two alternating pinned
 // staging buffers of `piece_bytes` (freed on return). Device offset of tensor t = t->offset - v.begin.
 Result<backend::Buffer> upload_vision(backend::Device& device, const WeightFile& file, const VisionTensors& v,

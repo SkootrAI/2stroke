@@ -216,7 +216,7 @@ TS_DEVICE void radix_pick(const T* hist, T* need_io, int* digit_out) {
   const T need = *need_io;
   // Lanes see need before any lane writes it back (the write is after this wave-wide read).
   const bool mine = excl < need && need <= incl;
-  __builtin_amdgcn_wave_barrier();
+  ts_wave_barrier();
   if (mine) {
     T cum = excl;
     for (int k = 0; k < 8; ++k) {

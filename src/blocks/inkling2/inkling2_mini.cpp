@@ -52,6 +52,37 @@ Status Inkling2MiniModel::pack_qkv() {
     bool ok = a.wq_side.n == kWqSideRows && a.wk_side.n == kv_rows && a.wv_side.n == kv_rows;
     for (const DenseWeights* p : parts) ok = ok && p->type == t && p->k == kHidden && p->group == a.wq_side.group;
     if (!ok || t == WeightType::kF32) continue;  // unexpected shapes: keep the three launches
+    if (t == WeightType::kNvfp4) {
+      const size_t code_row = kHidden / 2;
+      const size_t scale_row = kHidden / 16;
+      const size_t data_bytes = align256(static_cast<size_t>(rows) * code_row);
+      const size_t scale_bytes = static_cast<size_t>(rows) * scale_row;
+      TS_ASSIGN_OR_RETURN(void* p, alloc(data_bytes + align256(scale_bytes), true));
+      backend::Buffer& dst = allocs_.back();
+      const int row0[3] = {kProjQ, kProjK, kProjV};
+      for (int i = 0; i < 3; ++i) {
+        const DenseWeights& w = *parts[i];
+        TS_RETURN_IF_ERROR(dev_.copy_device_async(dst, static_cast<size_t>(row0[i]) * code_row, dm_.buffer,
+                                                  static_cast<const uint8_t*>(w.data) - base,
+                                                  static_cast<size_t>(w.n) * code_row, *stream_));
+        TS_RETURN_IF_ERROR(dev_.copy_device_async(dst, data_bytes + static_cast<size_t>(row0[i]) * scale_row,
+                                                  dm_.buffer, w.nvfp4_scales - base,
+                                                  static_cast<size_t>(w.n) * scale_row, *stream_));
+      }
+      DenseWeights packed = a.wq_side;
+      packed.n = rows;
+      packed.data = p;
+      packed.nvfp4_scales = static_cast<const uint8_t*>(p) + data_bytes;
+      packed.nvfp4_num_segments = 3;
+      packed.nvfp4_seg_end[0] = kProjK;
+      packed.nvfp4_seg_end[1] = kProjV;
+      packed.nvfp4_seg_end[2] = rows;
+      packed.nvfp4_seg_scale[0] = a.wq_side.nvfp4_gscale;
+      packed.nvfp4_seg_scale[1] = a.wk_side.nvfp4_gscale;
+      packed.nvfp4_seg_scale[2] = a.wv_side.nvfp4_gscale;
+      register_packed_qkv(&a, packed);
+      continue;
+    }
     const size_t esize = t == WeightType::kQ8 ? 1 : 2;
     const size_t row_bytes = kHidden * esize;
     const int groups = kernels::dense::groups_per_row(kHidden, a.wq_side.group);

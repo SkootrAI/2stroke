@@ -117,6 +117,20 @@ Result<weights::TensorPlan> qwen35_device_plan(const weights::HfModel& m) {
       TS_RETURN_IF_ERROR(place(role, layer, TensorPart::kScales));
     return Status::ok();
   };
+  auto place_group = [&](std::initializer_list<TensorRole> roles, int layer) -> Status {
+    for (TensorRole role : roles) {
+      const PlanMatrix* pm = src.matrix(role, layer);
+      if (!pm) return internal_error("missing matrix role %d layer %d", (int)role, layer);
+      TS_RETURN_IF_ERROR(place(role, layer, TensorPart::kValues));
+    }
+    for (TensorRole role : roles) {
+      const PlanMatrix* pm = src.matrix(role, layer);
+      if (pm->format.kind == NumberFormat::kNVFP4 ||
+          (pm->format.kind == NumberFormat::kFP8 && pm->format.scale_per_row))
+        TS_RETURN_IF_ERROR(place(role, layer, TensorPart::kScales));
+    }
+    return Status::ok();
+  };
 
   TS_RETURN_IF_ERROR(place_mat(TensorRole::kEmbedding, -1));
   if (!m.tied_head) TS_RETURN_IF_ERROR(place_mat(TensorRole::kHead, -1));
@@ -126,19 +140,15 @@ Result<weights::TensorPlan> qwen35_device_plan(const weights::HfModel& m) {
   for (int l = 0; l < n_layers; ++l) {
     TS_RETURN_IF_ERROR(place(TensorRole::kInputNorm, l, TensorPart::kValues));
     if (m.hybrid.layer_is_linear[static_cast<size_t>(l)]) {
-      TS_RETURN_IF_ERROR(place_mat(TensorRole::kGdnInProjQkv, l));
-      TS_RETURN_IF_ERROR(place_mat(TensorRole::kGdnInProjZ, l));
-      TS_RETURN_IF_ERROR(place_mat(TensorRole::kGdnInProjA, l));
-      TS_RETURN_IF_ERROR(place_mat(TensorRole::kGdnInProjB, l));
+      TS_RETURN_IF_ERROR(place_group({TensorRole::kGdnInProjQkv, TensorRole::kGdnInProjZ}, l));
+      TS_RETURN_IF_ERROR(place_group({TensorRole::kGdnInProjA, TensorRole::kGdnInProjB}, l));
       TS_RETURN_IF_ERROR(place_mat(TensorRole::kGdnOutProj, l));
       TS_RETURN_IF_ERROR(place(TensorRole::kGdnConv1d, l, TensorPart::kValues));
       TS_RETURN_IF_ERROR(place(TensorRole::kGdnALog, l, TensorPart::kValues));
       TS_RETURN_IF_ERROR(place(TensorRole::kGdnDtBias, l, TensorPart::kValues));
       TS_RETURN_IF_ERROR(place(TensorRole::kGdnNorm, l, TensorPart::kValues));
     } else {
-      TS_RETURN_IF_ERROR(place_mat(TensorRole::kQProj, l));
-      TS_RETURN_IF_ERROR(place_mat(TensorRole::kKProj, l));
-      TS_RETURN_IF_ERROR(place_mat(TensorRole::kVProj, l));
+      TS_RETURN_IF_ERROR(place_group({TensorRole::kQProj, TensorRole::kKProj, TensorRole::kVProj}, l));
       TS_RETURN_IF_ERROR(place_mat(TensorRole::kOProj, l));
       TS_RETURN_IF_ERROR(place(TensorRole::kQNorm, l, TensorPart::kValues));
       TS_RETURN_IF_ERROR(place(TensorRole::kKNorm, l, TensorPart::kValues));
@@ -155,9 +165,7 @@ Result<weights::TensorPlan> qwen35_device_plan(const weights::HfModel& m) {
     TS_RETURN_IF_ERROR(place_mat(TensorRole::kMtpFc, -1));
     TS_RETURN_IF_ERROR(place(TensorRole::kMtpNorm, -1, TensorPart::kValues));
     TS_RETURN_IF_ERROR(place(TensorRole::kInputNorm, ml, TensorPart::kValues));
-    TS_RETURN_IF_ERROR(place_mat(TensorRole::kQProj, ml));
-    TS_RETURN_IF_ERROR(place_mat(TensorRole::kKProj, ml));
-    TS_RETURN_IF_ERROR(place_mat(TensorRole::kVProj, ml));
+    TS_RETURN_IF_ERROR(place_group({TensorRole::kQProj, TensorRole::kKProj, TensorRole::kVProj}, ml));
     TS_RETURN_IF_ERROR(place_mat(TensorRole::kOProj, ml));
     TS_RETURN_IF_ERROR(place(TensorRole::kQNorm, ml, TensorPart::kValues));
     TS_RETURN_IF_ERROR(place(TensorRole::kKNorm, ml, TensorPart::kValues));
@@ -409,11 +417,68 @@ Family qwen3_5_hybrid_family(Qwen3BlockOptions o) {
       TS_ASSIGN_OR_RETURN(hl.up, make_matrix(plan, base, TensorRole::kUpProj, l, "up"));
       TS_ASSIGN_OR_RETURN(hl.down, make_matrix(plan, base, TensorRole::kDownProj, l, "down"));
 
+      auto follow2 = [](const PlanItem* a, const PlanItem* b) {
+        return a && b && b->offset == a->offset + a->nbytes;
+      };
+      auto follow3 = [](const PlanItem* a, const PlanItem* b, const PlanItem* c) {
+        return a && b && c && b->offset == a->offset + a->nbytes && c->offset == b->offset + b->nbytes;
+      };
+      auto try_stack2 = [&](const blocks::MatrixDesc& m0, TensorRole r0, const blocks::MatrixDesc& m1, TensorRole r1,
+                            int layer) -> blocks::MatrixDesc {
+        if (m0.format != m1.format) return {};
+        const bool bf16 = m0.format == blocks::MatrixFormat::kBF16;
+        const bool nvfp4 = m0.format == blocks::MatrixFormat::kNVFP4 &&
+                           follow2(plan.find(r0, layer, TensorPart::kScales), plan.find(r1, layer, TensorPart::kScales));
+        const bool fp8_row = m0.format == blocks::MatrixFormat::kFP8 && m0.scales != nullptr && m1.scales != nullptr &&
+                             follow2(plan.find(r0, layer, TensorPart::kScales), plan.find(r1, layer, TensorPart::kScales));
+        const bool fp8_seg = m0.format == blocks::MatrixFormat::kFP8 && m0.scales == nullptr && m1.scales == nullptr;
+        if (!(bf16 || nvfp4 || fp8_row || fp8_seg) ||
+            !follow2(plan.find(r0, layer, TensorPart::kValues), plan.find(r1, layer, TensorPart::kValues)))
+          return {};
+        blocks::MatrixDesc out = m0;
+        out.n = m0.n + m1.n;
+        if (nvfp4 || fp8_seg) {
+          out.segments[0] = {0, m0.n, 1, m0.segments[0].scale};
+          out.segments[1] = {m0.n, m0.n + m1.n, 1, m1.segments[0].scale};
+          out.num_segments = 2;
+        }
+        return out;
+      };
+      auto try_stack3 = [&](const blocks::MatrixDesc& m0, TensorRole r0, const blocks::MatrixDesc& m1, TensorRole r1,
+                            const blocks::MatrixDesc& m2, TensorRole r2, int layer) -> blocks::MatrixDesc {
+        if (m0.format != m1.format || m0.format != m2.format) return {};
+        const bool bf16 = m0.format == blocks::MatrixFormat::kBF16;
+        const bool nvfp4 = m0.format == blocks::MatrixFormat::kNVFP4 &&
+                           follow3(plan.find(r0, layer, TensorPart::kScales), plan.find(r1, layer, TensorPart::kScales),
+                                   plan.find(r2, layer, TensorPart::kScales));
+        const bool fp8_row = m0.format == blocks::MatrixFormat::kFP8 && m0.scales != nullptr && m1.scales != nullptr &&
+                             m2.scales != nullptr &&
+                             follow3(plan.find(r0, layer, TensorPart::kScales), plan.find(r1, layer, TensorPart::kScales),
+                                     plan.find(r2, layer, TensorPart::kScales));
+        const bool fp8_seg = m0.format == blocks::MatrixFormat::kFP8 && m0.scales == nullptr && m1.scales == nullptr &&
+                             m2.scales == nullptr;
+        if (!(bf16 || nvfp4 || fp8_row || fp8_seg) ||
+            !follow3(plan.find(r0, layer, TensorPart::kValues), plan.find(r1, layer, TensorPart::kValues),
+                     plan.find(r2, layer, TensorPart::kValues)))
+          return {};
+        blocks::MatrixDesc out = m0;
+        out.n = m0.n + m1.n + m2.n;
+        if (nvfp4 || fp8_seg) {
+          out.segments[0] = {0, m0.n, 1, m0.segments[0].scale};
+          out.segments[1] = {m0.n, m0.n + m1.n, 1, m1.segments[0].scale};
+          out.segments[2] = {m0.n + m1.n, m0.n + m1.n + m2.n, 1, m2.segments[0].scale};
+          out.num_segments = 3;
+        }
+        return out;
+      };
+
       if (hl.is_linear) {
         TS_ASSIGN_OR_RETURN(hl.in_proj_qkv, make_matrix(plan, base, TensorRole::kGdnInProjQkv, l, "in_proj_qkv"));
         TS_ASSIGN_OR_RETURN(hl.in_proj_z, make_matrix(plan, base, TensorRole::kGdnInProjZ, l, "in_proj_z"));
         TS_ASSIGN_OR_RETURN(hl.in_proj_a, make_matrix(plan, base, TensorRole::kGdnInProjA, l, "in_proj_a"));
         TS_ASSIGN_OR_RETURN(hl.in_proj_b, make_matrix(plan, base, TensorRole::kGdnInProjB, l, "in_proj_b"));
+        hl.in_proj_qkvz = try_stack2(hl.in_proj_qkv, TensorRole::kGdnInProjQkv, hl.in_proj_z, TensorRole::kGdnInProjZ, l);
+        hl.in_proj_ab = try_stack2(hl.in_proj_a, TensorRole::kGdnInProjA, hl.in_proj_b, TensorRole::kGdnInProjB, l);
         TS_ASSIGN_OR_RETURN(hl.out_proj, make_matrix(plan, base, TensorRole::kGdnOutProj, l, "out_proj"));
         hl.conv_weight = at_u16(base, plan.find(TensorRole::kGdnConv1d, l));
         const PlanItem* al = plan.find(TensorRole::kGdnALog, l);
@@ -429,6 +494,7 @@ Family qwen3_5_hybrid_family(Qwen3BlockOptions o) {
         TS_ASSIGN_OR_RETURN(hl.q, make_matrix(plan, base, TensorRole::kQProj, l, "q_proj"));
         TS_ASSIGN_OR_RETURN(hl.k, make_matrix(plan, base, TensorRole::kKProj, l, "k_proj"));
         TS_ASSIGN_OR_RETURN(hl.v, make_matrix(plan, base, TensorRole::kVProj, l, "v_proj"));
+        hl.qkv = try_stack3(hl.q, TensorRole::kQProj, hl.k, TensorRole::kKProj, hl.v, TensorRole::kVProj, l);
         TS_ASSIGN_OR_RETURN(hl.o, make_matrix(plan, base, TensorRole::kOProj, l, "o_proj"));
         const PlanItem* qn = plan.find(TensorRole::kQNorm, l);
         const PlanItem* kn = plan.find(TensorRole::kKNorm, l);

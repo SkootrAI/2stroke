@@ -59,20 +59,16 @@ TS_BLK_HD size_t kv_group_offset(size_t bytes_per_group, int kv_heads, bool is_v
 #if defined(__HIP__) || defined(__HIPCC__) || defined(__CUDACC__) || defined(TS_EMU)
 #if defined(TS_EMU) || defined(TS_DEVICE_HIP) || defined(TS_DEVICE_CUDA)  // after backend/device_compat.h
 
-typedef _Float16 blk_half2 __attribute__((ext_vector_type(2)));
-typedef _Float16 blk_half8 __attribute__((ext_vector_type(8)));
-typedef uint32_t blk_u32x4 __attribute__((ext_vector_type(4)));
+using blk_half2 = ts_half2_v;
+using blk_half8 = ts_half8;
+using blk_u32x4 = ts_u32x4;
 
-TS_DEVICE uint16_t blk_to_f16(float x) { return __half_as_ushort(__float2half(x)); }
+TS_HOST_DEVICE uint16_t blk_to_f16(float x) { return __half_as_ushort(__float2half(x)); }
 TS_DEVICE void blk_set_error(uint32_t* error, int seq, uint32_t bits) { atomicOr(&error[seq], bits); }
 
 // Two products of FP16 pairs on top of an FP32 sum.
 TS_DEVICE float blk_dot2(blk_half2 a, blk_half2 b, float acc) {
-#if defined(__HIP_DEVICE_COMPILE__)
-  return __builtin_amdgcn_fdot2(a, b, acc, false);
-#else
-  return acc + static_cast<float>(a.x) * static_cast<float>(b.x) + static_cast<float>(a.y) * static_cast<float>(b.y);
-#endif
+  return ts_fdot2(a, b, acc);
 }
 
 // Block id of cache position `pos` of a slot's layer, or -1 (none, or outside the table).

@@ -16,7 +16,7 @@ namespace ts {
 namespace blocks {
 namespace nvfp4_detail {
 
-typedef _Float16 half2 __attribute__((ext_vector_type(2)));
+using half2 = ts_half2_v;
 
 // No load moves down across this, and what needs `q` comes after it.
 TS_DEVICE void issue_before(dev::u32x4& q) {
@@ -33,8 +33,8 @@ TS_DEVICE uint32_t e2m1_pair(uint32_t word, int j) {
   const uint32_t b = word >> (8 * j);
   return ((b << 9) & 0x0e00u) | ((b << 12) & 0x8000u) | ((b << 21) & 0x0e000000u) | ((b << 24) & 0x80000000u);
 }
-TS_DEVICE float half_lo(uint32_t pair) { return static_cast<float>(__builtin_bit_cast(half2, pair).x); }
-TS_DEVICE float half_hi(uint32_t pair) { return static_cast<float>(__builtin_bit_cast(half2, pair).y); }
+TS_DEVICE float half_lo(uint32_t pair) { return ts_half_to_float(ts_bit_cast<ts_half>(static_cast<uint16_t>(pair & 0xffffu))); }
+TS_DEVICE float half_hi(uint32_t pair) { return ts_half_to_float(ts_bit_cast<ts_half>(static_cast<uint16_t>(pair >> 16))); }
 
 // E4M3 byte times 2^14: as FP16 it is the value times 2^-8.
 TS_DEVICE float e4m3_f(uint32_t byte) {
@@ -56,7 +56,11 @@ TS_DEVICE float segment_scale(const Segments& s, int row) {
 
 constexpr int kThreads = 256;
 constexpr int kWarps = kThreads / TS_WARP_SIZE;
+#if defined(TS_DEVICE_CUDA)
+constexpr int kTargetWarps = 4096;  // saturate high-SM NVIDIA GPUs (e.g. 188 SMs on RTX PRO 6000 Blackwell)
+#else
 constexpr int kTargetWarps = 1024;  // keep all SIMDs well-occupied (e.g. 64 CUs / 128 SIMDs on gfx1201)
+#endif
 
 struct GemvParams {
   const uint8_t* codes;
@@ -77,6 +81,8 @@ struct GemvParams {
   Segments seg_up;
   int ks_shift;
   int glu;
+  const uint16_t* x_seg[2];
+  int seg_row[2];
 };
 
 // The waves a SIMD the decode kernel is scheduled and limited to, for b rows (TS_NVFP4_WAVES below), an architecture's own. It is
@@ -152,9 +158,13 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) TS_NVFP4_WAVES(LoopTune<Shape>::waves(
   const int per = (words + ks - 1) >> p.ks_shift;
   const int beg = kslice * per;
   const int end = min(words, beg + per);
+  const int band_row = live_band * 16;
+  const uint16_t* xbase = (p.x_seg[1] && band_row >= p.seg_row[1]) ? p.x_seg[1]
+                        : (p.x_seg[0] && band_row >= p.seg_row[0]) ? p.x_seg[0]
+                                                                   : p.x;
   const uint16_t* xrow[B];
 #pragma unroll
-  for (int b = 0; b < B; ++b) xrow[b] = p.x + static_cast<size_t>(b < p.nb ? b : p.nb - 1) * p.ldx + h * 32;
+  for (int b = 0; b < B; ++b) xrow[b] = xbase + static_cast<size_t>(b < p.nb ? b : p.nb - 1) * p.ldx + h * 32;
 
   float acc[B];
 #pragma unroll
@@ -175,32 +185,44 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) TS_NVFP4_WAVES(LoopTune<Shape>::waves(
     int i_cur = step_idx(beg);
     dev::u32x4 q_cur = *reinterpret_cast<const dev::u32x4*>(cband + static_cast<size_t>(i_cur) * 512);
     uint32_t sw_cur = *reinterpret_cast<const uint32_t*>(sband + static_cast<size_t>(i_cur) * 64) >> (16 * h);
-    dev::u32x4 xv_cur[B][4];
+    constexpr bool kPrefetchX = (B <= 2);
+    dev::u32x4 xv_cur[kPrefetchX ? B : 1][4];
+    if constexpr (kPrefetchX) {
 #pragma unroll
-    for (int b = 0; b < B; ++b) {
-      const dev::u32x4* xp = reinterpret_cast<const dev::u32x4*>(xrow[b] + static_cast<size_t>(i_cur) * 64);
+      for (int b = 0; b < B; ++b) {
+        const dev::u32x4* xp = reinterpret_cast<const dev::u32x4*>(xrow[b] + static_cast<size_t>(i_cur) * 64);
 #pragma unroll
-      for (int w = 0; w < 4; ++w) xv_cur[b][w] = xp[w];
+        for (int w = 0; w < 4; ++w) xv_cur[b][w] = xp[w];
+      }
     }
 
     for (int it = beg; it < end; ++it) {
       dev::u32x4 q_nxt;
       uint32_t sw_nxt = 0;
-      dev::u32x4 xv_nxt[B][4];
+      dev::u32x4 xv_nxt[kPrefetchX ? B : 1][4];
       const bool has_next = (it + 1) < end;
+      int i_nxt = i_cur;
       if (has_next) {
-        const int i_nxt = step_idx(it + 1);
+        i_nxt = step_idx(it + 1);
         q_nxt = *reinterpret_cast<const dev::u32x4*>(cband + static_cast<size_t>(i_nxt) * 512);
         sw_nxt = *reinterpret_cast<const uint32_t*>(sband + static_cast<size_t>(i_nxt) * 64) >> (16 * h);
+        if constexpr (kPrefetchX) {
 #pragma unroll
-        for (int b = 0; b < B; ++b) {
-          const dev::u32x4* xp = reinterpret_cast<const dev::u32x4*>(xrow[b] + static_cast<size_t>(i_nxt) * 64);
+          for (int b = 0; b < B; ++b) {
+            const dev::u32x4* xp = reinterpret_cast<const dev::u32x4*>(xrow[b] + static_cast<size_t>(i_nxt) * 64);
 #pragma unroll
-          for (int w = 0; w < 4; ++w) xv_nxt[b][w] = xp[w];
+            for (int w = 0; w < 4; ++w) xv_nxt[b][w] = xp[w];
+          }
         }
       }
       issue_before(q_cur);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && \
+    (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
+      const float s0 = half_lo(((sw_cur & 0x7fu) << 7) | ((sw_cur & 0x80u) << 8)) * 256.0f;
+      const float s1 = half_lo((((sw_cur >> 8) & 0x7fu) << 7) | (((sw_cur >> 8) & 0x80u) << 8)) * 256.0f;
+#else
       const float s0 = e4m3_f(sw_cur), s1 = e4m3_f(sw_cur >> 8);
+#endif
 #pragma unroll
       for (int blk = 0; blk < 2; ++blk) {
         float v0[B], v1[B];
@@ -209,18 +231,39 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) TS_NVFP4_WAVES(LoopTune<Shape>::waves(
 #pragma unroll
         for (int w = 2 * blk; w < 2 * blk + 2; ++w) {
           float e[8];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && \
+    (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
+          uint32_t pr[4];
+          asm("{ .reg .b8 b0, b1, b2, b3; \n"
+              "  mov.b32 {b0, b1, b2, b3}, %4; \n"
+              "  cvt.rn.f16x2.e2m1x2 %0, b0; \n"
+              "  cvt.rn.f16x2.e2m1x2 %1, b1; \n"
+              "  cvt.rn.f16x2.e2m1x2 %2, b2; \n"
+              "  cvt.rn.f16x2.e2m1x2 %3, b3; }\n"
+              : "=r"(pr[0]), "=r"(pr[1]), "=r"(pr[2]), "=r"(pr[3])
+              : "r"(q_cur[w]));
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            e[2 * j] = half_lo(pr[j]);
+            e[2 * j + 1] = half_hi(pr[j]);
+          }
+#else
 #pragma unroll
           for (int j = 0; j < 4; ++j) {
             const uint32_t pr = e2m1_pair(q_cur[w], j);
             e[2 * j] = half_lo(pr);
             e[2 * j + 1] = half_hi(pr);
           }
+#endif
 #pragma unroll
           for (int b = 0; b < B; ++b) {
+            const dev::u32x4 xv =
+                kPrefetchX ? xv_cur[b][w]
+                           : reinterpret_cast<const dev::u32x4*>(xrow[b] + static_cast<size_t>(i_cur) * 64)[w];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-              v0[b] = fmaf(e[2 * j], __uint_as_float(xv_cur[b][w][j] << 16), v0[b]);
-              v1[b] = fmaf(e[2 * j + 1], __uint_as_float(xv_cur[b][w][j] & 0xffff0000u), v1[b]);
+              v0[b] = fmaf(e[2 * j], __uint_as_float(xv[j] << 16), v0[b]);
+              v1[b] = fmaf(e[2 * j + 1], __uint_as_float(xv[j] & 0xffff0000u), v1[b]);
             }
           }
         }
@@ -229,12 +272,15 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) TS_NVFP4_WAVES(LoopTune<Shape>::waves(
         for (int b = 0; b < B; ++b) acc[b] = fmaf(sc, v0[b] + v1[b], acc[b]);
       }
       if (has_next) {
+        i_cur = i_nxt;
         q_cur = q_nxt;
         sw_cur = sw_nxt;
+        if constexpr (kPrefetchX) {
 #pragma unroll
-        for (int b = 0; b < B; ++b)
+          for (int b = 0; b < B; ++b)
 #pragma unroll
-          for (int w = 0; w < 4; ++w) xv_cur[b][w] = xv_nxt[b][w];
+            for (int w = 0; w < 4; ++w) xv_cur[b][w] = xv_nxt[b][w];
+        }
       }
     }
   }

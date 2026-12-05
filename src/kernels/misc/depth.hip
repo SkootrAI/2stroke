@@ -24,6 +24,7 @@
 // (role, tile) rows whose down workgroups have all finished. Plane strides of depth / msg / gated are
 // buf->capacity_tokens.
 #include "backend/device_compat.h"
+#include "blocks/wmma_tile.h"
 #include "kernels/misc/misc.h"
 #include "kernels/misc/misc_device.h"
 
@@ -204,7 +205,7 @@ TS_DEVICE void gate_depth_reader(const GateK& p, int t, float* red) {
     }
     dev::depth_read<NQ, kMaxDepthSources>(ns, s, p.query, a, red);
   }
-  if (p.trace && tid == 0) p.trace[4 * t + 1] = wall_clock64();
+  if (p.trace && tid == 0) p.trace[4 * t + 1] = ts_wall_clock64();
 #pragma unroll
   for (int q = 0; q < NQ; ++q) dev::store_row_f32(p.depth + (q * cap + row) * kHidden, a[q]);
   float rh[NQ];
@@ -256,7 +257,7 @@ TS_DEVICE void gate_msg_reader(const GateK& p, int t, float* red) {
   }
   float m[4][kPerThread];
   dev::depth_read<4, 2>(2, ms, p.msg_q, m, red);
-  if (p.trace && tid == 0) p.trace[4 * (p.tokens + t) + 1] = wall_clock64();
+  if (p.trace && tid == 0) p.trace[4 * (p.tokens + t) + 1] = ts_wall_clock64();
   float ss[3];
 #pragma unroll
   for (int r = 0; r < 3; ++r) {
@@ -306,7 +307,7 @@ TS_DEVICE void gate_down(const GateK& p, int d, float* part) {
   const int t0 = tile * kTile;
   const int t1 = min(p.tokens, t0 + kTile);
   wait_readers<SIDE>(p, t0, t1);
-  if (p.trace && ts_thread_x() == 0) p.trace[4 * (p.tokens * (SIDE == kMlp ? 1 : 2) + d) + 1] = wall_clock64();
+  if (p.trace && ts_thread_x() == 0) p.trace[4 * (p.tokens * (SIDE == kMlp ? 1 : 2) + d) + 1] = ts_wall_clock64();
   ts_barrier();
   ts_fence_device();
   const size_t cap = static_cast<size_t>(p.cap);
@@ -389,7 +390,7 @@ TS_DEVICE void gate_apply(const GateK& p, int a, float* lds) {
   }
   if (tid == 0) dev::wait_at_least(down_done + tile * R + role, kDownWgPerRole);
   if (p.trace && tid == 0)
-    p.trace[4 * (p.tokens * (SIDE == kMlp ? 1 : 2) + p.ntile * R * kDownWgPerRole + a) + 1] = wall_clock64();
+    p.trace[4 * (p.tokens * (SIDE == kMlp ? 1 : 2) + p.ntile * R * kDownWgPerRole + a) + 1] = ts_wall_clock64();
   ts_barrier();
   ts_fence_device();
   for (int i = tid; i < kTile * kGateRank; i += kRowThreads) {
@@ -473,7 +474,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kRowThreads) gate_kernel(GateK p) {
   const int id = static_cast<int>(my_ticket);
   const int n_read = p.tokens * (SIDE == kMlp ? 1 : 2);
   const int n_down = p.ntile * R * kDownWgPerRole;
-  const uint64_t t_start = p.trace ? wall_clock64() : 0;
+  const uint64_t t_start = p.trace ? ts_wall_clock64() : 0;
   if (id < n_read) {
     const int t = id % p.tokens;
     if (p.tok_row[t] >= 0) {
@@ -494,7 +495,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kRowThreads) gate_kernel(GateK p) {
   }
   if (p.trace && ts_thread_x() == 0) {
     p.trace[4 * id + 0] = t_start;
-    p.trace[4 * id + 2] = wall_clock64();
+    p.trace[4 * id + 2] = ts_wall_clock64();
     p.trace[4 * id + 3] = id < n_read ? 0 : id < n_read + n_down ? 1 : 2;
   }
   // The last workgroup to finish clears the sync words for the next launch.
@@ -507,6 +508,348 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kRowThreads) gate_kernel(GateK p) {
   const int words = kSyncFlags + p.tokens + 2 * p.ntile * R + 1;  // + the loaded word
   for (int i = static_cast<int>(ts_thread_x()); i < words; i += kRowThreads) p.sync[i] = 0;
 }
+
+// Fast non-spinning WMMA/MMA prefill path for T >= 64 (CUDA + ROCm): splits readers, Tensor Core /
+// WMMA gate_down, and fused gate_apply + RMSNorm without inter-block spin-waiting or 16-token
+// weight re-reads.
+template <int SIDE>
+TS_GLOBAL void TS_LAUNCH_BOUNDS(kRowThreads) gate_readers_prefill_kernel(GateK p) {
+  TS_SHARED float red[256];
+  const int id = static_cast<int>(ts_block_x());
+  const int t = id % p.tokens;
+  if (p.tok_row[t] < 0) return;
+  if (SIDE == kMlp || id < p.tokens)
+    gate_depth_reader<SIDE>(p, t, red);
+  else
+    gate_msg_reader(p, t, red);
+}
+
+template <int SIDE>
+TS_GLOBAL void TS_LAUNCH_BOUNDS(kRowThreads) gate_down_prefill_kernel(GateK p) {
+  using Tr = SideTraits<SIDE>;
+  namespace tile = ::ts::blocks::tile;
+  constexpr int kBM = 64;
+  constexpr int kBK = 64;
+  constexpr int kStride = kBK + 8;  // bf16 per row in LDS
+  TS_SHARED __attribute__((aligned(16))) uint16_t us[kBM][kStride];
+  TS_SHARED __attribute__((aligned(16))) uint16_t ws[kGateRank][kStride];
+
+  const int t0 = static_cast<int>(ts_block_x()) * kBM;
+  const int role = static_cast<int>(ts_block_y());
+  const int wr = Tr::weight_role(role);
+  const int tid = static_cast<int>(ts_thread_x());
+  const int warp = static_cast<int>(ts_warp());
+  const int lane = static_cast<int>(ts_lane());
+  // 8 warps = 4 (M) x 2 (N): each warp owns 16 tokens x 32 outputs (2 x 16x16 tiles).
+  const int wm = (warp >> 1) * 16;
+  const int wn = (warp & 1) * 32;
+  const size_t cap = static_cast<size_t>(p.cap);
+
+  tile::float8 acc[2];
+  const tile::float8 zero8 = {0, 0, 0, 0, 0, 0, 0, 0};
+  acc[0] = acc[1] = zero8;
+
+  // 256 threads load 64 rows x 64 bf16 = 4096 bf16 (16 bf16 = 2 uint4 per thread).
+  const int r_ld = tid >> 2;         // 0..63
+  const int k_ld = (tid & 3) * 16;   // 0, 16, 32, 48
+  const int tok_ld = t0 + r_ld;
+  const bool tok_ok = tok_ld < p.tokens && p.tok_row[tok_ld] >= 0;
+  const uint16_t* u_row = tok_ok ? reinterpret_cast<const uint16_t*>(p.gated + (role * cap + tok_ld) * kHidden) : nullptr;
+  const uint16_t* w_row = p.down + (static_cast<size_t>(wr) * kGateRank + r_ld) * kGateIn;
+
+  for (int kb = 0; kb < kGateIn; kb += kBK) {
+    if (u_row) {
+      *reinterpret_cast<uint4*>(&us[r_ld][k_ld]) = *reinterpret_cast<const uint4*>(u_row + kb + k_ld);
+      *reinterpret_cast<uint4*>(&us[r_ld][k_ld + 8]) = *reinterpret_cast<const uint4*>(u_row + kb + k_ld + 8);
+    } else {
+      *reinterpret_cast<uint4*>(&us[r_ld][k_ld]) = make_uint4(0, 0, 0, 0);
+      *reinterpret_cast<uint4*>(&us[r_ld][k_ld + 8]) = make_uint4(0, 0, 0, 0);
+    }
+    *reinterpret_cast<uint4*>(&ws[r_ld][k_ld]) = *reinterpret_cast<const uint4*>(w_row + kb + k_ld);
+    *reinterpret_cast<uint4*>(&ws[r_ld][k_ld + 8]) = *reinterpret_cast<const uint4*>(w_row + kb + k_ld + 8);
+    ts_barrier();
+#pragma unroll
+    for (int ks = 0; ks < kBK; ks += 16) {
+      const tile::Operand a = tile::load_a(&us[wm][ks], kStride, lane);
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const tile::Operand b = tile::load_b(&ws[wn + j * 16][ks], kStride, lane);
+        acc[j] = tile::mul_add(a, b, acc[j]);
+      }
+    }
+    ts_barrier();
+  }
+
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int tr = t0 + wm + tile::result_row(lane, e);
+      const int col = wn + j * 16 + tile::result_col(lane, e);
+      if (tr < p.tokens && p.tok_row[tr] >= 0) {
+        p.gate_z[(static_cast<size_t>(tr) * 4 + wr) * kGateRank + col] = dev::round_bf16(acc[j][e]);
+      }
+    }
+  }
+}
+
+template <int SIDE>
+TS_GLOBAL void TS_LAUNCH_BOUNDS(kRowThreads) gate_apply_prefill_kernel(GateK p) {
+  using Tr = SideTraits<SIDE>;
+  namespace tile = ::ts::blocks::tile;
+  constexpr int kBM = 32;
+  constexpr int kZStride = kGateRank + 8;
+  TS_SHARED __attribute__((aligned(16))) uint16_t zs[kBM][kZStride];
+  TS_SHARED float sumsq[kBM];
+
+  const int t0 = static_cast<int>(ts_block_x()) * kBM;
+  const int role = static_cast<int>(ts_block_y());
+  const int wr = Tr::weight_role(role);
+  const int tid = static_cast<int>(ts_thread_x());
+  const int warp = static_cast<int>(ts_warp());
+  const int lane = static_cast<int>(ts_lane());
+  const size_t cap = static_cast<size_t>(p.cap);
+  const int hplane = SIDE == kAttnGlobal ? role : 0;
+  const int mplane = SIDE == kMlp ? 3 : role;
+
+  if (tid < kBM) sumsq[tid] = 0.0f;
+  // Stage Z[32][64] as bf16 (gate_down already rounded gate_z to bf16).
+  for (int idx = tid; idx < kBM * kGateRank; idx += kRowThreads) {
+    const int tt = idx / kGateRank;
+    const int k = idx % kGateRank;
+    const int t = t0 + tt;
+    const float zf = (t < p.tokens && p.tok_row[t] >= 0) ? p.gate_z[(static_cast<size_t>(t) * 4 + wr) * kGateRank + k] : 0.0f;
+    zs[tt][k] = dev::float_to_bf16(zf);
+  }
+  ts_barrier();
+
+  const tile::float8 zero8 = {0, 0, 0, 0, 0, 0, 0, 0};
+  float ss_reg[2][8];
+#pragma unroll
+  for (int tm = 0; tm < 2; ++tm)
+#pragma unroll
+    for (int e = 0; e < 8; ++e) ss_reg[tm][e] = 0.0f;
+
+  for (int c0 = 0; c0 < kHidden; c0 += 128) {
+    const int ch_base = c0 + warp * 16;
+    const uint16_t* fg_base = p.fg + (static_cast<size_t>(wr) * kHidden + ch_base) * 128;
+    tile::float8 f_acc[2] = {zero8, zero8};
+    tile::float8 g_acc[2] = {zero8, zero8};
+
+#pragma unroll
+    for (int ks = 0; ks < kGateRank; ks += 16) {
+      const tile::Operand bf = tile::load_b(fg_base + ks, 128, lane);
+      const tile::Operand bg = tile::load_b(fg_base + 64 + ks, 128, lane);
+#pragma unroll
+      for (int tm = 0; tm < 2; ++tm) {
+        const tile::Operand a = tile::load_a(&zs[tm * 16][ks], kZStride, lane);
+        f_acc[tm] = tile::mul_add(a, bf, f_acc[tm]);
+        g_acc[tm] = tile::mul_add(a, bg, g_acc[tm]);
+      }
+    }
+
+#pragma unroll
+    for (int tm = 0; tm < 2; ++tm) {
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int lr = tm * 16 + tile::result_row(lane, e);
+        const int tr = t0 + lr;
+        const int col = tile::result_col(lane, e);
+        if (tr < p.tokens && p.tok_row[tr] >= 0) {
+          const size_t t = static_cast<size_t>(tr);
+          const float h = p.depth[(static_cast<size_t>(hplane) * cap + t) * kHidden + ch_base + col];
+          const float m = p.msg[(static_cast<size_t>(mplane) * cap + t) * kHidden + ch_base + col];
+          const float y = dev::gate_apply(f_acc[tm][e], g_acc[tm][e], h, m);
+          p.gated[(static_cast<size_t>(role) * cap + t) * kHidden + ch_base + col] = y;
+          ss_reg[tm][e] = fmaf(y, y, ss_reg[tm][e]);
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int tm = 0; tm < 2; ++tm) {
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int lr = tm * 16 + tile::result_row(lane, e);
+      const int tr = t0 + lr;
+      if (tr < p.tokens && p.tok_row[tr] >= 0) atomicAdd(&sumsq[lr], ss_reg[tm][e]);
+    }
+  }
+  ts_barrier();
+
+  const float* nw = p.norm[role];
+  uint16_t* out = p.out[role];
+  const int t1 = min(p.tokens, t0 + kBM);
+  for (int t = t0; t < t1; ++t) {
+    if (p.tok_row[t] < 0) continue;
+    const float r = dev::rms_scale_from_sumsq(sumsq[t - t0], static_cast<float>(kHidden));
+    const float* y = p.gated + (static_cast<size_t>(role) * cap + t) * kHidden;
+#pragma unroll
+    for (int i = 0; i < kPerThread; ++i) {
+      const int c = tid + kRowThreads * i;
+      out[static_cast<size_t>(t) * kHidden + c] = dev::float_to_bf16(dev::mul_rn(nw[c], dev::mul_rn(y[c], r)));
+    }
+  }
+}
+
+#if defined(TS_DEVICE_CUDA)
+
+// Non-spinning CUDA decode path for T < 64: splits readers, down, apply, and norm into
+// separate back-to-back CUDA Graph nodes with zero inter-block spin-waiting or sync atomics.
+template <int SIDE>
+TS_GLOBAL void TS_LAUNCH_BOUNDS(kRowThreads) gate_down_nospin_kernel(GateK p) {
+  using Tr = SideTraits<SIDE>;
+  TS_SHARED float part[kTile * dev::kRowWarps];
+  const int tile = static_cast<int>(ts_block_z());
+  const int role = static_cast<int>(ts_block_y());
+  const int grp = static_cast<int>(ts_block_x());
+  const int wr = Tr::weight_role(role);
+  const int warp = static_cast<int>(ts_warp());
+  const int lane = static_cast<int>(ts_lane());
+  const int k = grp * kDownRowsPerWg + warp / 2;
+  const int half = warp & 1;
+  constexpr int kLoads = kHidden / (TS_WARP_SIZE * 8);
+  const uint16_t* wrow = p.down + (static_cast<size_t>(wr) * kGateRank + k) * kGateIn + half * kHidden;
+  uint4 w[kLoads];
+#pragma unroll
+  for (int i = 0; i < kLoads; ++i) w[i] = ts_nt_load(reinterpret_cast<const uint4*>(wrow + (i * TS_WARP_SIZE + lane) * 8));
+
+  const int t0 = tile * kTile;
+  const int t1 = min(p.tokens, t0 + kTile);
+  const size_t cap = static_cast<size_t>(p.cap);
+  for (int t = t0; t < t1; ++t) {
+    const uint16_t* u = reinterpret_cast<const uint16_t*>(p.gated + (role * cap + t) * kHidden) + half * kHidden;
+    float acc = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kLoads; ++i) {
+      const uint4 x = *reinterpret_cast<const uint4*>(u + (i * TS_WARP_SIZE + lane) * 8);
+      const uint32_t wv[4] = {w[i].x, w[i].y, w[i].z, w[i].w};
+      const uint32_t xv[4] = {x.x, x.y, x.z, x.w};
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        acc = fmaf(__uint_as_float(wv[e] << 16), __uint_as_float(xv[e] << 16), acc);
+        acc = fmaf(__uint_as_float(wv[e] & 0xffff0000u), __uint_as_float(xv[e] & 0xffff0000u), acc);
+      }
+    }
+    acc = ts_warp_sum(acc);
+    if (lane == 0) part[(t - t0) * dev::kRowWarps + warp] = acc;
+  }
+  ts_barrier();
+  const int tid = static_cast<int>(ts_thread_x());
+  if (tid < (t1 - t0) * kDownRowsPerWg) {
+    const int tt = tid / kDownRowsPerWg, i = tid % kDownRowsPerWg;
+    if (p.tok_row[t0 + tt] >= 0) {
+      const float z = dev::round_bf16(part[tt * dev::kRowWarps + 2 * i] + part[tt * dev::kRowWarps + 2 * i + 1]);
+      p.gate_z[(static_cast<size_t>(t0 + tt) * 4 + wr) * kGateRank + grp * kDownRowsPerWg + i] = z;
+    }
+  }
+}
+
+template <int SIDE>
+TS_GLOBAL void TS_LAUNCH_BOUNDS(kRowThreads) gate_apply_nospin_kernel(GateK p) {
+  using Tr = SideTraits<SIDE>;
+  constexpr int R = Tr::kRoles;
+  TS_SHARED float zs[kTile * kGateRank];
+  TS_SHARED float ys[kTile * kApplyChannels];
+  TS_SHARED float hs[kTile * kApplyChannels];
+  TS_SHARED float mv[kTile * kApplyChannels];
+  const int tile = static_cast<int>(ts_block_z());
+  const int role = static_cast<int>(ts_block_y());
+  const int chunk = static_cast<int>(ts_block_x());
+  const int wr = Tr::weight_role(role);
+  const int tid = static_cast<int>(ts_thread_x());
+  const int warp = static_cast<int>(ts_warp());
+  const int lane = static_cast<int>(ts_lane());
+  const int sub = lane & 15;
+  const int pair = lane >> 4;
+  constexpr int kSteps = kApplyChannels / dev::kRowWarps / 2;
+  const int c0 = chunk * kApplyChannels;
+  uint4 w[kSteps];
+  int cl[kSteps];
+#pragma unroll
+  for (int s = 0; s < kSteps; ++s) {
+    cl[s] = warp * 8 + s * 2 + pair;
+    w[s] = ts_nt_load(reinterpret_cast<const uint4*>(p.fg + (static_cast<size_t>(wr) * kHidden + c0 + cl[s]) * 128 + sub * 8));
+  }
+  const int t0 = tile * kTile;
+  const int t1 = min(p.tokens, t0 + kTile);
+  const size_t cap = static_cast<size_t>(p.cap);
+  const int hplane = SIDE == kAttnGlobal ? role : 0;
+  const int mplane = SIDE == kMlp ? 3 : role;
+  for (int i = tid; i < (t1 - t0) * kApplyChannels; i += kRowThreads) {
+    const int t = t0 + i / kApplyChannels;
+    const int c = c0 + i % kApplyChannels;
+    hs[i] = p.depth[(static_cast<size_t>(hplane) * cap + t) * kHidden + c];
+    mv[i] = p.msg[(static_cast<size_t>(mplane) * cap + t) * kHidden + c];
+  }
+  for (int i = tid; i < (t1 - t0) * kGateRank; i += kRowThreads) {
+    const int t = t0 + i / kGateRank;
+    zs[i] = p.gate_z[(static_cast<size_t>(t) * 4 + wr) * kGateRank + i % kGateRank];
+  }
+  ts_barrier();
+  for (int t = t0; t < t1; ++t) {
+    const int tt = t - t0;
+    const float* z = zs + tt * kGateRank + (sub & 7) * 8;
+#pragma unroll
+    for (int s = 0; s < kSteps; ++s) {
+      const uint32_t wv[4] = {w[s].x, w[s].y, w[s].z, w[s].w};
+      float acc = 0.0f;
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        acc = fmaf(__uint_as_float(wv[e] << 16), z[2 * e], acc);
+        acc = fmaf(__uint_as_float(wv[e] & 0xffff0000u), z[2 * e + 1], acc);
+      }
+      acc += ts_shfl_xor(acc, 1);
+      acc += ts_shfl_xor(acc, 2);
+      acc += ts_shfl_xor(acc, 4);
+      const float gz = ts_shfl_down(acc, 8);
+      if (sub == 0) {
+        const int e = tt * kApplyChannels + cl[s];
+        ys[e] = dev::gate_apply(acc, gz, hs[e], mv[e]);
+      }
+    }
+  }
+  ts_barrier();
+  for (int i = tid; i < (t1 - t0) * kApplyChannels; i += kRowThreads) {
+    const int t = t0 + i / kApplyChannels;
+    p.gated[(static_cast<size_t>(role) * cap + t) * kHidden + c0 + i % kApplyChannels] = ys[i];
+  }
+  if (tid < t1 - t0) {
+    float ss = 0.0f;
+    for (int c = 0; c < kApplyChannels; ++c) ss = fmaf(ys[tid * kApplyChannels + c], ys[tid * kApplyChannels + c], ss);
+    p.partial[((static_cast<size_t>(tile) * R + role) * kApplyWgPerRole + chunk) * kTile + tid] = ss;
+  }
+}
+
+template <int SIDE>
+TS_GLOBAL void TS_LAUNCH_BOUNDS(kRowThreads) gate_norm_nospin_kernel(GateK p) {
+  using Tr = SideTraits<SIDE>;
+  constexpr int R = Tr::kRoles;
+  const int t = static_cast<int>(ts_block_x());
+  const int role = static_cast<int>(ts_block_y());
+  if (t >= p.tokens || p.tok_row[t] < 0) return;
+  const int tid = static_cast<int>(ts_thread_x());
+  const int tile = t / kTile;
+  const int tt = t % kTile;
+  TS_SHARED float r_shared;
+  if (tid == 0) {
+    float tot = 0.0f;
+    for (int c = 0; c < kApplyWgPerRole; ++c)
+      tot += p.partial[((static_cast<size_t>(tile) * R + role) * kApplyWgPerRole + c) * kTile + tt];
+    r_shared = dev::rms_scale_from_sumsq(tot, static_cast<float>(kHidden));
+  }
+  ts_barrier();
+  const float r = r_shared;
+  const float* nw = p.norm[role];
+  const float* y = p.gated + (static_cast<size_t>(role) * static_cast<size_t>(p.cap) + t) * kHidden;
+  uint16_t* out = p.out[role];
+#pragma unroll
+  for (int i = 0; i < kPerThread; ++i) {
+    const int c = tid + kRowThreads * i;
+    out[static_cast<size_t>(t) * kHidden + c] = dev::float_to_bf16(dev::mul_rn(nw[c], dev::mul_rn(y[c], r)));
+  }
+}
+#endif
 
 // ---- host side -------------------------------------------------------------------------------------------
 Status check_ctx(const VisitCtx& ctx, const char* who) {
@@ -593,6 +936,48 @@ Status launch_gated(backend::Stream& stream, const VisitCtx& ctx, bool mlp) {
   }
   if (static_cast<size_t>(kSyncFlags + T + 2 * p.ntile * R + 1) > step_sync_words(buf.capacity_tokens))
     return invalid_argument("%s: sync buffer too small", who);
+  if (T >= 64) {
+    p.hold = 0;
+    const unsigned n_read = static_cast<unsigned>(T * (mlp ? 1 : 2));
+    const dim3 down_grid(backend::div_up(T, 64), static_cast<unsigned>(R));
+    const dim3 apply_grid(backend::div_up(T, 32), static_cast<unsigned>(R));
+    if (mlp) {
+      TS_RETURN_IF_ERROR(TS_LAUNCH(gate_readers_prefill_kernel<kMlp>, dim3(n_read), dim3(kRowThreads), 0, stream, p));
+      TS_RETURN_IF_ERROR(TS_LAUNCH(gate_down_prefill_kernel<kMlp>, down_grid, dim3(kRowThreads), 0, stream, p));
+      return TS_LAUNCH(gate_apply_prefill_kernel<kMlp>, apply_grid, dim3(kRowThreads), 0, stream, p);
+    }
+    if (vi.global) {
+      TS_RETURN_IF_ERROR(TS_LAUNCH(gate_readers_prefill_kernel<kAttnGlobal>, dim3(n_read), dim3(kRowThreads), 0, stream, p));
+      TS_RETURN_IF_ERROR(TS_LAUNCH(gate_down_prefill_kernel<kAttnGlobal>, down_grid, dim3(kRowThreads), 0, stream, p));
+      return TS_LAUNCH(gate_apply_prefill_kernel<kAttnGlobal>, apply_grid, dim3(kRowThreads), 0, stream, p);
+    }
+    TS_RETURN_IF_ERROR(TS_LAUNCH(gate_readers_prefill_kernel<kAttnLocal>, dim3(n_read), dim3(kRowThreads), 0, stream, p));
+    TS_RETURN_IF_ERROR(TS_LAUNCH(gate_down_prefill_kernel<kAttnLocal>, down_grid, dim3(kRowThreads), 0, stream, p));
+    return TS_LAUNCH(gate_apply_prefill_kernel<kAttnLocal>, apply_grid, dim3(kRowThreads), 0, stream, p);
+  }
+#if defined(TS_DEVICE_CUDA)
+  p.hold = 0;
+  const unsigned n_read = static_cast<unsigned>(T * (mlp ? 1 : 2));
+  const dim3 down_grid(kDownWgPerRole, static_cast<unsigned>(R), static_cast<unsigned>(p.ntile));
+  const dim3 apply_grid(kApplyWgPerRole, static_cast<unsigned>(R), static_cast<unsigned>(p.ntile));
+  const dim3 norm_grid(static_cast<unsigned>(T), static_cast<unsigned>(R));
+  if (mlp) {
+    TS_RETURN_IF_ERROR(TS_LAUNCH(gate_readers_prefill_kernel<kMlp>, dim3(n_read), dim3(kRowThreads), 0, stream, p));
+    TS_RETURN_IF_ERROR(TS_LAUNCH(gate_down_nospin_kernel<kMlp>, down_grid, dim3(kRowThreads), 0, stream, p));
+    TS_RETURN_IF_ERROR(TS_LAUNCH(gate_apply_nospin_kernel<kMlp>, apply_grid, dim3(kRowThreads), 0, stream, p));
+    return TS_LAUNCH(gate_norm_nospin_kernel<kMlp>, norm_grid, dim3(kRowThreads), 0, stream, p);
+  }
+  if (vi.global) {
+    TS_RETURN_IF_ERROR(TS_LAUNCH(gate_readers_prefill_kernel<kAttnGlobal>, dim3(n_read), dim3(kRowThreads), 0, stream, p));
+    TS_RETURN_IF_ERROR(TS_LAUNCH(gate_down_nospin_kernel<kAttnGlobal>, down_grid, dim3(kRowThreads), 0, stream, p));
+    TS_RETURN_IF_ERROR(TS_LAUNCH(gate_apply_nospin_kernel<kAttnGlobal>, apply_grid, dim3(kRowThreads), 0, stream, p));
+    return TS_LAUNCH(gate_norm_nospin_kernel<kAttnGlobal>, norm_grid, dim3(kRowThreads), 0, stream, p);
+  }
+  TS_RETURN_IF_ERROR(TS_LAUNCH(gate_readers_prefill_kernel<kAttnLocal>, dim3(n_read), dim3(kRowThreads), 0, stream, p));
+  TS_RETURN_IF_ERROR(TS_LAUNCH(gate_down_nospin_kernel<kAttnLocal>, down_grid, dim3(kRowThreads), 0, stream, p));
+  TS_RETURN_IF_ERROR(TS_LAUNCH(gate_apply_nospin_kernel<kAttnLocal>, apply_grid, dim3(kRowThreads), 0, stream, p));
+  return TS_LAUNCH(gate_norm_nospin_kernel<kAttnLocal>, norm_grid, dim3(kRowThreads), 0, stream, p);
+#endif
   const int grid = T * (mlp ? 1 : 2) + p.ntile * R * (kDownWgPerRole + kApplyWgPerRole);
   if (mlp) return TS_LAUNCH(gate_kernel<kMlp>, dim3(grid), dim3(kRowThreads), 0, stream, p);
   if (vi.global) return TS_LAUNCH(gate_kernel<kAttnGlobal>, dim3(grid), dim3(kRowThreads), 0, stream, p);

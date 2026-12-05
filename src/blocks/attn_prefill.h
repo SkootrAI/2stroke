@@ -33,6 +33,19 @@ struct AttnPrefillArgs {
   uint16_t* q_codes = nullptr;       // tests only: [T][Hq d]
 };
 
+// Key-split chunk size: split small-batch verify steps (tokens <= 64) across up to 8 splits
+// so short-context speculative verify saturates high-SM GPUs instead of running 1 warp per Q head.
+inline int attn_prefill_chunk(int tokens, int kv_len, int opt_chunk) {
+  if (opt_chunk > 0) return opt_chunk;
+  if (tokens <= 64 && kv_len >= 64) {
+    int c = ((kv_len + 7) / 8 + 15) / 16 * 16;
+    return c < 16 ? 16 : c;
+  }
+  int c = kAttnChunk;
+  if (kv_len > c * 8) c = ((kv_len + 7) / 8 + 15) / 16 * 16;
+  return c;
+}
+
 // q of every token as FP16 codes, and the partial results of the key splits.
 size_t attn_prefill_workspace_bytes(const AttnShape& shape, const AttnOptions& options, int tokens, int kv_len);
 // Queues the prefill attention of one layer: two launches, a combine above one key split. Inactive rows and slots outside the

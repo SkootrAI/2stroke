@@ -140,16 +140,18 @@ Status LmRunner::decode(const std::vector<int>& seqs, const std::vector<int>& to
 
 Status LmRunner::speculate(const std::vector<int>& seqs, int k, const std::vector<engine::TokenId>& stop_ids,
                            std::vector<std::vector<sched::SampledToken>>* out) {
-  if (seqs.size() != 1) return unimplemented("mtp speculate: batch size %zu (supported: 1)", seqs.size());
-  std::vector<int32_t> ids;
-  uint32_t err = 0;
-  TS_RETURN_IF_ERROR(core_->speculate(seqs[0], k, stop_ids, &ids, &err));
-  out->assign(1, {});
-  for (size_t i = 0; i < ids.size(); ++i) {
-    sched::SampledToken tok;
-    tok.id = ids[i];
-    if (i == 0 && err != 0) tok.error = internal_error("device error word 0x%x (%s)", err, model::device_error_names(err).c_str());
-    (*out)[0].push_back(std::move(tok));
+  std::vector<std::vector<int32_t>> ids;
+  std::vector<uint32_t> errs;
+  TS_RETURN_IF_ERROR(core_->speculate_batch(seqs, k, stop_ids, &ids, &errs));
+  out->assign(seqs.size(), {});
+  for (size_t b = 0; b < seqs.size(); ++b) {
+    for (size_t i = 0; i < ids[b].size(); ++i) {
+      sched::SampledToken tok;
+      tok.id = ids[b][i];
+      if (i == 0 && errs[b] != 0)
+        tok.error = internal_error("device error word 0x%x (%s)", errs[b], model::device_error_names(errs[b]).c_str());
+      (*out)[b].push_back(std::move(tok));
+    }
   }
   return Status::ok();
 }

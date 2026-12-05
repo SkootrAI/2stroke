@@ -68,6 +68,22 @@ Status run(backend::Stream& s, const GemvArgs& a, const GemvConfig& cfg) {
 // The architecture of the current device, asked once a device: those the blocks treat apart.
 constexpr const char* kArchs[] = {"gfx1151", "gfx1201"};
 const char* current_arch() {
+#if defined(TS_DEVICE_CUDA)
+  constexpr int kMost = 16;
+  static std::atomic<int> known[kMost];  // 0 not asked, 1 other, 2 sm_120+
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMost) return "";
+  int v = known[dev].load(std::memory_order_relaxed);
+  if (v == 0) {
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 12)
+      v = 2;
+    else
+      v = 1;
+    known[dev].store(v, std::memory_order_relaxed);
+  }
+  return v == 2 ? "sm_120" : "";
+#else
   constexpr int kMost = 16;
   static std::atomic<int> known[kMost];  // 0 not asked, 1 another, 2 + i kArchs[i]
   int dev = 0;
@@ -83,6 +99,7 @@ const char* current_arch() {
     known[dev].store(v, std::memory_order_relaxed);
   }
   return v >= 2 ? kArchs[v - 2] : "";
+#endif
 }
 
 }  // namespace

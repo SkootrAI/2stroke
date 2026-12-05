@@ -22,6 +22,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -68,6 +69,7 @@ class StepCore {
   const CoreOptions& options() const { return opt_; }  // resolved
   const LmModel& model() const { return model_; }
   const ModelShape& shape() const { return shape_; }
+  const backend::Buffer& logits_buffer() const { return logits_; }
   const KvPool& kv() const { return kv_; }
   // A pure KV model can drop the end of a sequence; fixed state cannot go back (used by the prefix cache).
   bool can_truncate() const { return state_.can_truncate(); }
@@ -103,9 +105,12 @@ class StepCore {
   Status decode(const std::vector<int>& seqs, const std::vector<bool>& want_logits, StepTokens* out);
 
   // Native MTP speculative decoding (single sequence).
-  static constexpr int kMaxMtpDraft = 3;
+  static constexpr int kMaxMtpDraft = 5;
   int max_draft() const { return model_.forward && model_.forward->has_mtp() ? kMaxMtpDraft : 0; }
   Status speculate(int seq, int k, const std::vector<int32_t>& stop_ids, std::vector<int32_t>* out_ids, uint32_t* out_err);
+  Status speculate_batch(const std::vector<int>& seqs, int k, const std::vector<int32_t>& stop_ids,
+                         std::vector<std::vector<int32_t>>* out_ids, std::vector<uint32_t>* out_errs);
+  int spec_max_batch() const { return spec_max_batch_; }
 
   // Multimodal vision: encodes images for a sequence's prompt before its first prefill.
   Status set_images(int seq, const std::vector<int32_t>& prompt, const std::vector<vision::Image>& images);
@@ -180,7 +185,24 @@ class StepCore {
   Status run_decode(const std::vector<int>& seqs, const std::vector<bool>& want_logits, StepTokens* out);
   Status enqueue_decode(int rows, int kv_len);
   Result<backend::Graph*> graph(int rows, int kv_len);
+  Status run_speculate(int seq, int k, const std::vector<int32_t>& stop_ids, std::vector<int32_t>* out_ids,
+                       uint32_t* out_err);
+  Status run_speculate_batch(const std::vector<int>& seqs, int k, const std::vector<int32_t>& stop_ids,
+                             std::vector<std::vector<int32_t>>* out_ids, std::vector<uint32_t>* out_errs);
+  Status enqueue_speculate(int k, int kv_len, bool greedy);
+  Result<backend::Graph*> spec_graph(int k, int kv_len, bool greedy);
+  Status enqueue_spec_draft(int k, int kv_len, bool greedy);
+  Status enqueue_spec_verify(int k, int kv_len, bool greedy);
+  Result<backend::Graph*> spec_draft_graph(int k, int kv_len, bool greedy);
+  Result<backend::Graph*> spec_verify_graph(int k, int kv_len, bool greedy);
+  Status enqueue_verify_batch(int B, int k, int kv_len, bool all_greedy);
+  Result<backend::Graph*> verify_graph(int B, int k, int kv_len, bool all_greedy);
+  Status enqueue_batch_draft(int B, int k, int kv_len, bool all_greedy);
+  Status enqueue_batch_verify(int B, int k, int kv_len, bool all_greedy);
+  Result<backend::Graph*> batch_draft_graph(int B, int k, int kv_len, bool all_greedy);
+  Result<backend::Graph*> batch_verify_graph(int B, int k, int kv_len, bool all_greedy);
   Status read_step(const std::vector<int>& seqs, const std::vector<bool>& want_logits, StepTokens* out);
+  void maybe_recycle_stream();
   size_t lp_off(int part) const;  // of lp_: 0 logprob, 1 ids, 2 values, 3 the size
   SampleArgs sample_args(const ForwardArgs& a, const void* params) const;
   ForwardArgs forward_args(const Batch& b, int rows, int tokens, bool decode, int kv_len, bool head);
@@ -205,8 +227,11 @@ class StepCore {
   backend::Buffer lp_;          // out_logprob [B], top ids [B][20], top log-probabilities [B][20], at lp_off()
   backend::Buffer h_params_, h_masks_, h_last_, h_lp_;  // pinned
   blocks::SeqView seq_view_;
-  Batch pf_, dec_, head_, mtp_;
+  Batch pf_, dec_, head_;
+  Batch mtp_[kMaxMtpDraft];
+  int spec_max_batch_ = 1;
   backend::Buffer spec_fixed_, spec_ids_;
+  backend::Buffer h_spec_ids_, h_spec_rng_;  // pinned host staging for speculative D2H reads
   backend::Buffer pf_embed_row_, pf_pos3_;
   std::vector<Seq> seqs_;
   std::vector<int> dec_seqs_;  // the decode batch on the device; empty: must be set
@@ -216,6 +241,12 @@ class StepCore {
   // Destroyed before the buffers above: the stream's work and the graphs use them.
   std::unique_ptr<backend::Stream> stream_;
   std::map<std::pair<int, int>, std::unique_ptr<backend::Graph>> graphs_;
+  std::map<std::tuple<int, int, int>, std::unique_ptr<backend::Graph>> spec_graphs_;
+  std::map<std::tuple<int, int, int, int>, std::unique_ptr<backend::Graph>> verify_graphs_;
+  std::map<std::tuple<int, int, int>, std::unique_ptr<backend::Graph>> spec_draft_graphs_;
+  std::map<std::tuple<int, int, int>, std::unique_ptr<backend::Graph>> spec_verify_graphs_;
+  std::map<std::tuple<int, int, int, int>, std::unique_ptr<backend::Graph>> batch_draft_graphs_;
+  std::map<std::tuple<int, int, int, int>, std::unique_ptr<backend::Graph>> batch_verify_graphs_;
 };
 
 }  // namespace lm

@@ -4,92 +4,126 @@
 
 ## CLI flags
 
-| Flag | Default | Description |
-|---|---|---|
-| `<model>` / `--model` | required | Installed model name, `.2sw` file, local HF folder (auto-packed), or HF repo/URL |
-| `--device` | `0` | GPU index (after `HIP_VISIBLE_DEVICES`) |
-| `--host` / `--port` | `127.0.0.1` / `8080` | Listen address |
-| `--no-ui` / `--ui=false` | UI on | Disable the built-in browser chat page at `GET /` |
-| `--api-key-file` | none | File containing the bearer token (auth disabled when omitted) |
-| `--served-model-name` | auto | Model ID reported by `/v1/models` and in responses |
-| `--max-seqs` | `16` | Maximum concurrent active sequences (`1..64`) |
-| `--max-context` | model max / `32768` | Per-request context cap (prompt + completion, up to `262144`) |
-| `--kv-dtype` | `fp16` | KV cache format: `fp16`, `fp16+int8`, `int8-pair`, `int4`, `nvfp4`, `turbo4` |
-| `--kv-gb` | `0` (auto) | KV pool size in GiB (`0` allocates available GPU memory minus headroom) |
-| `--default-max-tokens` | `4096` | Fallback `max_tokens` when omitted by the client |
-| `--prefill-budget` | `512` | Prefill tokens per scheduler step while decode streams are active |
-| `--prefill-chunk` | `2048` | Maximum prefill chunk size |
-| `--max-queued` | `1024` | Request queue limit (returns 429/503 when full) |
-| `--prefix-cache` | `true` | Retain idle conversation KV state for follow-up turns |
-| `--prefix-cache-ttl` | `30` | Idle prefix-cache lifetime in minutes (`0` = evict only under pressure) |
-| `--tenant-header` | `X-2stroke-Tenant` | Header used to scope prefix-cache entries per tenant |
-| `--tenant-from-user` | `true` | Fall back to the OpenAI `user` field when the tenant header is absent |
-| `--single-tenant` | `false` | Share one cache scope across requests without a tenant ID |
-| `--spec` | `false` | Enable speculative decoding using the model's bundled MTP drafter (default `K=3`) |
-| `--spec-tokens` | `0` | Speculative draft length `K` (`0` = off, `1..8` = on; uses bundled MTP or `--drafter`) |
-| `--drafter` | none | Optional external drafter `.2sw` path (not needed for models with bundled MTP) |
-| `--spec-max-batch` | `1` | Maximum active decode batch size for speculative rounds |
-| `--spec-default` | `false` | Whether requests use speculation by default (enabled automatically by `--spec` or `--spec-tokens > 0`) |
-| `--vision` | `true` | Enable image and video inputs when supported by the model |
-| `--max-image-tokens` | `4096` | Maximum visual tokens per image |
-| `--allow-image-urls` | `false` | Allow remote `http://` image/video URLs (data URLs are always accepted) |
-| `--video-decoder` | `auto` | Video decoding for `video_url` parts: `auto` (uses system `ffmpeg` on `PATH`) or `off` |
-| `--constrained` | `true` | Enable JSON Schema (`response_format`) and forced tool-call masking |
-| `--debug-log` | `off` | `off` (no per-request logs), `metadata`, or `content` (requires `--debug-log-file`) |
-| `--debug-log-file` | none | Output path for `--debug-log=content` (created `0600`) |
-| `--allow-untested-model` | `false` | Allow model configs outside the tested allowlist |
-| `--allow-unknown-template` | `false` | Fall back to the family chat template when a folder's template is unrecognized |
+### Core & networking
 
-### Reasoning and sampling defaults
+| Flag | Default | Valid options | Description |
+|---|---|---|---|
+| `<model>` / `--model` | required | name, `.2sw`, folder, or HF URL | Model to load (folders/URLs auto-pack to `.2sw`) |
+| `--device` | `0` | integer `>= 0` | GPU index (after `HIP_VISIBLE_DEVICES` / `CUDA_VISIBLE_DEVICES`) |
+| `--host` | `127.0.0.1` | IP / hostname | Bind address |
+| `--port` | `8080` | `0..65535` | Listen port (`0` picks an ephemeral port) |
+| `--served-model-name` | model name | string | Model ID reported by `/v1/models` and in responses |
+| `--ui` / `--no-ui` | `true` | `true \| false` | Enable or disable the built-in browser chat UI on `GET /` |
+| `--api-key-file` | none | file path | File containing bearer token (auth disabled when omitted) |
+| `--max-connections` | `256` | `1..65536` | Maximum simultaneous HTTP connections |
+| `--max-body` | `64M` | size (e.g. `16M`, `128M`) | Maximum HTTP request body size |
 
-- `--default-reasoning` (`on`/`off`), `--default-reasoning-effort` (`high`), `--default-reasoning-budget` (`0`), `--max-reasoning-budget` (`0`), `--reasoning-answer-reserve` (`1024`), `--reasoning-off` (`auto`/`true-zero`), `--reasoning-conflicts` (`lenient`/`strict`).
-- Sampling defaults (`--default-temperature`, `--default-top-p`, `--default-top-k`, `--default-min-p`, `--default-presence-penalty`, `--default-frequency-penalty`, `--default-repetition-penalty`) are loaded from the model's `generation_config.json` when available.
+### Memory, KV cache & scheduling
+
+| Flag | Default | Valid options | Description |
+|---|---|---|---|
+| `--kv-dtype` | `fp16` | `fp16 \| fp16+int8 \| int8-pair \| fp16+int4s \| fp16+nvfp4s \| int4 \| nvfp4 \| turbo4` | KV cache quantization format (`turbo4` recommended for large/long-context models) |
+| `--kv-gb` | `0` (auto) | float `>= 0` | KV pool size in GiB (`0` uses available GPU memory minus headroom) |
+| `--ngram-offload` | `auto` | `auto \| gpu \| ram \| disk` | Placement for PLE n-gram tables (e.g. Qwen4): GPU if it fits, else RAM, else disk |
+| `--max-seqs` | `16` | `1..64` | Maximum concurrent active sequences |
+| `--max-context` | model max | `64..model max` | Per-request context cap (prompt + completion) |
+| `--default-max-tokens` | `4096` | `0..16777216` | Fallback `max_tokens` when omitted by the client |
+| `--prefill-budget` | `512` | `1..1048576` | Prefill tokens per scheduler step while decode streams are active |
+| `--prefill-chunk` | model default | `16..8192` | Maximum prefill chunk size |
+| `--warm-graphs` | `max-context` | `0..max-context` | Warm GPU decode graphs up to this sequence length at startup (`0` skips warmup) |
+| `--max-queued` | `1024` | `1..1048576` | Request queue limit (returns HTTP 429/503 when full) |
+
+### Prefix caching & tenant isolation
+
+| Flag | Default | Valid options | Description |
+|---|---|---|---|
+| `--prefix-cache` | `true` | `true \| false` | Retain idle conversation KV state for follow-up turns |
+| `--prefix-cache-ttl` | `30` | `0..10080` (minutes) | Idle prefix-cache lifetime (`0` evicts only under memory pressure) |
+| `--tenant-header` | `X-2stroke-Tenant` | HTTP header name | Header used to scope prefix-cache entries per tenant |
+| `--tenant-from-user` | `true` | `true \| false` | Fall back to the OpenAI `user` field when the tenant header is absent |
+| `--single-tenant` | `false` | `true \| false` | Share one cache scope across requests without a tenant ID |
+
+### Speculative decoding (MTP)
+
+| Flag | Default | Valid options | Description |
+|---|---|---|---|
+| `--spec` | `false` | `true \| false` | Shortcut to enable speculative decoding (`--spec-tokens=auto`) |
+| `--spec-tokens` | `0` | `off \| auto \| 0..8 \| S:B` | Draft length: `off`/`0` = disabled, `auto`/`on` = hardware-tuned, `1..8` = fixed draft count, `S:B` = single-stream `S` (`1..8`) and batched `B` (`0..8`) |
+| `--drafter` | none | `.2sw` path | External drafter path (not needed for models with native/bundled MTP) |
+| `--spec-max-batch` | `8` | `1..16` | Maximum active decode batch size for speculative rounds |
+| `--spec-default` | follows `--spec` | `true \| false` | Whether requests use speculation by default (can be overridden per request) |
+| `--spec-truncated` | `true` | `true \| false` | Allow truncated speculative verification batches |
+
+### Vision, video, grammar & logging
+
+| Flag | Default | Valid options | Description |
+|---|---|---|---|
+| `--vision` | `true` | `true \| false` | Enable image and video inputs when supported by the model |
+| `--max-image-tokens` | `4096` | integer `> 0` | Maximum visual tokens per image |
+| `--allow-image-urls` | `false` | `true \| false` | Allow remote `http://`/`https://` media URLs (`data:` URLs are always allowed) |
+| `--video-decoder` | `auto` | `auto \| off` | Decode `video_url` parts via `ffmpeg` on `PATH` (`auto`) or disable (`off`) |
+| `--constrained` | `true` | `true \| false` | Enable JSON Schema (`response_format`) and forced tool-call grammar masking |
+| `--debug-log` | `off` | `off \| metadata \| content` | Per-request logging (`content` requires `--debug-log-file`) |
+| `--debug-log-file` | none | file path | Output file for `--debug-log=content` (created mode `0600`) |
+| `--allow-untested-model` | `false` | `true \| false` | Allow model configs outside the tested allowlist |
+| `--allow-unknown-template` | `false` | `true \| false` | Fall back to the family chat template when a template is unrecognized |
+
+### Reasoning & sampling defaults
+
+| Flag | Default | Valid options | Description |
+|---|---|---|---|
+| `--default-reasoning` | model default | `on \| off` | Default thinking/reasoning mode when not set in the request |
+| `--default-reasoning-effort` | `high` | `none \| minimal \| low \| medium \| high \| xhigh \| max` | Default reasoning effort level |
+| `--default-reasoning-budget` | `0` | integer `>= 0` | Default max thinking tokens (`0` = unlimited) |
+| `--max-reasoning-budget` | `0` | integer `>= 0` | Server-side ceiling on per-request thinking budget (`0` = unlimited) |
+| `--reasoning-answer-reserve` | `1024` | integer `>= 0` | Tokens reserved for the final answer after closing a thinking block |
+| `--reasoning-off` | `auto` | `auto \| true-zero` | How disabled reasoning suppresses thinking tags |
+| `--reasoning-conflicts` | `lenient` | `lenient \| strict` | How conflicting reasoning fields in a request are handled |
+| `--default-temperature` | model config | float `>= 0` | Default sampling temperature |
+| `--default-top-p` | model config | `(0, 1]` | Default nucleus sampling threshold |
+| `--default-top-k` | model config | integer `>= 0` | Default top-k sampling (`0` = disabled) |
+| `--default-min-p` | model config | `[0, 1]` | Default min-p sampling threshold |
+| `--default-presence-penalty` | model config | `[-2, 2]` | Default presence penalty |
+| `--default-frequency-penalty` | model config | `[-2, 2]` | Default frequency penalty |
+| `--default-repetition-penalty` | model config | float `> 0` | Default repetition penalty |
 
 ## Context limits and KV admission
 
 - Prompts at or above `--max-context` are rejected with HTTP 400 (`context_length_exceeded`). 2stroke never silently truncates prompts.
-- Each admitted request reserves the KV blocks needed for `min(max_context, prompt + max_tokens)`, preventing mid-request OOM failures. Idle prefix-cache sequences are evicted LRU-first when queued requests need memory.
+- Each admitted request reserves KV blocks for `min(max_context, prompt + max_tokens)`, preventing mid-request OOM failures. Idle prefix-cache entries are evicted LRU-first when queued requests need memory.
 
 ## Prefix caching and tenant isolation
 
-Finished conversations remain cached in memory up to `--prefix-cache-ttl` minutes so subsequent turns skip re-prefilling unchanged history.
-
-Cache entries are scoped by tenant:
+Finished conversations remain cached up to `--prefix-cache-ttl` minutes so follow-up turns skip re-prefilling unchanged history. Cache entries are scoped by:
 1. The `--tenant-header` header (`X-2stroke-Tenant`), if present.
 2. Otherwise the OpenAI `user` field (when `--tenant-from-user=true`).
-3. Otherwise uncached unless `--single-tenant` is enabled.
+3. Otherwise uncached unless `--single-tenant=true`.
 
-When running behind a gateway such as LiteLLM that injects `X-2stroke-Tenant` per team or key, pass `--tenant-from-user=false`, strip client-supplied `X-2stroke-Tenant` headers at the edge, and keep the 2stroke port reachable only from the gateway.
+Behind a gateway such as LiteLLM that injects `X-2stroke-Tenant` per key/team, pass `--tenant-from-user=false` and strip client-supplied `X-2stroke-Tenant` headers at the edge.
 
 ## Images, video, tools, and structured output
 
-- **Images:** Pass PNG or JPEG images as base64 `data:` URLs in `image_url` message parts (or enable `--allow-image-urls` for HTTP URLs). Image pixel hashes are included in prefix-cache keys.
-- **Video:** Models with video support (such as Gemma 4 31B IT and SenseNova-Loop-9B) accept two content part formats on `/v1/chat/completions`:
-  - `video_url`: Pass a compressed video as a base64 `data:video/*` URL (or HTTP URL with `--allow-image-urls`), with optional `fps` (default `1.0`) and `max_frames` (default `16`):
-    ```json
-    {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,...", "fps": 1.0, "max_frames": 16}}
-    ```
-    When `--video-decoder=auto` (default), 2stroke invokes the system `ffmpeg` binary on `PATH` to extract sampled RGB frames (up to 32 MiB input, 60 s duration, 10 s decode timeout).
-  - `video_frames`: Pass an array of pre-extracted image frame URLs (`{"type": "video_frames", "frames": ["data:image/jpeg;base64,...", ...]}`). Works even when `ffmpeg` is not installed or `--video-decoder=off`.
-- **Structured output & tools:** `response_format` (`json_object` and `json_schema`) and `tool_choice` (`required` or named function) are enforced token by token via grammar masking.
+- **Images:** Pass PNG or JPEG images as base64 `data:` URLs in `image_url` parts (or enable `--allow-image-urls` for HTTP URLs). Image pixel hashes are included in prefix-cache keys.
+- **Video:** Models with video support accept `video_url` (`data:video/*`, optional `fps` default `1.0` and `max_frames` default `16`, decoded via `ffmpeg` when `--video-decoder=auto`) or `video_frames` (an array of pre-extracted image frame URLs, no `ffmpeg` needed).
+- **Structured output & tools:** `response_format` (`json_object` and `json_schema`) and `tool_choice` (`required` or named function) are enforced token by token.
 
-## Reasoning controls
+## Per-request reasoning controls
 
 Supported on `/v1/chat/completions`:
 
-| Field | Behavior |
+| Field | Valid values / behavior |
 |---|---|
 | `reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a float in `[0, 0.99]` |
-| `reasoning` | Object with `{enabled, effort, max_tokens, exclude}` |
-| `thinking` | Object with `{type: "enabled" \| "disabled" \| "adaptive", budget_tokens}` |
-| `thinking_budget` | Maximum thinking tokens (`0` = off, negative = unlimited) |
+| `reasoning` | Object: `{enabled, effort, max_tokens, exclude}` |
+| `thinking` | Object: `{type: "enabled" \| "disabled" \| "adaptive", budget_tokens}` |
+| `thinking_budget` | Max thinking tokens (`0` = off, negative = unlimited) |
 | `chat_template_kwargs` | `{enable_thinking, reasoning_effort, thinking_budget, preserve_thinking}` |
 | `include_reasoning` | `false` omits `reasoning_content` from the response |
 
-When a reasoning budget is reached, the engine closes the thinking block cleanly and continues generating the final answer, JSON object, or tool call.
+When a reasoning budget is reached, 2stroke closes the thinking block cleanly and continues generating the final answer, JSON object, or tool call.
 
 ## Operations
 
-- **Privacy:** No prompt or completion text is logged at any log level unless `--debug-log=content` is explicitly configured.
+- **Privacy:** No prompt or completion text is logged unless `--debug-log=content` is explicitly enabled.
 - **Shutdown:** `SIGINT` and `SIGTERM` cancel active requests cleanly (`finish_reason: "cancelled"`) and drain the server.
 - **Stream recycling:** Set `TWOSTROKE_STREAM_RECYCLE=0` to disable periodic HIP stream recycling if desired.

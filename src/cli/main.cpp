@@ -256,14 +256,34 @@ std::string sanitize_model_name(const std::string& raw) {
 }
 
 struct UserSettings {
-  int device = -1;            // -1 = auto-detect
+  int device = -1;                 // -1 = auto-detect
   std::string kv_dtype = "turbo4";
-  bool spec_enabled = false;  // speculative decoding off by default
-  int spec_tokens = 3;        // default draft length when speculative decoding is enabled (1..8)
-  int max_context = 0;        // 0 = model default
+  bool spec_enabled = false;       // speculative decoding off by default
+  std::string spec_tokens = "auto";  // "auto" (hardware-aware), "K" (1..8), or "S:B" (e.g. "1:0", "2:1")
+  int max_context = 0;             // 0 = model default
   int port = 8080;
   bool web_ui = true;
 };
+
+bool valid_spec_tokens_str(const std::string& s) {
+  if (s == "auto") return true;
+  auto valid_k = [](const std::string& t, int lo) {
+    if (t.empty()) return false;
+    char* end = nullptr;
+    const long v = std::strtol(t.c_str(), &end, 10);
+    return end && *end == '\0' && v >= lo && v <= 8;
+  };
+  if (const size_t c = s.find(':'); c != std::string::npos) {
+    return valid_k(s.substr(0, c), 1) && valid_k(s.substr(c + 1), 0);
+  }
+  return valid_k(s, 1);
+}
+
+std::string format_spec_label(const UserSettings& s) {
+  if (!s.spec_enabled) return "off";
+  if (s.spec_tokens == "auto" || s.spec_tokens.empty()) return "on (auto)";
+  return "on (" + s.spec_tokens + ")";
+}
 
 std::string settings_file_path(const std::string& models_dir) {
   const size_t sl = models_dir.find_last_of('/');
@@ -285,7 +305,11 @@ UserSettings load_settings(const std::string& models_dir) {
   if (const auto* v = j->find("device"); v && v->is_number()) s.device = static_cast<int>(v->as_number().i);
   if (const auto* v = j->find("kv_dtype"); v && v->is_string() && !v->as_string().empty()) s.kv_dtype = v->as_string();
   if (const auto* v = j->find("spec_enabled"); v && v->is_bool()) s.spec_enabled = v->as_bool();
-  if (const auto* v = j->find("spec_tokens"); v && v->is_number()) s.spec_tokens = static_cast<int>(v->as_number().i);
+  if (const auto* v = j->find("spec_tokens"); v) {
+    if (v->is_string() && valid_spec_tokens_str(v->as_string())) s.spec_tokens = v->as_string();
+    else if (v->is_number() && v->as_number().i >= 1 && v->as_number().i <= 8)
+      s.spec_tokens = std::to_string(v->as_number().i);
+  }
   if (const auto* v = j->find("max_context"); v && v->is_number()) s.max_context = static_cast<int>(v->as_number().i);
   if (const auto* v = j->find("port"); v && v->is_number()) s.port = static_cast<int>(v->as_number().i);
   if (const auto* v = j->find("web_ui"); v && v->is_bool()) s.web_ui = v->as_bool();
@@ -374,6 +398,105 @@ bool curl_get_string(const std::string& url, std::string* out) {
   char buf[4096];
   while (size_t n = std::fread(buf, 1, sizeof buf, fp)) out->append(buf, n);
   return ::pclose(fp) == 0;
+}
+
+bool curl_get_public_string(const std::string& url, std::string* out) {
+  std::string cmd = "curl -fsSL --connect-timeout 10 --max-time 15";
+  const char* gh_tok = std::getenv("GITHUB_TOKEN");
+  if (gh_tok && gh_tok[0]) {
+    cmd += " -H " + shell_quote(std::string("Authorization: Bearer ") + gh_tok);
+  }
+  cmd += " " + shell_quote(url) + " 2>/dev/null";
+  FILE* fp = ::popen(cmd.c_str(), "r");
+  if (!fp) return false;
+  out->clear();
+  char buf[4096];
+  while (size_t n = std::fread(buf, 1, sizeof buf, fp)) out->append(buf, n);
+  return ::pclose(fp) == 0;
+}
+
+bool parse_remote_version(const std::string& body, std::string* version_out) {
+  const std::string needle = "kVersion[]";
+  size_t pos = body.find(needle);
+  if (pos == std::string::npos) return false;
+  size_t q1 = body.find('"', pos + needle.size());
+  if (q1 == std::string::npos) return false;
+  size_t q2 = body.find('"', q1 + 1);
+  if (q2 == std::string::npos || q2 <= q1 + 1) return false;
+  std::string v = body.substr(q1 + 1, q2 - q1 - 1);
+  // Basic sanity check: YYYY.MM.DD with optional trailing letter(s).
+  if (v.size() < 10 || v.size() > 16) return false;
+  for (char c : v) {
+    if (!std::isalnum(static_cast<unsigned char>(c)) && c != '.' && c != '-') return false;
+  }
+  *version_out = v;
+  return true;
+}
+
+int run_update(bool check_only, bool force, bool yes, RealTerminal& term) {
+  const char* ref_env = std::getenv("TWOSTROKE_REF");
+  const std::string ref = (ref_env && ref_env[0]) ? std::string(ref_env) : "main";
+  const char* url_env = std::getenv("TWOSTROKE_UPDATE_URL");
+  const std::string url = (url_env && url_env[0])
+                              ? std::string(url_env)
+                              : ("https://raw.githubusercontent.com/SkootrAI/2stroke/" + ref + "/src/core/version.h");
+
+  std::printf("Checking for updates (current: v%s)...\n", ts::kVersion);
+  std::string body;
+  if (!curl_get_public_string(url, &body)) {
+    term.error("error: failed to check GitHub for the latest 2stroke version");
+    return 1;
+  }
+  std::string remote;
+  if (!parse_remote_version(body, &remote)) {
+    term.error("error: could not parse version from GitHub (" + url + ")");
+    return 1;
+  }
+
+  const std::string local(ts::kVersion);
+  if (remote == local && !force) {
+    std::printf("2stroke is up to date (v%s).\n", local.c_str());
+    return 0;
+  }
+  if (remote < local && !force) {
+    std::printf("2stroke v%s is newer than GitHub %s (v%s).\n", local.c_str(), ref.c_str(), remote.c_str());
+    return 0;
+  }
+
+  if (remote > local) {
+    std::printf("Update available: v%s -> v%s\n", local.c_str(), remote.c_str());
+  } else {
+    std::printf("Reinstalling v%s (current: v%s)\n", remote.c_str(), local.c_str());
+  }
+
+  if (check_only) {
+    std::printf("Run '2stroke update' to install.\n");
+    return 0;
+  }
+
+  if (!yes) {
+    if (!term.interactive()) {
+      std::printf("Run '2stroke update --yes' to update non-interactively.\n");
+      return 0;
+    }
+    std::string prompt = "Download and build v" + remote + " now? [Y/n]: ";
+    std::string ans = prompt_line(prompt.c_str());
+    if (!ans.empty() && ans != "y" && ans != "Y" && ans != "yes" && ans != "YES") {
+      std::printf("Update cancelled.\n");
+      return 0;
+    }
+  }
+
+  std::string cmd = "curl -fsSL https://skootr.ai/2stroke.sh | ";
+  if (yes) cmd += "TWOSTROKE_YES=1 ";
+  if (ref != "main") cmd += "TWOSTROKE_REF=" + shell_quote(ref) + " ";
+  cmd += "bash";
+  int rc = std::system(cmd.c_str());
+  if (rc != 0) {
+    term.error("error: update failed");
+    return 1;
+  }
+  return 0;
 }
 
 bool curl_download_file(const std::string& url, const std::string& dst, bool progress) {
@@ -628,6 +751,10 @@ bool resolve_to_2sw(const std::string& target, const std::string& models_dir, bo
       *out_2sw = dst;
       return true;
     }
+    if (!make_dirs_p(models_dir)) {
+      term.error("error: cannot create models directory: " + models_dir);
+      return false;
+    }
     term.print("converting local folder to .2sw: " + dst);
     std::vector<std::string> pack_args = {"pack", target, "--out", dst, "--name", name, "--allow-untested-model", "--yes"};
     if (keep_orig) pack_args.push_back("--keep-original");
@@ -669,7 +796,8 @@ std::vector<DetectedDevice> detect_devices() {
     d.arch = info->arch;
     d.total_gb = static_cast<double>(info->total_memory) / (1024.0 * 1024.0 * 1024.0);
     d.integrated = info->integrated;
-    d.supported = (d.arch == "gfx1201" || d.arch == "gfx1151");
+    d.supported = (d.arch == "gfx1201" || d.arch == "gfx1151" || d.arch.rfind("apple_", 0) == 0 ||
+                   (d.arch.rfind("sm_", 0) == 0 && std::atoi(d.arch.c_str() + 3) >= 80));
     out.push_back(std::move(d));
   }
   return out;
@@ -1076,7 +1204,7 @@ int run_chat_session(const std::string& path_2sw, const std::vector<std::string>
 
 void print_help() {
   std::printf(
-      "2stroke v%s - AMD GPU LLM inference engine\n\n"
+      "2stroke v%s - AMD ROCm, NVIDIA CUDA & Apple Metal LLM inference engine\n\n"
       "Usage:\n"
       "  2stroke                              Interactive menu\n"
       "  2stroke serve <model> [flags...]     Start OpenAI API server + built-in web chat UI\n"
@@ -1085,12 +1213,14 @@ void print_help() {
       "  2stroke catalog                      List LLM models available on huggingface.co/%s\n"
       "  2stroke devices                      List detected GPU compute devices\n"
       "  2stroke pack  <folder> [options]     Convert/pack a local model folder into .2sw\n"
-      "  2stroke models list|verify|remove    Manage installed .2sw models\n\n"
+      "  2stroke models list|verify|remove    Manage installed .2sw models\n"
+      "  2stroke update [--check] [--yes]     Check GitHub for a newer release and update\n\n"
       "<model> may be an installed model name, a .2sw file, a local HF folder (auto-converted to .2sw),\n"
       "or a Hugging Face repo/URL (auto-pulled and converted to .2sw).\n\n"
       "Common serve/chat flags:\n"
       "  --device=N  --host=127.0.0.1  --port=8080  --kv-dtype=fp16|turbo4|int4|nvfp4|int8-pair\n"
-      "  --max-context=N  --max-seqs=N  --spec-tokens=K  --no-ui  --api-key-file=PATH\n",
+      "  --ngram-offload=auto|gpu|ram|disk  --max-context=N  --max-seqs=N  --spec-tokens=auto|K|S:B\n"
+      "  --no-ui  --api-key-file=PATH\n",
       ts::kVersion, hf_org().c_str());
 }
 
@@ -1116,7 +1246,7 @@ int run_interactive_menu(RealTerminal& term) {
     for (const auto& d : devs) {
       if (d.index == selected_dev) cur = &d;
     }
-    const std::string mtp_str = settings.spec_enabled ? ("on (" + std::to_string(settings.spec_tokens) + ")") : "off";
+    const std::string mtp_str = format_spec_label(settings);
     if (cur) {
       std::printf("Device: [%d] %s (%s, %.1f GiB) | KV: %s | MTP: %s | Port: %d\n", cur->index, cur->name.c_str(),
                   cur->arch.c_str(), cur->total_gb, settings.kv_dtype.c_str(), mtp_str.c_str(), settings.port);
@@ -1144,9 +1274,10 @@ int run_interactive_menu(RealTerminal& term) {
 #else
       const bool do_chat = (choice == "2");
       auto menu_flags_for = [&](const std::string& p2sw) {
-        std::vector<std::string> fl = {"--device=" + std::to_string(selected_dev),
-                                       "--kv-dtype=" + settings.kv_dtype,
-                                       "--spec-tokens=" + std::to_string(settings.spec_enabled ? settings.spec_tokens : 0)};
+        std::vector<std::string> fl = {
+            "--device=" + std::to_string(selected_dev),
+            "--kv-dtype=" + settings.kv_dtype,
+            "--spec-tokens=" + (settings.spec_enabled ? (settings.spec_tokens.empty() ? "auto" : settings.spec_tokens) : "0")};
         if (ts::serve::is_model_source(p2sw)) {
           fl.push_back("--allow-untested-model");
           fl.push_back("--allow-unknown-template");
@@ -1236,8 +1367,7 @@ int run_interactive_menu(RealTerminal& term) {
         std::printf("  1) Compute device:         (GPU support not built)\n");
 #endif
         std::printf("  2) KV cache quantization:  %s\n", settings.kv_dtype.c_str());
-        std::printf("  3) Speculative decoding:   %s (default %d tokens)\n",
-                    settings.spec_enabled ? "on" : "off", settings.spec_tokens);
+        std::printf("  3) Speculative decoding:   %s\n", format_spec_label(settings).c_str());
         std::printf("  4) Max context cap:        %s\n",
                     settings.max_context > 0 ? std::to_string(settings.max_context).c_str() : "auto (model max)");
         std::printf("  5) Server port:            %d\n", settings.port);
@@ -1278,26 +1408,24 @@ int run_interactive_menu(RealTerminal& term) {
             save_settings(mdir, settings);
           }
         } else if (s_ch == "3") {
-          std::string sp = prompt_line("Speculative decoding (on / off / 1..8 tokens, Enter to toggle): ");
+          std::string sp = prompt_line("Speculative decoding (auto / off / 1..8 / S:B e.g. 4:3, Enter to toggle): ");
           if (sp.empty()) {
             settings.spec_enabled = !settings.spec_enabled;
+            if (settings.spec_enabled && !valid_spec_tokens_str(settings.spec_tokens)) settings.spec_tokens = "auto";
             save_settings(mdir, settings);
           } else if (sp == "on" || sp == "true") {
             settings.spec_enabled = true;
-            if (settings.spec_tokens < 1) settings.spec_tokens = 3;
+            if (!valid_spec_tokens_str(settings.spec_tokens)) settings.spec_tokens = "auto";
             save_settings(mdir, settings);
           } else if (sp == "off" || sp == "false" || sp == "0") {
             settings.spec_enabled = false;
             save_settings(mdir, settings);
+          } else if (valid_spec_tokens_str(sp)) {
+            settings.spec_enabled = true;
+            settings.spec_tokens = sp;
+            save_settings(mdir, settings);
           } else {
-            int k = std::atoi(sp.c_str());
-            if (k >= 1 && k <= 8) {
-              settings.spec_enabled = true;
-              settings.spec_tokens = k;
-              save_settings(mdir, settings);
-            } else {
-              term.error("error: enter on, off, or 1..8");
-            }
+            term.error("error: enter auto, on, off, 1..8, or S:B (e.g. 4:3)");
           }
         } else if (s_ch == "4") {
           std::string mc = prompt_line("Max context tokens (0 = model default, e.g. 32768): ");
@@ -1357,6 +1485,32 @@ int main(int argc, char** argv) {
   if (cmd == "--help" || cmd == "-h" || cmd == "help") {
     print_help();
     return 0;
+  }
+  if (cmd == "-v" || cmd == "version") {
+    std::printf("2stroke v%s\n", ts::kVersion);
+    return 0;
+  }
+  if (cmd == "update") {
+    bool check_only = false;
+    bool force = false;
+    bool yes = false;
+    for (int i = 2; i < argc; ++i) {
+      std::string a = argv[i];
+      if (a == "--check") check_only = true;
+      else if (a == "--force") force = true;
+      else if (a == "--yes" || a == "-y") yes = true;
+      else if (a == "--help" || a == "-h") {
+        std::printf("Usage: 2stroke update [--check] [--yes] [--force]\n"
+                    "  --check   Check GitHub for a newer version without installing\n"
+                    "  --yes     Skip confirmation prompts\n"
+                    "  --force   Reinstall even if already up to date\n");
+        return 0;
+      } else {
+        term.error("error: unknown option for update: " + a);
+        return 2;
+      }
+    }
+    return run_update(check_only, force, yes, term);
   }
   if (cmd == "pack" || cmd == "models") {
     return ts::weights::run_model_command(std::vector<std::string>(argv + 1, argv + argc), term);

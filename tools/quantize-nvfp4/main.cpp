@@ -123,9 +123,27 @@ bool should_quantize(const StTensor& t) {
   if (starts_with(t.name, "mtp.")) return false;
   if (contains(t.name, "embed_tokens") || contains(t.name, "lm_head")) return false;
   if (contains(t.name, "mhc_attn") || contains(t.name, "mhc_ffn")) return false;
+  if (contains(t.name, "hyper_connection")) return false;
+  if (contains(t.name, "self_attn.indexer")) return false;
+  if (contains(t.name, "ngram_embedding")) return false;
+  if (contains(t.name, "shared_expert_gate") || ends_with(t.name, ".mlp.gate.weight")) return false;
   if (contains(t.name, "in_proj_a") || contains(t.name, "in_proj_b")) return false;
   if (contains(t.name, "conv1d") || contains(t.name, "norm")) return false;
   return true;
+}
+
+bool should_quantize_3d_experts(const StTensor& t) {
+  if (t.shape.size() != 3) return false;
+  if (t.dtype != StDType::kBF16 && t.dtype != StDType::kF16 && t.dtype != StDType::kF32) return false;
+  if (starts_with(t.name, "mtp.")) return false;
+  if (!ends_with(t.name, ".experts.gate_up_proj") && !ends_with(t.name, ".experts.down_proj")) return false;
+  return (t.shape[0] > 0 && t.shape[1] % 16 == 0 && t.shape[2] % 64 == 0);
+}
+
+bool should_quantize_ngram_int8(const StTensor& t) {
+  if (t.shape.size() != 2) return false;
+  if (t.dtype != StDType::kBF16 && t.dtype != StDType::kF16 && t.dtype != StDType::kF32) return false;
+  return contains(t.name, "ngram_embedding") && ends_with(t.name, ".weight");
 }
 
 bool should_quantize_inkling_q8(const StTensor& t) {
@@ -370,9 +388,23 @@ int main(int argc, char** argv) {
   const std::string out_dir = argv[2];
   std::string mode = "nvfp4";
   int threads = 0;
+  bool protect_edge_experts = false;
+  bool keep_non_moe = false;
+  bool non_moe_fp8 = false;
+  bool fp8_lm_head = false;
+  bool fp8_hc = false;
+  bool q8_embed = false;
+  bool ngram_int4 = false;
   for (int i = 3; i < argc; ++i) {
     if (std::strncmp(argv[i], "--threads=", 10) == 0) threads = std::atoi(argv[i] + 10);
     else if (std::strncmp(argv[i], "--mode=", 7) == 0) mode = argv[i] + 7;
+    else if (std::strcmp(argv[i], "--protect-edge-experts") == 0) protect_edge_experts = true;
+    else if (std::strcmp(argv[i], "--keep-non-moe") == 0) keep_non_moe = true;
+    else if (std::strcmp(argv[i], "--non-moe-fp8") == 0) non_moe_fp8 = true;
+    else if (std::strcmp(argv[i], "--fp8-lm-head") == 0) fp8_lm_head = true;
+    else if (std::strcmp(argv[i], "--fp8-hc") == 0) fp8_hc = true;
+    else if (std::strcmp(argv[i], "--q8-embed") == 0) q8_embed = true;
+    else if (std::strcmp(argv[i], "--ngram-int4") == 0) ngram_int4 = true;
   }
   const bool inkling_q8 = (mode == "inkling-q8");
 
@@ -452,7 +484,224 @@ int main(int argc, char** argv) {
       }
       continue;
     }
-    if (!should_quantize(t)) {
+    const bool is_edge_layer = contains(t.name, ".layers.0.") || contains(t.name, ".layers.39.");
+    if (!inkling_q8 && should_quantize_3d_experts(t) && !(protect_edge_experts && is_edge_layer)) {
+      const int64_t E = t.shape[0];
+      const int64_t N = t.shape[1];
+      const int64_t K = t.shape[2];
+      const size_t elem_sz = st_dtype_size(t.dtype);
+      const size_t slice_bytes = static_cast<size_t>(N) * static_cast<size_t>(K) * elem_sz;
+      const size_t codes_per_e = static_cast<size_t>(N) * static_cast<size_t>(K / 2);
+      const size_t scales_per_e = static_cast<size_t>(N) * static_cast<size_t>(K / 16);
+
+      OutTensor w, sc, s2;
+      w.name = t.name; w.dtype = StDType::kU8; w.shape = {E, N, K / 2};
+      w.nbytes = static_cast<size_t>(E) * codes_per_e; w.owned.resize(w.nbytes);
+      sc.name = t.name + "_scale"; sc.dtype = StDType::kF8E4M3; sc.shape = {E, N, K / 16};
+      sc.nbytes = static_cast<size_t>(E) * scales_per_e; sc.owned.resize(sc.nbytes);
+      s2.name = t.name + "_scale_2"; s2.dtype = StDType::kF32; s2.shape = {E};
+      s2.nbytes = static_cast<size_t>(E) * 4; s2.owned.resize(s2.nbytes);
+
+      for (int64_t e = 0; e < E; ++e) {
+        StTensor slice = t;
+        slice.shape = {N, K};
+        slice.data = t.data + static_cast<size_t>(e) * slice_bytes;
+        slice.nbytes = slice_bytes;
+        std::vector<uint8_t> ec, es;
+        float eS = 0.0f;
+        QuantStats st = quantize_matrix(slice, pool, &ec, &es, &eS);
+        total_stats.sum_sq_err += st.sum_sq_err;
+        total_stats.sum_sq_sig += st.sum_sq_sig;
+        total_stats.elements += st.elements;
+        std::memcpy(w.owned.data() + static_cast<size_t>(e) * codes_per_e, ec.data(), codes_per_e);
+        std::memcpy(sc.owned.data() + static_cast<size_t>(e) * scales_per_e, es.data(), scales_per_e);
+        std::memcpy(s2.owned.data() + static_cast<size_t>(e) * 4, &eS, 4);
+      }
+      total_out_bytes += w.nbytes + sc.nbytes + s2.nbytes;
+      outputs.push_back(std::move(w));
+      outputs.push_back(std::move(sc));
+      outputs.push_back(std::move(s2));
+      ++q_count;
+      const double snr = 10.0 * std::log10(total_stats.sum_sq_sig / std::max(total_stats.sum_sq_err, 1e-30));
+      std::printf("  quantized 3D experts %s [%lld, %lld, %lld] -> NVFP4 (running SNR %.2f dB)\n", t.name.c_str(),
+                  static_cast<long long>(E), static_cast<long long>(N), static_cast<long long>(K), snr);
+      std::fflush(stdout);
+      continue;
+    }
+    if (!inkling_q8 && should_quantize_ngram_int8(t)) {
+      const int64_t rows = t.shape[0];
+      const int64_t cols = t.shape[1];
+      const std::string base = t.name.substr(0, t.name.size() - 7);  // strip ".weight"
+      if (ngram_int4 && (cols % 2 == 0)) {
+        OutTensor w, sc;
+        w.name = t.name; w.dtype = StDType::kU8; w.shape = {rows, cols / 2};
+        w.nbytes = static_cast<size_t>(rows) * static_cast<size_t>(cols / 2); w.owned.resize(w.nbytes);
+        sc.name = base + ".weight_scale"; sc.dtype = StDType::kF32; sc.shape = {rows};
+        sc.nbytes = static_cast<size_t>(rows) * 4; sc.owned.resize(sc.nbytes);
+        uint8_t* qdst = w.owned.data();
+        float* sdst = reinterpret_cast<float*>(sc.owned.data());
+        pool.parallel_for(0, static_cast<size_t>(rows), [&](size_t r) {
+          const size_t off = r * static_cast<size_t>(cols);
+          const size_t qoff = r * static_cast<size_t>(cols / 2);
+          float amax = 0.0f;
+          for (int64_t c = 0; c < cols; ++c) {
+            const float a = std::fabs(load_elem(t.data, t.dtype, off + static_cast<size_t>(c)));
+            if (a > amax) amax = a;
+          }
+          const float scale = amax > 0.0f ? (amax / 7.0f) : 1.0f;
+          const float inv = 1.0f / scale;
+          sdst[r] = scale;
+          for (int64_t c = 0; c < cols; c += 2) {
+            const int q0 = std::max(-7, std::min(7, static_cast<int>(std::lrintf(load_elem(t.data, t.dtype, off + static_cast<size_t>(c)) * inv))));
+            const int q1 = std::max(-7, std::min(7, static_cast<int>(std::lrintf(load_elem(t.data, t.dtype, off + static_cast<size_t>(c + 1)) * inv))));
+            qdst[qoff + static_cast<size_t>(c / 2)] = static_cast<uint8_t>(((q0 + 8) & 0xf) | (((q1 + 8) & 0xf) << 4));
+          }
+        });
+        total_out_bytes += w.nbytes + sc.nbytes;
+        outputs.push_back(std::move(w));
+        outputs.push_back(std::move(sc));
+        ++q_count;
+        continue;
+      }
+      OutTensor w, sc;
+      w.name = t.name; w.dtype = StDType::kI8; w.shape = {rows, cols};
+      w.nbytes = static_cast<size_t>(rows) * static_cast<size_t>(cols); w.owned.resize(w.nbytes);
+      sc.name = base + ".weight_scale"; sc.dtype = StDType::kF32; sc.shape = {rows};
+      sc.nbytes = static_cast<size_t>(rows) * 4; sc.owned.resize(sc.nbytes);
+      int8_t* qdst = reinterpret_cast<int8_t*>(w.owned.data());
+      float* sdst = reinterpret_cast<float*>(sc.owned.data());
+      pool.parallel_for(0, static_cast<size_t>(rows), [&](size_t r) {
+        const size_t off = r * static_cast<size_t>(cols);
+        float amax = 0.0f;
+        for (int64_t c = 0; c < cols; ++c) {
+          const float a = std::fabs(load_elem(t.data, t.dtype, off + static_cast<size_t>(c)));
+          if (a > amax) amax = a;
+        }
+        const float scale = amax > 0.0f ? (amax / 127.0f) : 1.0f;
+        const float inv = 1.0f / scale;
+        sdst[r] = scale;
+        for (int64_t c = 0; c < cols; ++c) {
+          const float v = load_elem(t.data, t.dtype, off + static_cast<size_t>(c)) * inv;
+          const int q = std::max(-127, std::min(127, static_cast<int>(std::lrintf(v))));
+          qdst[off + static_cast<size_t>(c)] = static_cast<int8_t>(q);
+        }
+      });
+      total_out_bytes += w.nbytes + sc.nbytes;
+      outputs.push_back(std::move(w));
+      outputs.push_back(std::move(sc));
+      ++q_count;
+      continue;
+    }
+    if (!inkling_q8 && q8_embed && t.shape.size() == 2 && contains(t.name, "embed_tokens") &&
+        ends_with(t.name, ".weight") && (t.shape[1] % 32 == 0) &&
+        (t.dtype == StDType::kBF16 || t.dtype == StDType::kF16 || t.dtype == StDType::kF32)) {
+      const int64_t rows = t.shape[0];
+      const int64_t cols = t.shape[1];
+      const int64_t nb = cols / 32;
+      OutTensor w;
+      w.name = t.name;
+      w.dtype = StDType::kU8;
+      w.shape = {rows, nb, 34};
+      w.nbytes = static_cast<size_t>(rows) * static_cast<size_t>(nb) * 34;
+      w.owned.resize(w.nbytes);
+      auto f32_to_f16 = [](float x) -> uint16_t {
+        uint32_t u;
+        std::memcpy(&u, &x, 4);
+        const uint32_t s = (u >> 16) & 0x8000u;
+        int e = static_cast<int>((u >> 23) & 0xffu) - 127 + 15;
+        uint32_t m = u & 0x7fffffu;
+        if (e <= 0) {
+          if (e < -10) return static_cast<uint16_t>(s);
+          m |= 0x800000u;
+          const uint32_t shift = static_cast<uint32_t>(14 - e);
+          const uint32_t round_bit = 1u << (shift - 1);
+          return static_cast<uint16_t>(s | ((m + round_bit) >> shift));
+        }
+        if (e >= 31) return static_cast<uint16_t>(s | 0x7bffu);
+        return static_cast<uint16_t>(s | (static_cast<uint32_t>(e) << 10) | ((m + 0x1000u) >> 13));
+      };
+      pool.parallel_for(0, static_cast<size_t>(rows), [&](size_t r) {
+        const size_t row_off = r * static_cast<size_t>(cols);
+        uint8_t* dst_row = w.owned.data() + r * static_cast<size_t>(nb) * 34;
+        for (int64_t b = 0; b < nb; ++b) {
+          float amax = 0.0f;
+          for (int c = 0; c < 32; ++c) {
+            const float a = std::fabs(load_elem(t.data, t.dtype, row_off + static_cast<size_t>(b * 32 + c)));
+            if (a > amax) amax = a;
+          }
+          const float scale = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+          const float inv = scale > 0.0f ? (1.0f / scale) : 0.0f;
+          const uint16_t d16 = f32_to_f16(scale);
+          uint8_t* blk = dst_row + static_cast<size_t>(b) * 34;
+          std::memcpy(blk, &d16, 2);
+          int8_t* qs = reinterpret_cast<int8_t*>(blk + 2);
+          for (int c = 0; c < 32; ++c) {
+            const float v = load_elem(t.data, t.dtype, row_off + static_cast<size_t>(b * 32 + c)) * inv;
+            qs[c] = static_cast<int8_t>(std::max(-127, std::min(127, static_cast<int>(std::lrintf(v)))));
+          }
+        }
+      });
+      total_out_bytes += w.nbytes;
+      outputs.push_back(std::move(w));
+      ++q_count;
+      continue;
+    }
+
+    const bool want_fp8_non_moe = !inkling_q8 && non_moe_fp8 && should_quantize(t);
+    const bool want_fp8_lm_head = !inkling_q8 && fp8_lm_head && t.shape.size() == 2 && contains(t.name, "lm_head") &&
+                                  ends_with(t.name, ".weight") && (t.shape[1] % 16 == 0) &&
+                                  (t.dtype == StDType::kBF16 || t.dtype == StDType::kF16 || t.dtype == StDType::kF32);
+    const bool want_fp8_hc = !inkling_q8 && fp8_hc && t.shape.size() == 2 && contains(t.name, "hyper_connection") &&
+                             ends_with(t.name, ".weight") && (t.shape[1] % 16 == 0) &&
+                             (t.dtype == StDType::kBF16 || t.dtype == StDType::kF16 || t.dtype == StDType::kF32);
+    if (want_fp8_non_moe || want_fp8_lm_head || want_fp8_hc) {
+      const int64_t rows = t.shape[0];
+      const int64_t cols = t.shape[1];
+      const std::string base = t.name.substr(0, t.name.size() - 7);
+      OutTensor w, sc;
+      w.name = t.name;
+      w.dtype = StDType::kF8E4M3;
+      w.shape = {rows, cols};
+      w.nbytes = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+      w.owned.resize(w.nbytes);
+      sc.name = base + ".weight_scale";
+      sc.dtype = StDType::kF32;
+      sc.shape = {rows};
+      sc.nbytes = static_cast<size_t>(rows) * 4;
+      sc.owned.resize(sc.nbytes);
+      float e4m3_vals[127];
+      for (int c = 0; c < 127; ++c) e4m3_vals[c] = blocks::nvfp4::e4m3(static_cast<uint32_t>(c));
+      uint8_t* qdst = w.owned.data();
+      float* sdst = reinterpret_cast<float*>(sc.owned.data());
+      pool.parallel_for(0, static_cast<size_t>(rows), [&](size_t r) {
+        const size_t off = r * static_cast<size_t>(cols);
+        float amax = 0.0f;
+        for (int64_t c = 0; c < cols; ++c) {
+          const float a = std::fabs(load_elem(t.data, t.dtype, off + static_cast<size_t>(c)));
+          if (a > amax) amax = a;
+        }
+        const float scale = amax > 0.0f ? (amax / 448.0f) : 1.0f;
+        const float inv = 1.0f / scale;
+        sdst[r] = scale;
+        for (int64_t c = 0; c < cols; ++c) {
+          const float v = load_elem(t.data, t.dtype, off + static_cast<size_t>(c)) * inv;
+          const uint8_t sign = (v < 0.0f) ? 0x80u : 0x00u;
+          const float av = std::fabs(v);
+          const float* it = std::lower_bound(e4m3_vals, e4m3_vals + 127, av);
+          int idx = static_cast<int>(it - e4m3_vals);
+          if (idx >= 127) idx = 126;
+          else if (idx > 0 && (av - e4m3_vals[idx - 1]) < (e4m3_vals[idx] - av)) --idx;
+          qdst[off + static_cast<size_t>(c)] = sign | static_cast<uint8_t>(idx);
+        }
+      });
+      total_out_bytes += w.nbytes + sc.nbytes;
+      outputs.push_back(std::move(w));
+      outputs.push_back(std::move(sc));
+      ++q_count;
+      continue;
+    }
+
+    if (keep_non_moe || !should_quantize(t)) {
       OutTensor ot;
       ot.name = t.name;
       ot.dtype = t.dtype;

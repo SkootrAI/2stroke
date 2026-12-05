@@ -1,11 +1,13 @@
-// BF16 WMMA tiles of 16 x 16 x 16 with FP32 accumulation, in the operand forms of gfx12 and gfx11 (AMD RDNA4 and RDNA3
-// ISA guides; the layouts are checked by the tests of the dense kernels on both). Include from .hip files only.
+// BF16 WMMA/MMA tiles of 16 x 16 x 16 with FP32 accumulation, for AMD gfx11/gfx12 and NVIDIA sm_80+.
+// Include from .hip files only.
 //
 //   D (16 x 16, FP32) = A (16 x 16, BF16) * B (16 x 16, BF16) + C
-//   gfx12: 8 values a lane. Lane l holds row (A) or column (B) l % 16, inner values 8 (l / 16) .. + 7. The 8 results of
-//          lane l are D[8 (l / 16) + e][l % 16].
-//   gfx11: 16 values a lane. Lane l holds row / column l % 16, all 16 inner values (lanes 16..31 repeat lanes 0..15).
-//          The 8 results of lane l are D[2 e + l / 16][l % 16].
+//   gfx12: 8 values a lane. Lane l holds row (A) or column (B) l % 16, inner values 8 (l / 16) .. + 7.
+//          Result D[8 (l / 16) + e][l % 16].
+//   gfx11: 16 values a lane. Lane l holds row / column l % 16, all 16 inner values (lanes 16..31 repeat 0..15).
+//          Result D[2 e + l / 16][l % 16].
+//   CUDA sm_80+: two mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 instructions.
+//          Result D[(l >> 2) + ((e & 2) ? 8 : 0)][((e & 4) ? 8 : 0) + 2 * (l & 3) + (e & 1)].
 #pragma once
 
 #include <cstdint>
@@ -21,23 +23,31 @@
 #else
 #error "the WMMA blocks exist for gfx11 and gfx12 only"
 #endif
+#elif defined(__CUDA_ARCH__)
+#if __CUDA_ARCH__ >= 800
+#define TS_TILE_CUDA_MMA 1
+#else
+#error "CUDA BF16 MMA requires sm_80 or newer (Ampere, Ada, Hopper, Blackwell)"
+#endif
 #endif
 
 namespace ts {
 namespace blocks {
 namespace tile {
 
-typedef short short8 __attribute__((ext_vector_type(8)));
-typedef short short16 __attribute__((ext_vector_type(16)));
-typedef float float8 __attribute__((ext_vector_type(8)));
+using short8 = ts_short8;
+using short16 = ts_short16;
+using float8 = ts_float8;
 
 #if defined(TS_TILE_GFX12)
 
 using Operand = short8;
-// `row` points at the first inner value of this tile step, for the row (A) or column (B) lane % 16.
 TS_DEVICE Operand load(const uint16_t* row, int lane) { return *reinterpret_cast<const short8*>(row + (lane >> 4) * 8); }
+TS_DEVICE Operand load_a(const uint16_t* base, int stride, int lane) { return load(base + (lane & 15) * stride, lane); }
+TS_DEVICE Operand load_b(const uint16_t* base, int stride, int lane) { return load(base + (lane & 15) * stride, lane); }
 TS_DEVICE float8 mul_add(Operand a, Operand b, float8 c) { return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c); }
 TS_DEVICE int result_row(int lane, int e) { return 8 * (lane >> 4) + e; }
+TS_DEVICE int result_col(int lane, int) { return lane & 15; }
 
 #elif defined(TS_TILE_GFX11)
 
@@ -46,15 +56,60 @@ TS_DEVICE Operand load(const uint16_t* row, int) {
   const short8 lo = *reinterpret_cast<const short8*>(row), hi = *reinterpret_cast<const short8*>(row + 8);
   return __builtin_shufflevector(lo, hi, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
 }
+TS_DEVICE Operand load_a(const uint16_t* base, int stride, int lane) { return load(base + (lane & 15) * stride, lane); }
+TS_DEVICE Operand load_b(const uint16_t* base, int stride, int lane) { return load(base + (lane & 15) * stride, lane); }
 TS_DEVICE float8 mul_add(Operand a, Operand b, float8 c) { return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c); }
 TS_DEVICE int result_row(int lane, int e) { return 2 * e + (lane >> 4); }
+TS_DEVICE int result_col(int lane, int) { return lane & 15; }
 
-#else  // the host pass only parses kernel bodies
+#elif defined(TS_TILE_CUDA_MMA)
+
+struct Operand {
+  uint32_t u[4];
+};
+TS_DEVICE Operand load_a(const uint16_t* base, int stride, int lane) {
+  const int g = lane >> 2, t = lane & 3;
+  Operand o;
+  o.u[0] = *reinterpret_cast<const uint32_t*>(base + g * stride + 2 * t);
+  o.u[1] = *reinterpret_cast<const uint32_t*>(base + (g + 8) * stride + 2 * t);
+  o.u[2] = *reinterpret_cast<const uint32_t*>(base + g * stride + 2 * t + 8);
+  o.u[3] = *reinterpret_cast<const uint32_t*>(base + (g + 8) * stride + 2 * t + 8);
+  return o;
+}
+TS_DEVICE Operand load_b(const uint16_t* base, int stride, int lane) {
+  const int g = lane >> 2, t = lane & 3;
+  Operand o;
+  o.u[0] = *reinterpret_cast<const uint32_t*>(base + g * stride + 2 * t);
+  o.u[1] = *reinterpret_cast<const uint32_t*>(base + g * stride + 2 * t + 8);
+  o.u[2] = *reinterpret_cast<const uint32_t*>(base + (g + 8) * stride + 2 * t);
+  o.u[3] = *reinterpret_cast<const uint32_t*>(base + (g + 8) * stride + 2 * t + 8);
+  return o;
+}
+TS_DEVICE float8 mul_add(Operand a, Operand b, float8 c) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+      : "r"(a.u[0]), "r"(a.u[1]), "r"(a.u[2]), "r"(a.u[3]), "r"(b.u[0]), "r"(b.u[1]));
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+      : "+f"(c[4]), "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
+      : "r"(a.u[0]), "r"(a.u[1]), "r"(a.u[2]), "r"(a.u[3]), "r"(b.u[2]), "r"(b.u[3]));
+  return c;
+}
+TS_DEVICE int result_row(int lane, int e) { return (lane >> 2) + ((e & 2) ? 8 : 0); }
+TS_DEVICE int result_col(int lane, int e) { return ((e & 4) ? 8 : 0) + 2 * (lane & 3) + (e & 1); }
+
+#else  // host pass only parses kernel bodies
 
 using Operand = short8;
 TS_DEVICE Operand load(const uint16_t*, int) { return Operand{}; }
+TS_DEVICE Operand load_a(const uint16_t*, int, int) { return Operand{}; }
+TS_DEVICE Operand load_b(const uint16_t*, int, int) { return Operand{}; }
 TS_DEVICE float8 mul_add(Operand, Operand, float8 c) { return c; }
 TS_DEVICE int result_row(int, int e) { return e; }
+TS_DEVICE int result_col(int lane, int) { return lane & 15; }
 
 #endif
 

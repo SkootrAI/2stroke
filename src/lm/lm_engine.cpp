@@ -1,5 +1,7 @@
 #include "lm/lm_engine.h"
 
+#include "blocks/nvfp4.h"
+
 #include <map>
 #include <mutex>
 #include <string>
@@ -74,6 +76,9 @@ Result<sched::SchedulerOptions> lm_scheduler_options(const StepCore& core, const
   so.info.supports_images = core.model().forward->supports_images();
   if (so.info.max_context <= 0 || so.info.max_context > core.options().max_context) so.info.max_context = core.options().max_context;
   so.spec_tokens = std::max(0, std::min(so.spec_tokens, core.max_draft()));
+  so.spec_batch_tokens =
+      so.spec_batch_tokens >= 0 ? std::min(so.spec_batch_tokens, core.max_draft()) : so.spec_tokens;
+  so.spec_max_batch = std::max(1, std::min(so.spec_max_batch, core.spec_max_batch()));
   so.kv_format = core.kv().layout().format;  // part of the prefix-cache key
   if (so.info.end_of_turn < 0 && !so.info.reply.end_of_turn.empty() && so.info.reply.end_of_turn[0] < so.info.vocab_size)
     so.info.end_of_turn = so.info.reply.end_of_turn[0];
@@ -93,6 +98,7 @@ Result<std::unique_ptr<engine::Engine>> create_lm_engine(backend::Device& device
   TS_ASSIGN_OR_RETURN(sched::SchedulerOptions so, lm_scheduler_options(*core, options));
   if (options.warm_graphs_up_to > 0) {
     Timer t;
+    blocks::nvfp4_warm_cublaslt();
     TS_RETURN_IF_ERROR(core->warm_graphs(options.warm_graphs_up_to).with_context("warming decode graphs"));
     TS_LOG_INFO("lm: %zu decode graphs warm in %.1f s", core->graphs(), t.elapsed_s());
   }

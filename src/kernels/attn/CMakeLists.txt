@@ -1,3 +1,4 @@
+twostroke_mark_cuda_hip()
 # Attention kernels: decode and prefill attention with the k / v convs, norms, clips, the
 # relative bias, sinks and the output gate, over the paged KV cache of model/layout.h.
 # Included from the top-level CMakeLists.txt after src/kernels/dense.
@@ -6,9 +7,15 @@
 add_library(twostroke_attn_host STATIC attn_ref.cpp)
 target_link_libraries(twostroke_attn_host PUBLIC twostroke_core twostroke_dense_host)
 
-if(TWOSTROKE_ENABLE_HIP)
+if(TWOSTROKE_ENABLE_GPU)
   add_library(twostroke_attn STATIC attn.hip attn_decode.hip attn_prefill.hip attn_testing.hip)
-  target_link_libraries(twostroke_attn PUBLIC twostroke_attn_host twostroke_backend hip::device)
+  target_link_libraries(twostroke_attn PUBLIC twostroke_attn_host twostroke_backend ${TWOSTROKE_GPU_DEVICE_LIB})
+elseif(TWOSTROKE_ENABLE_METAL)
+  add_library(twostroke_attn STATIC metal_attn.cpp)
+  target_link_libraries(twostroke_attn PUBLIC twostroke_attn_host twostroke_backend)
+endif()
+
+if(TWOSTROKE_ENABLE_GPU)
 
   add_executable(twostroke_tests_attn_gpu
     ${PROJECT_SOURCE_DIR}/tests/test_main.cpp

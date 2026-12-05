@@ -1,66 +1,90 @@
 # 2stroke
 
-2stroke is Skootr's native C++17 GPU inference engine for LLMs and VLMs (zero Python). It provides a single CLI (`2stroke`) with an interactive menu, built-in terminal and browser chat, automatic `.2sw` model packing, and an OpenAI-compatible HTTP API (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, `/metrics`). It works directly with standard OpenAI clients or behind gateways such as LiteLLM.
+2stroke is Skootr's C++17 LLM inference engine with native backends for **AMD ROCm (HIP)**, **Apple Silicon (Metal)**, and **NVIDIA CUDA**. It serves one model on one GPU through an OpenAI-compatible HTTP API and built-in browser chat UI.
 
 2stroke is open source under the Apache License 2.0.
 
-## Supported hardware and models
-
-- **GPUs:** Currently supports AMD ROCm/HIP on Linux (tested on AMD Radeon AI PRO R9700 `gfx1201` 32 GB and AMD Strix Halo iGPU `gfx1151` unified memory). NVIDIA CUDA and Apple Metal backends are planned.
-- **Models:** Inkling 2 Mini (text, vision, MTP), SenseNova-Loop-9B (text, vision, MTP), Qwen3.8-27B (text, vision, MTP), Qwen3-8B, Qwen3-0.6B, and Gemma 4 31B IT (text, vision, video).
-- **Model loading:** Every model runs from a self-contained, checksummed `.2sw` weight file. Pass a premix `.2sw` from [huggingface.co/SkootrAI](https://huggingface.co/SkootrAI), a Hugging Face repo/URL, or a local Hugging Face folder - 2stroke automatically packs and verifies non-`.2sw` sources on first load.
-- **KV cache formats:** `fp16` (default), `fp16+int8`, `int8-pair`, `int4`, `nvfp4`, and `turbo4` (4-bit Walsh-Hadamard compressed KV, 3.46x smaller than FP16).
-
-## Performance
-
-Peak single-user throughput measured via `2stroke serve` (`temperature = 0`). Full per-prompt, concurrency, and stability soak tables: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
-
-| Model | R9700 Prefill | R9700 Decode | Strix Halo Prefill | Strix Halo Decode |
-|---|---:|---:|---:|---:|
-| **Inkling 2 Mini** (premix) | **4,046 tok/s** | **145.4 tok/s**\* | **1,624 tok/s** | **54.8 tok/s**\* |
-| **Qwen3-8B** (NVFP4) | **6,788 tok/s** | **93.7 tok/s** | **2,542 tok/s** | **39.6 tok/s** |
-| **SenseNova-Loop-9B** (premix) | **1,894 tok/s** | **52.3 tok/s**\* | **889 tok/s** | **24.5 tok/s**\* |
-| **Qwen3.8-27B** (NVFP4) | **1,237 tok/s** | **51.5 tok/s**\* | **474 tok/s** | **23.7 tok/s**\* |
-
-*\*Peak decode with bundled MTP speculative decoding (`--spec`). Plain decode (MTP off): Inkling 2 Mini `108.7` / `44.0 tok/s`, SenseNova-Loop-9B `46.8` / `21.1 tok/s`, Qwen3.8-27B `32.3` / `13.0 tok/s`.*
-
-## Features
-
-- **Unified CLI & quick chat:** Run `2stroke` for an interactive menu (serve, terminal chat, pull from Hugging Face, import local folders, manage models), or use direct subcommands (`serve`, `chat`, `pull`, `catalog`, `pack`, `models`). `2stroke serve` also hosts a lightweight browser chat UI at `http://127.0.0.1:8080/` (disable with `--no-ui`).
-- **OpenAI-compatible API:** Streaming and non-streaming `/v1/chat/completions` and `/v1/completions`, tool calls, JSON Schema constrained decoding, vision inputs (PNG/JPEG), and reasoning effort/budget controls.
-- **Serving engine:** Continuous batching (up to 64 active sequences), chunked prefill, FlashAttention-2 long-context prefill, and tenant-scoped prefix caching.
-- **Memory & speed:** 4-bit and `turbo4` KV cache quantization, native MTP and external drafter speculative decoding, and GPU graph capture.
-- **Private by default:** No per-request logs and no prompt or completion text written to disk unless `--debug-log=content` is explicitly enabled.
-
 ## Quick start
 
-One-line install (builds and installs `2stroke` to `~/.local/bin`):
+Install `2stroke` (auto-detects ROCm, Metal, or CUDA and builds from source):
 
 ```bash
 curl -fsSL https://skootr.ai/2stroke.sh | bash
-2stroke
 ```
 
-Or build from source manually:
+Then run `2stroke` for the interactive menu, or pull and serve a model directly:
 
 ```bash
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_CXX_COMPILER=/usr/lib/llvm-21/bin/clang++ \
-      -DCMAKE_HIP_COMPILER=/usr/lib/llvm-21/bin/clang++
-ninja -C build 2stroke
-cmake --install build --prefix ~/.local
-
 2stroke
+# Or from the command line:
+2stroke pull SkootrAI/Qwen4-35B-A3B-premix
+2stroke serve Qwen4-35B-A3B-premix --port=8080
 ```
 
-Or run directly from the command line:
+## Supported hardware and models
 
-```bash
-2stroke serve /path/to/model --device=0 --port=8080
-2stroke chat  /path/to/model --device=0
-```
+| | |
+|---|---|
+| Backends & GPUs | **AMD ROCm** (HIP-capable Radeon GPUs; tested on Radeon AI PRO R9700 `gfx1201` and Strix Halo `gfx1151`), **Apple Silicon** (Metal; tested on M1 Ultra), **NVIDIA CUDA** (Blackwell `sm_120` and CUDA 12/13+ GPUs; tested on RTX PRO 6000 and RTX PRO 5000) |
+| Software | Linux (ROCm HIP or CUDA 12/13+) or macOS (Apple Silicon / Xcode CLT); CMake, Ninja, ICU, libpng, libjpeg |
+| Skootr Premixes (`.2sw`) | [Qwen4-35B-A3B-premix](https://huggingface.co/SkootrAI/Qwen4-35B-A3B-premix), [Inkling-2-Mini-premix](https://huggingface.co/SkootrAI/Inkling-2-Mini-premix), [SenseNova-Loop-9B-premix](https://huggingface.co/SkootrAI/SenseNova-Loop-9B-premix) |
+| Other supported models | Qwen3.8-27B, Qwen3 (8B, 0.6B), Gemma 4. See [docs/MODELS.md](docs/MODELS.md) |
+| KV cache codecs | `turbo4` (4-bit TurboQuant), `fp16`, `int4`, `nvfp4`, `fp16+int8`, `int8-pair`, `fp16+int4s`, `fp16+nvfp4s` |
 
-See [docs/QUICKSTART.md](docs/QUICKSTART.md) for prerequisites and examples, [docs/SERVING.md](docs/SERVING.md) for CLI flags and API details, and [CHANGELOG.md](CHANGELOG.md) for release notes and known issues.
+## Performance
+
+Measured through `2stroke serve` (`/v1/chat/completions`, `temperature = 0`, `turbo4` 4-bit KV cache). Hardware rows are ordered alphabetically (AMD, Apple, NVIDIA). Full tables (including Qwen3-8B and Qwen3-0.6B) live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+### [Qwen4-35B-A3B-premix](https://huggingface.co/SkootrAI/Qwen4-35B-A3B-premix) (Skootr Premix)
+
+| Hardware | `pp512` Prefill | `pp2048` Prefill | Plain Decode (MTP off) | Speculative Decode (`--spec`) |
+|---|---:|---:|---:|---:|
+| **AMD Radeon AI PRO R9700** (`gfx1201`, 32 GB) | `2,644 tok/s` | `3,351 tok/s` | `79.1 tok/s` | `117.0 tok/s` |
+| **AMD Strix Halo iGPU** (`gfx1151`, unified) | `1,307 tok/s` | `1,785 tok/s` | `46.5 tok/s` | `56.6 tok/s` |
+| **Apple M1 Ultra** (Metal, 64 GB unified) | `740 tok/s` | `1,020 tok/s` | `59.1 tok/s` | `83.5 tok/s` |
+| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 96 GB) | `12,489 tok/s` | `20,230 tok/s` | `234.7 tok/s` | `307.5 tok/s` |
+
+### [Inkling-2-Mini-premix](https://huggingface.co/SkootrAI/Inkling-2-Mini-premix) (Skootr Premix)
+
+| Hardware | `pp512` Prefill | `pp2048` Prefill | Plain Decode (MTP off) | Speculative Decode (`--spec`) |
+|---|---:|---:|---:|---:|
+| **AMD Radeon AI PRO R9700** (`gfx1201`, 32 GB) | `3,319 tok/s` | `4,046 tok/s` | `108.7 tok/s` | `145.4 tok/s` |
+| **AMD Strix Halo iGPU** (`gfx1151`, unified) | `1,349 tok/s` | `1,624 tok/s` | `44.0 tok/s` | `54.8 tok/s` |
+| **Apple M1 Ultra** (Metal, 64 GB unified) | `601 tok/s` | `628 tok/s` | `43.1 tok/s` | `46.2 tok/s` |
+| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 96 GB) | `7,162 tok/s` | `9,414 tok/s` | `-` | `160.1-172.0 tok/s` |
+
+### Qwen3.8-27B NVFP4
+
+| Hardware | `pp512` Prefill | `pp2048` Prefill | Plain Decode (MTP off) | Speculative Decode (`--spec`) |
+|---|---:|---:|---:|---:|
+| **AMD Radeon AI PRO R9700** (`gfx1201`, 32 GB) | `1,436 tok/s` | `1,424 tok/s` | `33.9 tok/s` | `-` |
+| **AMD Strix Halo iGPU** (`gfx1151`, unified) | `544 tok/s` | `525 tok/s` | `13.4 tok/s` | `-` |
+| **Apple M1 Ultra** (Metal, 64 GB unified) | `153 tok/s` | `159 tok/s` | `17.9 tok/s` | `-` |
+| **NVIDIA RTX PRO 5000 Blackwell** (`sm_120`, 48 GB) | `7,759 tok/s` | `10,044 tok/s` | `-` | `105-124 tok/s` |
+| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 96 GB) | `6,299 tok/s` | `11,635 tok/s` | `65.2 tok/s` | `-` |
+
+### [SenseNova-Loop-9B-premix](https://huggingface.co/SkootrAI/SenseNova-Loop-9B-premix) (Skootr Premix)
+
+| Hardware | `pp512` Prefill | `pp2048` Prefill | Plain Decode (MTP off) | Speculative Decode (`--spec`) |
+|---|---:|---:|---:|---:|
+| **AMD Radeon AI PRO R9700** (`gfx1201`, 32 GB) | `1,894 tok/s` | `1,845 tok/s` | `43.1-46.8 tok/s` | `46.4-52.3 tok/s` |
+| **AMD Strix Halo iGPU** (`gfx1151`, unified) | `889 tok/s` | `861 tok/s` | `19.4-21.1 tok/s` | `20.8-24.5 tok/s` |
+
+## Features
+
+- **OpenAI-compatible API & built-in UI:** `POST /v1/chat/completions`, `POST /v1/completions` (streaming and non-streaming), `GET /v1/models`, `GET /health`, `GET /metrics`, plus a browser chat UI on `/`.
+- **Continuous batching & KV reservation:** Up to 64 concurrent requests (16 by default) with chunked prefill, per-tenant prefix caching, and upfront KV block reservation.
+- **Vision & video inputs:** `image_url` (`data:` PNG/JPEG) and multi-frame video inputs encoded directly on GPU across ROCm, Metal, and CUDA.
+- **Reasoning, tools & structured output:** Reasoning channels (`reasoning_content`), streaming tool calls, and token-by-token `json_object` / `json_schema` enforcement.
+- **Native MTP speculative decoding:** Lossless speculative decoding (`--spec` / `--spec-tokens=auto|1..8`) using bundled or native MTP heads.
+- **Automatic memory placement:** Automatic GPU/RAM/disk placement for large Per-Layer Embedding (PLE) tables and compressed 4-bit `turbo4` KV cache.
+
+## Documentation
+
+- [docs/QUICKSTART.md](docs/QUICKSTART.md): installing, building from source, pulling models, and serving behind LiteLLM
+- [docs/MODELS.md](docs/MODELS.md): supported model families, `.2sw` premixes, and quantization formats
+- [docs/SERVING.md](docs/SERVING.md): complete server flag reference (defaults and valid options), scheduler, and API controls
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md): full cross-vendor benchmark tables and methodology
 
 ## License
 

@@ -327,7 +327,12 @@ Status HttpServer::start() {
   if (gai != 0) return invalid_argument("cannot resolve %s: %s", options_.host.c_str(), gai_strerror(gai));
   Status last = io_error("no usable address for %s", options_.host.c_str());
   for (addrinfo* ai = res; ai; ai = ai->ai_next) {
+#if defined(__APPLE__)
+    const int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    if (fd >= 0) ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+#else
     const int fd = ::socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
+#endif
     if (fd < 0) {
       last = io_error("socket: %s", std::strerror(errno));
       continue;
@@ -352,11 +357,23 @@ Status HttpServer::start() {
     if (addr.ss_family == AF_INET) port_ = ntohs(reinterpret_cast<sockaddr_in*>(&addr)->sin_port);
     else if (addr.ss_family == AF_INET6) port_ = ntohs(reinterpret_cast<sockaddr_in6*>(&addr)->sin6_port);
   }
+#if defined(__APPLE__)
+  if (::pipe(wake_pipe_) != 0) {
+    ::close(listen_fd_);
+    listen_fd_ = -1;
+    return io_error("pipe: %s", std::strerror(errno));
+  }
+  ::fcntl(wake_pipe_[0], F_SETFD, FD_CLOEXEC);
+  ::fcntl(wake_pipe_[1], F_SETFD, FD_CLOEXEC);
+  set_nonblocking(wake_pipe_[0]);
+  set_nonblocking(wake_pipe_[1]);
+#else
   if (::pipe2(wake_pipe_, O_CLOEXEC | O_NONBLOCK) != 0) {
     ::close(listen_fd_);
     listen_fd_ = -1;
     return io_error("pipe: %s", std::strerror(errno));
   }
+#endif
   accept_thread_ = std::thread([this] { accept_loop(); });
   TS_LOG_INFO("http: listening on %s:%d", options_.host.c_str(), port_);
   return Status::ok();
@@ -392,7 +409,16 @@ void HttpServer::accept_loop() {
     if (p[1].revents) return;
     if (!(p[0].revents & POLLIN)) continue;
     for (;;) {
+#if defined(__APPLE__)
+      const int fd = ::accept(listen_fd_, nullptr, nullptr);
+      if (fd >= 0) {
+        ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+        const int fl = ::fcntl(fd, F_GETFL, 0);
+        if (fl >= 0) ::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+      }
+#else
       const int fd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+#endif
       if (fd < 0) {
         if (errno == EINTR) continue;
         if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) {

@@ -34,8 +34,8 @@ TS_DEVICE void select_top8(const float* bias, int32_t* topk_expert, float* topk_
     if (!(key[i] == key[i])) key[i] = -INFINITY;  // NaN never wins (and keeps the ranks a strict order)
     kbuf[e] = key[i];
   }
-  __builtin_amdgcn_wave_barrier();
-  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+  ts_wave_barrier();
+  ts_fence_wave_release();
   int rank[4] = {0, 0, 0, 0};
 #pragma unroll 2
   for (int j4 = 0; j4 < model::kExperts; j4 += 4) {
@@ -54,7 +54,7 @@ TS_DEVICE void select_top8(const float* bias, int32_t* topk_expert, float* topk_
   // Ascending position of each selected expert = selected experts with a lower index.
   uint32_t m[4];
 #pragma unroll
-  for (int i = 0; i < 4; ++i) m[i] = static_cast<uint32_t>(__ballot(rank[i] < model::kTopK));
+  for (int i = 0; i < 4; ++i) m[i] = ts_ballot(rank[i] < model::kTopK);
   const uint32_t below = (1u << lane) - 1u;
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
@@ -64,13 +64,13 @@ TS_DEVICE void select_top8(const float* bias, int32_t* topk_expert, float* topk_
     sbuf[pos] = s[i];
     topk_expert[t * model::kTopK + pos] = lane + 32 * i;
   }
-  __builtin_amdgcn_wave_barrier();
-  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+  ts_wave_barrier();
+  ts_fence_wave_release();
   float sum = 0.0f;
 #pragma unroll
   for (int j = 0; j < model::kTopK; ++j) sum += sbuf[j];
   if (lane < model::kTopK) topk_weight[t * model::kTopK + lane] = model::kRouteScale * (sbuf[lane] / (sum + model::kRouteNormEps));
-  __builtin_amdgcn_wave_barrier();  // kbuf / sbuf may be reused by the wave's next token
+  ts_wave_barrier();  // kbuf / sbuf may be reused by the wave's next token
 }
 
 }  // namespace dev

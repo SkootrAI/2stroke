@@ -34,15 +34,15 @@ constexpr int kLd = 3072;        // packed QKV row
 constexpr int kKs = kHD + 8;     // LDS row strides (144 bytes)
 constexpr int kVs = kKT + 8;
 
-TS_DEVICE _Float16 to_half_sat(uint16_t b) {
+TS_DEVICE ts_f16 to_half_sat(uint16_t b) {
   float f = bf16_to_f32(b);
   f = fminf(fmaxf(f, -65504.0f), 65504.0f);
-  return static_cast<_Float16>(f);
+  return static_cast<ts_f16>(f);
 }
 
 TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) attention_kernel(const uint16_t* qkv, int L, uint16_t* out) {
   __shared__ __attribute__((aligned(16))) uint16_t ks[kKT * kKs];   // K tile [key][dim], bf16
-  __shared__ __attribute__((aligned(16))) _Float16 vt[kHD * kVs];   // V tile transposed [dim][key], fp16
+  __shared__ __attribute__((aligned(16))) ts_f16 vt[kHD * kVs];   // V tile transposed [dim][key], fp16
   const int t = static_cast<int>(ts_thread_x());
   const int lane = t & 31, warp = t >> 5;
   const int head = static_cast<int>(ts_block_y());
@@ -51,14 +51,14 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) attention_kernel(const uint16_t* qkv, 
   const int hi = lane >> 4;
 
   // Q^T as the B operand, 4 chunks of 16 dims.
-#if defined(TS_WMMA_GFX12)
+#if defined(TS_WMMA_GFX12) || defined(TS_WMMA_CUDA)
   short8_t qb[4];
 #pragma unroll
   for (int c = 0; c < 4; ++c) {
     qb[c] = short8_t{0, 0, 0, 0, 0, 0, 0, 0};
     if (qi < L) qb[c] = *reinterpret_cast<const short8_t*>(qkv + static_cast<size_t>(qi) * kLd + head * kHD + c * 16 + hi * 8);
   }
-#else
+#elif defined(TS_WMMA_GFX11)
   short16_t qb[4];
 #pragma unroll
   for (int c = 0; c < 4; ++c) {
@@ -107,9 +107,13 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) attention_kernel(const uint16_t* qkv, 
       s[j] = float8_t{0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
       for (int c = 0; c < 4; ++c) {
-#if defined(TS_WMMA_GFX12)
+#if defined(TS_WMMA_GFX12) || defined(TS_WMMA_CUDA)
         const short8_t a = *reinterpret_cast<const short8_t*>(&ks[(j * 16 + (lane & 15)) * kKs + c * 16 + hi * 8]);
+#if defined(TS_WMMA_CUDA)
+        s[j] = ts_wmma_bf16_16x16x16(a, qb[c], s[j]);
+#else
         s[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, qb[c], s[j]);
+#endif
 #elif defined(TS_WMMA_GFX11)
         const uint16_t* src = &ks[(j * 16 + (lane & 15)) * kKs + c * 16];
         const short8_t lo = *reinterpret_cast<const short8_t*>(src), hh = *reinterpret_cast<const short8_t*>(src + 8);
@@ -125,7 +129,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) attention_kernel(const uint16_t* qkv, 
     for (int j = 0; j < 4; ++j)
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
-#if defined(TS_WMMA_GFX12)
+#if defined(TS_WMMA_GFX12) || defined(TS_WMMA_CUDA)
         const int key = k0 + 16 * j + 8 * hi + e;
 #else
         const int key = k0 + 16 * j + 2 * e + hi;
@@ -156,19 +160,23 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) attention_kernel(const uint16_t* qkv, 
     // O^T += V^T P^T.
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-#if defined(TS_WMMA_GFX12)
+#if defined(TS_WMMA_GFX12) || defined(TS_WMMA_CUDA)
       half8_t pb;
 #pragma unroll
-      for (int e = 0; e < 8; ++e) pb[e] = static_cast<_Float16>(s[j][e]);
+      for (int e = 0; e < 8; ++e) pb[e] = static_cast<ts_f16>(s[j][e]);
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         const half8_t a = *reinterpret_cast<const half8_t*>(&vt[(i * 16 + (lane & 15)) * kVs + j * 16 + hi * 8]);
+#if defined(TS_WMMA_CUDA)
+        o[i] = ts_wmma_f16_16x16x16(a, pb, o[i]);
+#else
         o[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, pb, o[i]);
+#endif
       }
 #elif defined(TS_WMMA_GFX11)
       half8_t own;
 #pragma unroll
-      for (int e = 0; e < 8; ++e) own[e] = static_cast<_Float16>(s[j][e]);
+      for (int e = 0; e < 8; ++e) own[e] = static_cast<ts_f16>(s[j][e]);
       const u32x4_t ow = __builtin_bit_cast(u32x4_t, own);
       const u32x4_t pw = u32x4_t{ts_shfl_xor(ow.x, 16), ts_shfl_xor(ow.y, 16), ts_shfl_xor(ow.z, 16), ts_shfl_xor(ow.w, 16)};
       const half8_t other = __builtin_bit_cast(half8_t, pw);
@@ -177,7 +185,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) attention_kernel(const uint16_t* qkv, 
       const half16_t pb = __builtin_shufflevector(ev, od, 0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15);
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
-        const _Float16* src = &vt[(i * 16 + (lane & 15)) * kVs + j * 16];
+        const ts_f16* src = &vt[(i * 16 + (lane & 15)) * kVs + j * 16];
         const half8_t lo = *reinterpret_cast<const half8_t*>(src), hh = *reinterpret_cast<const half8_t*>(src + 8);
         const half16_t a = __builtin_shufflevector(lo, hh, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
         o[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, pb, o[i]);
@@ -194,7 +202,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) attention_kernel(const uint16_t* qkv, 
   for (int i = 0; i < 4; ++i)
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
-#if defined(TS_WMMA_GFX12)
+#if defined(TS_WMMA_GFX12) || defined(TS_WMMA_CUDA)
       const int d = i * 16 + 8 * hi + e;
 #else
       const int d = i * 16 + 2 * e + hi;

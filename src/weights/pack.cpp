@@ -300,8 +300,10 @@ Status write_head(const TempFile& tmp, PackLayout* l, uint32_t layout, const std
   TS_RETURN_IF_ERROR(pwrite_all(tmp.fd(), l->sections.data(), l->sections.size() * sizeof(Sw2Section), kHeaderRegion));
   TS_RETURN_IF_ERROR(pwrite_all(tmp.fd(), head.data(), head.size(), 0));
   if (::fsync(tmp.fd()) != 0) return io_error("%s: fsync: %s", shown(tmp.path(), 400).c_str(), std::strerror(errno));
+#if !defined(__APPLE__)
   // Read it back from the disk, not from what was just written (a hint: the kernel may keep pages).
   (void)::posix_fadvise(tmp.fd(), 0, 0, POSIX_FADV_DONTNEED);
+#endif
   return Status::ok();
 }
 
@@ -525,8 +527,13 @@ Status may_remove_weights(const HfFolder& folder) {
     if (::lstat(path.c_str(), &st) != 0) return io_error("%s: %s", s.name.c_str(), std::strerror(errno));
     if (!S_ISREG(st.st_mode)) return invalid_argument("%s is a link or not a regular file; nothing is removed", s.name.c_str());
     if (st.st_nlink != 1) return invalid_argument("%s has other hard links; nothing is removed", s.name.c_str());
+#if defined(__APPLE__)
+    const auto& mt = st.st_mtimespec;
+#else
+    const auto& mt = st.st_mtim;
+#endif
     if (static_cast<uint64_t>(st.st_dev) != s.dev || static_cast<uint64_t>(st.st_ino) != s.inode ||
-        static_cast<uint64_t>(st.st_size) != s.bytes || st.st_mtim.tv_sec != s.mtime_s || st.st_mtim.tv_nsec != s.mtime_ns)
+        static_cast<uint64_t>(st.st_size) != s.bytes || mt.tv_sec != s.mtime_s || mt.tv_nsec != s.mtime_ns)
       return invalid_argument("%s changed since it was packed; nothing is removed", s.name.c_str());
   }
   if (folder.sharded()) {

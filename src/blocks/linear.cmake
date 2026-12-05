@@ -40,7 +40,7 @@ add_dependencies(tests twostroke_check_blocks_nvfp4)
 add_test(NAME blocks_nvfp4_check COMMAND twostroke_check_blocks_nvfp4)
 set_tests_properties(blocks_nvfp4_check PROPERTIES LABELS host)
 
-if(TWOSTROKE_ENABLE_HIP)
+if(TWOSTROKE_ENABLE_GPU)
   # A copy of the decode kernel's header with one line added: the output policy may overwrite the size parameters with
   # constants. For the compiled copies of shapes, and for the fixed-size builds of the 2 % gate.
   file(READ ${PROJECT_SOURCE_DIR}/src/kernels/dense/gemv_device.h TS_GEMV_SRC)
@@ -58,16 +58,21 @@ if(TWOSTROKE_ENABLE_HIP)
     ${TS_BLOCKS_SRC}/embed.hip ${TS_BLOCKS_SRC}/norm.hip ${TS_BLOCKS_SRC}/gemm_bf16.hip ${TS_BLOCKS_SRC}/step_end.hip
     ${TS_BLOCKS_SRC}/decode_copies.hip ${TS_BLOCKS_SRC}/decode_copies_split.hip ${TS_BLOCKS_SRC}/fp8.hip ${TS_BLOCKS_SRC}/gdn.hip
     ${TS_BLOCKS_SRC}/qwen_vision.hip ${TS_BLOCKS_SRC}/gemma4_ops.hip ${TS_BLOCKS_SRC}/gemma4_vision.hip ${TS_BLOCKS_SRC}/mhc.hip
+    ${TS_BLOCKS_SRC}/qwen4_ops.hip
     ${TS_BLOCKS_SRC}/nvfp4_gemv.hip ${TS_BLOCKS_SRC}/nvfp4_gemv_copies.hip ${TS_BLOCKS_SRC}/nvfp4_gemm.hip ${TS_BLOCKS_SRC}/nvfp4_gemm_table.hip
     ${TS_BLOCKS_SRC}/linear.cpp ${TS_BLOCKS_SRC}/mlp.cpp ${TS_BLOCKS_SRC}/head.cpp)
   target_include_directories(twostroke_blocks_linear PRIVATE ${CMAKE_BINARY_DIR}/blocks_gen)
-  target_link_libraries(twostroke_blocks_linear PUBLIC twostroke_blocks_matrix twostroke_dense twostroke_backend twostroke_weights PRIVATE hip::device)
+  target_link_libraries(twostroke_blocks_linear PUBLIC twostroke_blocks_matrix twostroke_dense twostroke_backend twostroke_weights PRIVATE ${TWOSTROKE_GPU_DEVICE_LIB})
+  if(TWOSTROKE_ENABLE_CUDA AND TARGET CUDA::cublasLt)
+    target_link_libraries(twostroke_blocks_linear PRIVATE CUDA::cublasLt)
+    target_compile_definitions(twostroke_blocks_linear PRIVATE TS_HAVE_CUBLASLT=1)
+  endif()
 
   # The same kernels compiled for exact sizes: only for the 2 % gate and its tests, never linked into the engine.
   add_library(twostroke_blocks_linear_fixed STATIC ${TS_BLOCKS_TEST}/linear_fixed.hip ${TS_BLOCKS_TEST}/linear_fixed_gemv.hip
               ${TS_BLOCKS_TEST}/linear_fixed_nvfp4.hip ${TS_BLOCKS_TEST}/read_patterns.hip ${TS_BLOCKS_TEST}/linear_fixed_gemv_split.hip)
   target_include_directories(twostroke_blocks_linear_fixed PRIVATE ${CMAKE_BINARY_DIR}/blocks_gen)
-  target_link_libraries(twostroke_blocks_linear_fixed PUBLIC twostroke_blocks_linear PRIVATE hip::device)
+  target_link_libraries(twostroke_blocks_linear_fixed PUBLIC twostroke_blocks_linear PRIVATE ${TWOSTROKE_GPU_DEVICE_LIB})
   target_sources(twostroke_blocks_linear_fixed PRIVATE ${TS_BLOCKS_TEST}/nvfp4_waves.hip ${TS_BLOCKS_TEST}/nvfp4_table_fixed.hip)
 
   # The GPU part only runs kernels and writes records (tests/blocks/linear_rig.h); it is not a ctest. Run it under
@@ -83,9 +88,18 @@ if(TWOSTROKE_ENABLE_HIP)
   add_dependencies(tests twostroke_record_blocks_nvfp4)
 
   add_executable(twostroke_bench_matrix_rates ${TS_BLOCKS_TEST}/bench_matrix_rates.cpp ${TS_BLOCKS_TEST}/matrix_rates.hip)
-  target_link_libraries(twostroke_bench_matrix_rates PRIVATE twostroke_backend hip::device twostroke_digest)
+  target_link_libraries(twostroke_bench_matrix_rates PRIVATE twostroke_backend ${TWOSTROKE_GPU_DEVICE_LIB} twostroke_digest)
 
   # Timing and the 2 % gate (not a ctest): twostroke_bench_blocks_linear [mode], under tools/gpu-guard.sh.
   add_executable(twostroke_bench_blocks_linear ${TS_BLOCKS_TEST}/bench_linear.cpp)
   target_link_libraries(twostroke_bench_blocks_linear PRIVATE twostroke_blocks_linear twostroke_blocks_linear_fixed twostroke_digest)
+elseif(TWOSTROKE_ENABLE_METAL)
+  add_library(twostroke_blocks_linear STATIC
+    ${TS_BLOCKS_SRC}/metal/metal_basic.cpp
+    ${TS_BLOCKS_SRC}/metal/metal_linear.cpp
+    ${TS_BLOCKS_SRC}/metal/metal_qwen4.cpp
+    ${TS_BLOCKS_SRC}/linear.cpp
+    ${TS_BLOCKS_SRC}/mlp.cpp
+    ${TS_BLOCKS_SRC}/head.cpp)
+  target_link_libraries(twostroke_blocks_linear PUBLIC twostroke_blocks_matrix twostroke_backend twostroke_weights)
 endif()

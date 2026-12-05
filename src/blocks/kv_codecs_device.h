@@ -20,14 +20,15 @@ namespace ts {
 namespace blocks {
 
 #if !defined(TS_DEVICE_HIP) && !defined(TS_DEVICE_CUDA) && !defined(TS_EMU)  // kv.h has them there
+using ts_f16 = _Float16;
 typedef _Float16 blk_half8 __attribute__((vector_size(16)));
 typedef uint32_t blk_u32x4 __attribute__((vector_size(16)));
 #endif
 
 // One byte as FP16: exact.
-TS_BLK_HD _Float16 kv_i8_half(uint32_t word, int byte) {
+TS_BLK_HD ts_f16 kv_i8_half(uint32_t word, int byte) {
   const int shift = 24 - 8 * byte;
-  return static_cast<_Float16>(static_cast<int>(word << shift) >> 24);
+  return static_cast<ts_f16>(static_cast<int>(word << shift) >> 24);
 }
 // Eight bytes of a 16-byte load (half 0 or 1) as FP16.
 TS_BLK_HD blk_half8 kv_i8x8_half(blk_u32x4 w, int half) {

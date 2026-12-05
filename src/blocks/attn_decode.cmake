@@ -49,21 +49,21 @@ add_test(NAME attn_decode_records COMMAND ${TS_ATTN_TESTS}/test_attn_records.sh
          $<TARGET_FILE:twostroke_tests_attn_decode_emu> $<TARGET_FILE:twostroke_tests_attn_decode_check>)
 set_tests_properties(attn_decode_records PROPERTIES LABELS host)
 
-if(TWOSTROKE_ENABLE_HIP)
+if(TWOSTROKE_ENABLE_GPU)
   add_library(twostroke_blocks_attn STATIC ${PROJECT_SOURCE_DIR}/src/blocks/attn_decode.hip
               ${PROJECT_SOURCE_DIR}/src/blocks/attn_decode_copy_32x8x128.hip
               ${PROJECT_SOURCE_DIR}/src/blocks/attn_decode_copy_16x8x128.hip)
-  target_link_libraries(twostroke_blocks_attn PUBLIC twostroke_blocks_attn_host PRIVATE hip::device)
+  target_link_libraries(twostroke_blocks_attn PUBLIC twostroke_blocks_attn_host PRIVATE ${TWOSTROKE_GPU_DEVICE_LIB})
 
   # Builds for one exact shape: only for the 2 % speed gate, never linked into the engine.
   add_library(twostroke_attn_decode_fixed STATIC ${TS_ATTN_TESTS}/test_attn_fixed_32x8x128.hip
               ${TS_ATTN_TESTS}/test_attn_fixed_16x8x128.hip
               ${TS_ATTN_TESTS}/test_attn_four_chains.hip)
-  target_link_libraries(twostroke_attn_decode_fixed PUBLIC twostroke_blocks_attn PRIVATE hip::device)
+  target_link_libraries(twostroke_attn_decode_fixed PUBLIC twostroke_blocks_attn PRIVATE ${TWOSTROKE_GPU_DEVICE_LIB})
 
   # Writes records to $TWOSTROKE_ATTN_REC; twostroke_tests_attn_decode_check reads them without a device. Not a ctest.
   add_library(twostroke_attn_decode_kernels STATIC ${TS_ATTN_TESTS}/test_attn_kernels.hip)
-  target_link_libraries(twostroke_attn_decode_kernels PUBLIC twostroke_backend PRIVATE hip::device)
+  target_link_libraries(twostroke_attn_decode_kernels PUBLIC twostroke_backend PRIVATE ${TWOSTROKE_GPU_DEVICE_LIB})
   add_executable(twostroke_tests_attn_decode_gpu ${PROJECT_SOURCE_DIR}/tests/test_main.cpp
                  ${TS_ATTN_TESTS}/test_attn_gpu.cpp)
   target_compile_definitions(twostroke_tests_attn_decode_gpu PRIVATE TS_ATTN_RECORD=1)

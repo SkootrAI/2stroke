@@ -197,6 +197,7 @@ struct SchedulerOptions {
   // max_draft()), the largest number of decoding requests an iteration still speculates for (a static
   // rule), and whether requests that do not say (SamplingParams::speculative = -1) speculate.
   int spec_tokens = 0;
+  int spec_batch_tokens = -1;  // draft length when active batch >= 2 (-1 = same as spec_tokens, 0 = off for batch)
   int spec_max_batch = 1;
   bool spec_default = true;
   // Whether truncated sampling (temperature > 0 with 0 < top_k < vocab_size, top_p < 1 or min_p > 0)

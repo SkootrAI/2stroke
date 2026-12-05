@@ -45,6 +45,7 @@ const char* dense_mode_name(DenseMode m) {
     case DenseMode::kQ8: return "q8";
     case DenseMode::kBF16: return "bf16";
     case DenseMode::kF16: return "f16";
+    case DenseMode::kNvfp4: return "nvfp4";
   }
   return "?";
 }

@@ -115,7 +115,8 @@ namespace {
 
 class Binder {
  public:
-  Binder(const WeightFile& f, const void* base) : f_(f), base_(static_cast<const uint8_t*>(base)) {}
+  Binder(const WeightFile& f, const void* base, const std::unordered_map<std::string, float>* host_scalars)
+      : f_(f), base_(static_cast<const uint8_t*>(base)), host_scalars_(host_scalars) {}
 
   template <typename T>
   Status get(const std::string& name, DType dtype, Layout layout, std::vector<int64_t> shape, const T** out) {
@@ -137,6 +138,31 @@ class Binder {
     w->n = n;
     w->k = k;
     switch (f_.dense_mode()) {
+      case DenseMode::kNvfp4: {
+        if (f_.find(name + ".codes") != nullptr) {
+          w->type = WeightType::kNvfp4;
+          w->group = 16;
+          w->scales = nullptr;
+          const uint8_t* codes = nullptr;
+          TS_RETURN_IF_ERROR(get(name + ".codes", DType::kU8, Layout::kT16Nvfp4Codes, {n, k / 2}, &codes));
+          TS_RETURN_IF_ERROR(get(name + ".scales", DType::kU8, Layout::kT16Nvfp4Scales, {n, k / 16}, &w->nvfp4_scales));
+          const TensorInfo* gs_t = f_.find(name + ".gscale");
+          if (!gs_t || gs_t->dtype != DType::kF32 || gs_t->nbytes != sizeof(float))
+            return invalid_argument("nvfp4 dense tensor '%s.gscale' missing or invalid", name.c_str());
+          float gs = 1.0f;
+          auto it = host_scalars_ ? host_scalars_->find(name + ".gscale") : std::unordered_map<std::string, float>::const_iterator{};
+          if (host_scalars_ && it != host_scalars_->end()) {
+            gs = it->second;
+          } else {
+            std::memcpy(&gs, f_.data(*gs_t), sizeof(float));
+          }
+          w->nvfp4_gscale = gs;
+          w->data = codes;
+          return Status::ok();
+        }
+        // Fall through to Q8 for matrices kept in Q8 (e.g. lm_head).
+        [[fallthrough]];
+      }
       case DenseMode::kQ8: {
         const int group = static_cast<int>(f_.header().q8_group);
         w->type = WeightType::kQ8;
@@ -182,28 +208,31 @@ class Binder {
  private:
   const WeightFile& f_;
   const uint8_t* base_;
+  const std::unordered_map<std::string, float>* host_scalars_;
 };
 
 }  // namespace
 
 Status bind_model_weights(const ModelConfig& cfg, DenseMode dense_mode, uint32_t q8_group,
-                          const std::vector<TensorInfo>& tensors, const void* base, model::ModelWeights* out) {
+                          const std::vector<TensorInfo>& tensors, const void* base, model::ModelWeights* out,
+                          const std::unordered_map<std::string, float>* host_scalars) {
   WeightFile mem;
   FileHeader h{};
   h.model_id = kModelInkling2Mini;
   h.dense_mode = static_cast<uint32_t>(dense_mode);
   h.q8_group = q8_group;
   mem.open_memory(h, cfg, tensors, {}, "<device>");
-  return bind_model_weights(mem, base, out);
+  return bind_model_weights(mem, base, out, host_scalars);
 }
 
-Status bind_model_weights(const WeightFile& file, const void* base, model::ModelWeights* out) {
+Status bind_model_weights(const WeightFile& file, const void* base, model::ModelWeights* out,
+                          const std::unordered_map<std::string, float>* host_scalars) {
   if (!base) return invalid_argument("bind_model_weights: null base");
   if (reinterpret_cast<uintptr_t>(base) % kTensorAlign != 0)
     return invalid_argument("bind_model_weights: base is not %zu-byte aligned", kTensorAlign);
   if (file.header().model_id != kModelInkling2Mini) return invalid_argument("not an Inkling 2 Mini weight file");
   TS_RETURN_IF_ERROR(check_config(file.config()));
-  Binder b(file, base);
+  Binder b(file, base, host_scalars);
   model::ModelWeights w;
   constexpr int H = m::kHidden;
   TS_RETURN_IF_ERROR(b.get("embed", DType::kBF16, Layout::kPlain, {m::kVocabEmbed, H}, &w.embed));

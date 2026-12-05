@@ -36,8 +36,8 @@ namespace {
 constexpr int kThreads = 512;
 constexpr int kWaves = kThreads / 32;
 constexpr int kMaxHeadDim = 256;
-constexpr int kMaxRuntimeR = 6;  // decode_kernel (D <= 256); decode_d512_kernel handles R <= kMaxQueriesPerGroup (8)
-constexpr int kMaxOutFloats = kMaxRuntimeR * kMaxHeadDim;  // R d
+constexpr int kMaxRuntimeR = 4;  // decode_kernel (D <= 256); R > kMaxR splits across grid.y sub-groups of <=4 heads
+constexpr int kMaxOutFloats = 6 * kMaxHeadDim;  // 1536 -> 8 * 1536 = 12288 floats (48 KiB LDS)
 constexpr int kMergeFloats = 8 * kMaxOutFloats;            // LDS of the wave merge (48 KiB)
 constexpr int kPartHead = 4;                                      // a partial: max, sum, 2 pad, o[d]
 
@@ -137,9 +137,13 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) decode_kernel(Params p) {
   static_assert(sizeof(typename Codec::Code) == 2 && !Codec::kStats,
                 "a KV format with a group scale: reduce max |x| of k and v with the squares below, and store the scale");
 #endif
+#if defined(TS_DEVICE_CUDA)
+  extern __shared__ float wo_lds[];  // [slot][h][d]
+#else
   __shared__ __attribute__((aligned(16))) float wo_lds[kMergeLds];  // [slot][h][d]
+#endif
   __shared__ float wm_lds[kWaves][kMaxR], wl_lds[kWaves][kMaxR];
-  __shared__ __attribute__((aligned(16))) _Float16 q_lds[kMaxR][kMaxD];
+  __shared__ __attribute__((aligned(16))) ts_f16 q_lds[kMaxR][kMaxD];
 #if defined(TS_ATTN_KV)
   __shared__ __attribute__((aligned(16))) typename Codec::KeyCode knew[kMaxD];  // as stored
   __shared__ __attribute__((aligned(16))) typename Codec::ValueCode vnew[kMaxD];
@@ -152,9 +156,16 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) decode_kernel(Params p) {
   __shared__ float red[kMaxR + 2][kMaxD / 32];
   __shared__ int blk_id[kAttnMaxChunk / kKvBlockTokens];
 
-  const int R = S::R(p), D = S::D(p), G = S::G(p), chunk = S::chunk(p);
+  const int R_full = S::R(p), D = S::D(p), G = S::G(p), chunk = S::chunk(p);
+  const int r_sub_groups = (R_full + kMaxR - 1) / kMaxR;
   const int log2d = D == 256 ? 8 : 7;
-  const int b = static_cast<int>(blockIdx.x), g = static_cast<int>(blockIdx.y), s = static_cast<int>(blockIdx.z);
+  const int b = static_cast<int>(blockIdx.x);
+  const int gy = static_cast<int>(blockIdx.y);
+  const int g = gy / r_sub_groups;
+  const int r_sub = gy % r_sub_groups;
+  const int h_off = r_sub * kMaxR;
+  const int R = min(kMaxR, R_full - h_off);
+  const int s = static_cast<int>(blockIdx.z);
   const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, wave = tid >> 5;
 
   const int seq = p.row_seq[b];
@@ -163,7 +174,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) decode_kernel(Params p) {
   const int t = p.row_tok0[b];
   const int nsr = pos / chunk + 1;
   if (pos < 0 || nsr > p.nsplit || pos >= p.blocks_per_seq * kKvBlockTokens) {
-    if (g == 0 && s == 0 && tid == 0) blk_set_error(p.error, seq, model::kErrPastCap);
+    if (g == 0 && r_sub == 0 && s == 0 && tid == 0) blk_set_error(p.error, seq, model::kErrPastCap);
     return;
   }
   if (s >= nsr) return;
@@ -201,7 +212,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) decode_kernel(Params p) {
       const int vec = e >> log2d;
       const uint16_t* base = vec == 0 ? row + S::k_off(p) + g * D
                              : vec == 1 ? row + S::v_off(p) + g * D
-                                        : row + S::q_off(p) + (g * R + vec - 2) * D;
+                                        : row + S::q_off(p) + (g * R_full + h_off + vec - 2) * D;
       u[j] = blk_bf16(base[ci]);
       if (vec != 1) w[j] = blk_bf16(base[cp]);
     }
@@ -215,7 +226,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) decode_kernel(Params p) {
   }
   uint32_t bad = 0;
   uint8_t* wblk = nullptr;
-  if (last) {
+  if (last && r_sub == 0) {
     const int id = blk_id[nblk - 1];
     if (id >= 0) wblk = p.pool + static_cast<size_t>(id) * S::block_bytes(p);
     else if (tid == 0) bad |= model::kErrKvBlockMissing;
@@ -262,8 +273,8 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) decode_kernel(Params p) {
     if (vec >= 2) {
       const uint16_t h = blk_to_f16(x);
       if ((h & 0x7c00u) == 0x7c00u) bad |= model::kErrNonFinite;
-      q_lds[vec - 2][ci] = __builtin_bit_cast(_Float16, h);
-      if (S::q_codes(p) && last) S::q_codes(p)[(static_cast<size_t>(b) * G * R + g * R + vec - 2) * D + ci] = h;
+      q_lds[vec - 2][ci] = ts_bit_cast<ts_f16>(h);
+      if (S::q_codes(p) && last) S::q_codes(p)[(static_cast<size_t>(b) * G * R_full + g * R_full + h_off + vec - 2) * D + ci] = h;
     } else {
 #if defined(TS_ATTN_KV)
       if constexpr (kStats) {
@@ -493,6 +504,47 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) decode_kernel(Params p) {
     l[h] = ts_warp_sum(l[h]);
   }
   const bool writes = kp == 0;
+  if ((kWaves / 2) * RD > kMergeFloats) {
+    // R > 6 with D = 256 (e.g. Qwen4 16Q/2KV, R=8, D=256): merge one query head at a time in 16 KiB of wo_lds.
+    const int nslots = min(units, kWaves);
+    for (int h = 0; h < R; ++h) {
+      if (lane == 0) {
+        wm_lds[wave][0] = m[h];
+        wl_lds[wave][0] = l[h];
+      }
+#pragma unroll
+      for (int e = 0; e < 8; ++e)
+        if (writes) wo_lds[wave * D + dc * 8 + e] = o[h][e];
+      ts_barrier();
+      if (tid < D) {
+        const int d = tid;
+        float ms = -INFINITY;
+        for (int i = 0; i < nslots; ++i) ms = fmaxf(ms, wm_lds[i][0]);
+        float acc = 0.0f, ls = 0.0f;
+        for (int i = 0; i < nslots; ++i) {
+          const float mi = wm_lds[i][0];
+          const float f = mi == -INFINITY ? 0.0f : __expf(mi - ms);
+          acc += wo_lds[i * D + d] * f;
+          ls += wl_lds[i][0] * f;
+        }
+        const int hq = g * R_full + h_off + h;
+        if (p.nsplit == 1) {
+          const float ov = acc / ls;
+          if (!blk_finite(ov)) blk_set_error(p.error, seq, model::kErrNonFinite);
+          p.out[static_cast<size_t>(t) * S::out_ld(p) + hq * D + d] = blk_to_bf16(ov);
+        } else {
+          float* part = p.part + ((static_cast<size_t>(b) * (G * R_full) + hq) * p.nsplit + s) * (D + kPartHead);
+          if (d == 0) {
+            part[0] = ms;
+            part[1] = ls;
+          }
+          part[kPartHead + d] = acc;
+        }
+      }
+      ts_barrier();
+    }
+    return;
+  }
   if (pairs) {
     if (wave & 1) {
 #pragma unroll
@@ -555,13 +607,13 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) decode_kernel(Params p) {
       acc += wo_lds[i * RD + e] * f;
       ls += wl_lds[i * wstep][h] * f;
     }
-    const int hq = g * R + h;
+    const int hq = g * R_full + h_off + h;
     if (p.nsplit == 1) {
       const float ov = acc / ls;
       if (!blk_finite(ov)) blk_set_error(p.error, seq, model::kErrNonFinite);
       p.out[static_cast<size_t>(t) * S::out_ld(p) + hq * D + d] = blk_to_bf16(ov);
     } else {
-      float* part = p.part + ((static_cast<size_t>(b) * (G * R) + hq) * p.nsplit + s) * (D + kPartHead);
+      float* part = p.part + ((static_cast<size_t>(b) * (G * R_full) + hq) * p.nsplit + s) * (D + kPartHead);
       if (d == 0) {
         part[0] = ms;
         part[1] = ls;
@@ -615,7 +667,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) decode_d512_kernel(Params p) {
 #else
   __shared__ __attribute__((aligned(16))) typename Codec::Code knew[D], vnew[D];
 #endif
-  __shared__ __attribute__((aligned(16))) _Float16 q_lds[kMaxR][D];
+  __shared__ __attribute__((aligned(16))) ts_f16 q_lds[kMaxR][D];
   __shared__ __attribute__((aligned(16))) float wo_lds[kWaves][D];
   __shared__ float wm_lds[kWaves][kMaxR], wl_lds[kWaves][kMaxR];
   __shared__ float red[kMaxR + 2][D / 32];
@@ -733,7 +785,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) decode_d512_kernel(Params p) {
 #endif
     const uint16_t hb = blk_to_f16(xq);
     if ((hb & 0x7c00u) == 0x7c00u) bad |= model::kErrNonFinite;
-    q_lds[h][ci] = __builtin_bit_cast(_Float16, hb);
+    q_lds[h][ci] = ts_bit_cast<ts_f16>(hb);
     if (p.q_codes && last) p.q_codes[(static_cast<size_t>(b) * G * R + g * R + h) * D + ci] = hb;
   }
 #if defined(TS_ATTN_KV)
@@ -946,11 +998,25 @@ Status launch_d512(backend::Stream& stream, const Params& p) {
 
 template <class S>
 Status launch(backend::Stream& stream, const Params& p) {
-  const dim3 grid(static_cast<unsigned>(p.rows), static_cast<unsigned>(p.G), static_cast<unsigned>(p.nsplit));
+  const int r_sub_groups = (p.R + S::kMaxR - 1) / S::kMaxR;
+  const dim3 grid(static_cast<unsigned>(p.rows), static_cast<unsigned>(p.G * r_sub_groups), static_cast<unsigned>(p.nsplit));
+  size_t dyn_smem = 0;
+#if defined(TS_DEVICE_CUDA)
+  constexpr int kMaxRD = S::kMaxR * S::kMaxD;
+  constexpr int kMergeLds = kWaves * kMaxRD < kMergeFloats ? kWaves * kMaxRD : kMergeFloats;
+  dyn_smem = static_cast<size_t>(kMergeLds) * sizeof(float);
 #if defined(TS_ATTN_KV)
-  Status st = TS_LAUNCH((decode_kernel<S, TS_ATTN_KV>), grid, dim3(kThreads), 0, stream, p);
+  (void)cudaFuncSetAttribute(decode_kernel<S, TS_ATTN_KV>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             static_cast<int>(dyn_smem));
 #else
-  Status st = TS_LAUNCH((decode_kernel<S, KvFp16>), grid, dim3(kThreads), 0, stream, p);
+  (void)cudaFuncSetAttribute(decode_kernel<S, KvFp16>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             static_cast<int>(dyn_smem));
+#endif
+#endif
+#if defined(TS_ATTN_KV)
+  Status st = TS_LAUNCH((decode_kernel<S, TS_ATTN_KV>), grid, dim3(kThreads), dyn_smem, stream, p);
+#else
+  Status st = TS_LAUNCH((decode_kernel<S, KvFp16>), grid, dim3(kThreads), dyn_smem, stream, p);
 #endif
   if (!st.is_ok() || p.nsplit == 1) return st;
   return TS_LAUNCH((combine_kernel<S>), dim3(static_cast<unsigned>(p.rows), static_cast<unsigned>(p.G * p.R)),

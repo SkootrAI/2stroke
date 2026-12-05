@@ -28,11 +28,13 @@ struct HybridLayer {
 
   // Full-attention weights (used when !is_linear)
   blocks::MatrixDesc q, k, v, o;         // q is [2*Q, width] when attn_output_gate, else [Q, width]
+  blocks::MatrixDesc qkv;                // optional stacked [q, k, v] (one launch when qkv.data != nullptr)
   const uint16_t* q_norm = nullptr;      // [head_dim] BF16
   const uint16_t* k_norm = nullptr;      // [head_dim] BF16
 
   // GDN weights (used when is_linear)
   blocks::MatrixDesc in_proj_qkv, in_proj_z, in_proj_a, in_proj_b, out_proj;
+  blocks::MatrixDesc in_proj_qkvz, in_proj_ab;  // optional stacked [qkv, z] and [a, b] (one launch each)
   const uint16_t* conv_weight = nullptr;  // [qkv_dim][conv_kernel] BF16
   const uint16_t* a_log_bf16 = nullptr;   // [v_heads] BF16
   const float* a_log_f32 = nullptr;       // [v_heads] FP32 (optional)
@@ -101,7 +103,12 @@ class HybridForward final : public ForwardModel {
   bool has_mtp() const override { return m_.mtp.present; }
   Status mtp_draft(backend::Stream& stream, const MtpDraftArgs& args) override;
   Status argmax_logits(backend::Stream& stream, const float* logits, int rows, int ld, int32_t* out_ids) override;
+  Status transpose_ids(backend::Stream& stream, const int32_t* src, int32_t* dst, int rows, int cols) override;
   Status commit_verify_hidden(backend::Stream& stream, int seq, int tok_idx) override;
+  bool uses_gdn_replay() const override;
+  Status commit_fixed_states(backend::Stream& stream, void* fixed_data, size_t fixed_stride, const void* save_steps,
+                             size_t save_step_stride, int save_max_steps, const int* seqs, const int* m_steps,
+                             int batch) override;
   bool supports_images() const override { return vision_ != nullptr; }
   int image_token_id() const override { return 248056; }
   int embed_width() const override { return m_.width; }
@@ -121,7 +128,7 @@ class HybridForward final : public ForwardModel {
   backend::Device* dev_ = nullptr;
   Limits limits_;
   int ld_ = 0, ld_qkv_ = 0, ld_att_ = 0, ld_mlp_ = 0, ld_logits_ = 0;
-  int ld_gdn_qkv_ = 0, ld_gdn_v_ = 0, ld_gdn_ab_ = 0;
+  int ld_gdn_qkv_ = 0, ld_gdn_v_ = 0, ld_gdn_ab_ = 0, ld_gdn_qkvz_ = 0, ld_gdn_ab2_ = 0;
   backend::Buffer x_, h_, qkv_, att_, mlp_, head_h_;
   backend::Buffer gdn_qkv_, gdn_z_, gdn_a_, gdn_b_;
   // Optional 2-stream mHC scratch buffers (allocated only when any layer has mhc_attn_w).

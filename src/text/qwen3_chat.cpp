@@ -672,6 +672,8 @@ const struct {
     {"a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8", qwen3_chat_format},
     // Qwen3.8-27B-NVFP4.
     {"c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041", qwen3_chat_format},
+    // Qwen4-35B-A3B.
+    {"33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0", qwen3_chat_format},
     // Gemma 4 31B IT (NVFP4 and BF16 templates).
     {"94899c0f917d93f6fe81c95744d1e8ddab2d21d39228d2e4aec1fb2a25bff413", gemma4_chat_format},
     {"ae53464bf3be25802b3a5b37def7fd89667067d7577049b3b2d74c4d8de4c6d4", gemma4_chat_format},

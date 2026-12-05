@@ -26,6 +26,11 @@ class BlockSampler final : public Sampler {
   Status reset(backend::Stream& stream, int seq) override;
   Status add_prompt(backend::Stream& stream, int seq, const int32_t* ids, int n) override;
   Status sample(backend::Stream& stream, const SampleArgs& args) override;
+  bool supports_spec_rng() const override { return true; }
+  Status save_rng(backend::Stream& stream) override;
+  Status restore_rng(backend::Stream& stream) override;
+  Status copy_saved_rng_to_host(backend::Stream& stream, uint64_t* dst, int max_seqs) override;
+  Status set_rng_step(backend::Stream& stream, int seq, uint64_t step) override;
 
   const char* build_name() const { return build_.name; }  // after allocate()
 
@@ -33,12 +38,13 @@ class BlockSampler final : public Sampler {
   BlockSampler(int vocab, const std::vector<int32_t>& ban_ids) : vocab_(vocab), ban_ids_(ban_ids) {}
   Status check_seq(int seq) const;
 
+  backend::Device* dev_ = nullptr;
   int vocab_ = 0;
   int logits_ld_ = 0;
   std::vector<int32_t> ban_ids_;
   Limits limits_;
   blocks::sampler::Build build_{nullptr, nullptr};
-  backend::Buffer counts_, seen_, rng_, bias_ids_, bias_values_, ws_;
+  backend::Buffer counts_, seen_, rng_, rng_saved_, h_rng_, bias_ids_, bias_values_, ws_;
 };
 
 }  // namespace lm

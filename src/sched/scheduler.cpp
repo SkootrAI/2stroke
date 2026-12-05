@@ -219,6 +219,8 @@ struct Scheduler::Impl {
     if (opt.info.max_context <= 0 || opt.info.max_context > runner->max_context()) opt.info.max_context = runner->max_context();
     opt.prefill_budget = std::max(1, opt.prefill_budget);
     opt.spec_tokens = std::max(0, std::min(opt.spec_tokens, runner->max_draft()));
+    opt.spec_batch_tokens =
+        opt.spec_batch_tokens >= 0 ? std::min(opt.spec_batch_tokens, runner->max_draft()) : opt.spec_tokens;
     opt.spec_max_batch = std::max(1, opt.spec_max_batch);
     seed_counter = static_cast<uint64_t>(Clock::now().time_since_epoch().count());
     thread = std::thread([this] { loop(); });
@@ -772,12 +774,12 @@ struct Scheduler::Impl {
   // masks), a forced or guarded sample comes next, or a round could reach the budget. In a text or tool body
   // near the budget the round only gets shorter (max_safe_draft, applied by spec_step), so a reply that ended
   // its thinking near B still speculates.
-  bool reasoning_blocks_spec(const Req& q) const {
+  bool reasoning_blocks_spec(const Req& q, int k_req) const {
     if (q.masked_last) return true;
     if (!q.rt) return false;
     if (q.rt->needs_guard()) return true;
     const bool answer = q.rt->state() == engine::ReasoningTracker::State::kOtherBody;
-    return q.rt->max_safe_draft() < (answer ? 1 : opt.spec_tokens);
+    return q.rt->max_safe_draft() < (answer ? 1 : k_req);
   }
 
   // One speculative round for `rows` when the rule allows it (see the header); false: decode plainly.
@@ -785,7 +787,11 @@ struct Scheduler::Impl {
     if (opt.spec_tokens <= 0 || rows.empty() || static_cast<int>(rows.size()) > opt.spec_max_batch ||
         static_cast<int>(rows.size()) > runner->max_batch())
       return false;
-    int k = opt.spec_tokens;
+    const int base_k = rows.size() > 1
+                           ? (opt.spec_batch_tokens >= 0 ? opt.spec_batch_tokens : opt.spec_tokens)
+                           : opt.spec_tokens;
+    if (base_k <= 0) return false;
+    int k = base_k;
     std::vector<TokenId> stops;
     auto add_stop = [&](TokenId id) {
       if (std::find(stops.begin(), stops.end(), id) == stops.end()) stops.push_back(id);
@@ -798,7 +804,7 @@ struct Scheduler::Impl {
     }
     if (k < 1 || static_cast<int>(stops.size()) > runner->max_round_stop_ids()) return false;
     for (Req* q : rows)
-      if (reasoning_blocks_spec(*q)) {
+      if (reasoning_blocks_spec(*q, base_k)) {
         std::lock_guard<std::mutex> lock(stats_mu);
         st.spec_rounds_skipped_reasoning += 1;
         return false;

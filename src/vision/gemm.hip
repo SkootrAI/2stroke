@@ -113,7 +113,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) gemm_bf16_kernel(Params p) {
     const uint16_t* wb = ws[buf];
 #pragma unroll
     for (int ks = 0; ks < kBK; ks += 16) {
-#if defined(TS_WMMA_GFX12)
+#if defined(TS_WMMA_GFX12) || defined(TS_WMMA_CUDA)
       const int koff = ks + (lane >> 4) * 8;
       short8_t a[kTilesM], b[kTilesN];
 #pragma unroll
@@ -123,8 +123,13 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) gemm_bf16_kernel(Params p) {
 #pragma unroll
       for (int i = 0; i < kTilesM; ++i)
 #pragma unroll
-        for (int j = 0; j < kTilesN; ++j)
+        for (int j = 0; j < kTilesN; ++j) {
+#if defined(TS_WMMA_CUDA)
+          acc[i * kTilesN + j] = ts_wmma_bf16_16x16x16(a[i], b[j], acc[i * kTilesN + j]);
+#else
           acc[i * kTilesN + j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a[i], b[j], acc[i * kTilesN + j]);
+#endif
+        }
 #elif defined(TS_WMMA_GFX11)
       short16_t a[kTilesM], b[kTilesN];
 #pragma unroll
@@ -160,7 +165,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) gemm_bf16_kernel(Params p) {
       const int col = n0 + wn + j * 16 + (lane & 15);
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
-#if defined(TS_WMMA_GFX12)
+#if defined(TS_WMMA_GFX12) || defined(TS_WMMA_CUDA)
         const int row = m0 + wm + i * 16 + 8 * (lane >> 4) + e;
 #else
         const int row = m0 + wm + i * 16 + 2 * e + (lane >> 4);

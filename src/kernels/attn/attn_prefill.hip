@@ -250,9 +250,15 @@ constexpr int kROff = 80;            // offsets per query in the R tile (5 x 16)
 
 template <KvDType D>
 TS_GLOBAL void TS_LAUNCH_BOUNDS(kAttThreads) attend_kernel(Params p) {
-  __shared__ __attribute__((aligned(16))) _Float16 Ks[kKB * kKsLd];
-  __shared__ __attribute__((aligned(16))) _Float16 Vt[kHeadDim * kVtLd];
-  __shared__ __attribute__((aligned(16))) _Float16 relA[kRelRows * kRelLd];
+#if defined(TS_DEVICE_CUDA)
+  extern __shared__ ts_f16 kv_dyn[];
+  ts_f16* Ks = kv_dyn;
+  ts_f16* Vt = kv_dyn + kKB * kKsLd;
+#else
+  __shared__ __attribute__((aligned(16))) ts_f16 Ks[kKB * kKsLd];
+  __shared__ __attribute__((aligned(16))) ts_f16 Vt[kHeadDim * kVtLd];
+#endif
+  __shared__ __attribute__((aligned(16))) ts_f16 relA[kRelRows * kRelLd];
   __shared__ uint16_t Rt[kAttWaves][16][kROff];  // bf16 bias of (query, offset), per wave
   __shared__ int s_info[2];
   __shared__ int s_blk[2][kKB / 16];
@@ -285,6 +291,49 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kAttThreads) attend_kernel(Params p) {
   const int qi0 = s_info[1] * kQB;
 
   const int hl = warp >> 1, h = 3 * g + hl;
+#if defined(TS_DEVICE_CUDA)
+  const int g_lane = lane >> 2;
+  const int t4_lane = lane & 3;
+  const int qi_base = qi0 + (warp & 1) * 16;
+  const int qi_0 = qi_base + g_lane;
+  const int qi_1 = qi_base + g_lane + 8;
+  const int qpos_0 = n + qi_0;
+  const int qpos_1 = n + qi_1;
+  const bool qvalid_0 = qi_0 < T && qpos_0 < cap;
+  const bool qvalid_1 = qi_1 < T && qpos_1 < cap;
+  const uint16_t* qr_0 = p.proj + static_cast<size_t>(t0 + (qvalid_0 ? qi_0 : 0)) * kProjLd;
+  const uint16_t* qr_1 = p.proj + static_cast<size_t>(t0 + (qvalid_1 ? qi_1 : 0)) * kProjLd;
+
+  auto pack_bf16_to_f16x2 = [](const uint16_t* row, bool valid, int off) -> uint32_t {
+    if (!valid) return 0u;
+    const uint32_t lo = to_f16(bf16f(row[off]));
+    const uint32_t hi = to_f16(bf16f(row[off + 1]));
+    return lo | (hi << 16);
+  };
+  uint32_t qa[8][4];
+#pragma unroll
+  for (int ks = 0; ks < 8; ++ks) {
+    const int base = kProjQ + h * kHeadDim + ks * 16;
+    qa[ks][0] = pack_bf16_to_f16x2(qr_0, qvalid_0, base + 2 * t4_lane);
+    qa[ks][1] = pack_bf16_to_f16x2(qr_1, qvalid_1, base + 2 * t4_lane);
+    qa[ks][2] = pack_bf16_to_f16x2(qr_0, qvalid_0, base + 8 + 2 * t4_lane);
+    qa[ks][3] = pack_bf16_to_f16x2(qr_1, qvalid_1, base + 8 + 2 * t4_lane);
+  }
+  uint32_t sa[4];
+  {
+    const int base = kProjRel + h * kRelDim;
+    sa[0] = pack_bf16_to_f16x2(qr_0, qvalid_0, base + 2 * t4_lane);
+    sa[1] = pack_bf16_to_f16x2(qr_1, qvalid_1, base + 2 * t4_lane);
+    sa[2] = pack_bf16_to_f16x2(qr_0, qvalid_0, base + 8 + 2 * t4_lane);
+    sa[3] = pack_bf16_to_f16x2(qr_1, qvalid_1, base + 8 + 2 * t4_lane);
+  }
+  const int qp0 = n + qi_base;
+  const float sink0 = qvalid_0 ? bf16f(qr_0[kProjSink + h]) : 0.0f;
+  const float sink1 = qvalid_1 ? bf16f(qr_1[kProjSink + h]) : 0.0f;
+
+  float m0 = sink0, l0 = 0.0f;
+  float m1 = sink1, l1 = 0.0f;
+#else
   const int ql = lane & 15;
   const int qi = qi0 + (warp & 1) * 16 + ql;
   const int qpos = n + qi;
@@ -297,17 +346,18 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kAttThreads) attend_kernel(Params p) {
   for (int ks = 0; ks < 8; ++ks)
 #pragma unroll
     for (int e = 0; e < kOpHalves; ++e)
-      qb[ks][e] = qvalid ? static_cast<_Float16>(bf16f(qr[kProjQ + h * kHeadDim + ks * 16 + op_k0(lane) + e]))
-                         : static_cast<_Float16>(0.0f);
+      qb[ks][e] = qvalid ? static_cast<ts_f16>(bf16f(qr[kProjQ + h * kHeadDim + ks * 16 + op_k0(lane) + e]))
+                         : static_cast<ts_f16>(0.0f);
   // Relative states as the B operand of R^T = rel_rows . s^T (column = query, K = the 16 profile dims).
   op_t sb;
 #pragma unroll
   for (int e = 0; e < kOpHalves; ++e)
-    sb[e] = qvalid ? static_cast<_Float16>(bf16f(qr[kProjRel + h * kRelDim + op_k0(lane) + e])) : static_cast<_Float16>(0.0f);
+    sb[e] = qvalid ? static_cast<ts_f16>(bf16f(qr[kProjRel + h * kRelDim + op_k0(lane) + e])) : static_cast<ts_f16>(0.0f);
   const int qp0 = n + qi0 + (warp & 1) * 16;  // first query position of this wave
   const float sink = qvalid ? bf16f(qr[kProjSink + h]) : 0.0f;
 
   float m = sink, l = 0.0f;
+#endif
   float8_t o[8];
 #pragma unroll
   for (int dt = 0; dt < 8; ++dt) o[dt] = float8_t{0, 0, 0, 0, 0, 0, 0, 0};
@@ -341,14 +391,14 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kAttThreads) attend_kernel(Params p) {
       u32x4_t w = u32x4_t{0u, 0u, 0u, 0u};
       if (delta >= 0 && delta < kRelExtent) w = reinterpret_cast<const u32x4_t*>(p.rel_table + delta * kRelDim)[hlf];
       half8_t hv;
-      hv[0] = static_cast<_Float16>(__uint_as_float(w.x << 16));
-      hv[1] = static_cast<_Float16>(__uint_as_float(w.x & 0xffff0000u));
-      hv[2] = static_cast<_Float16>(__uint_as_float(w.y << 16));
-      hv[3] = static_cast<_Float16>(__uint_as_float(w.y & 0xffff0000u));
-      hv[4] = static_cast<_Float16>(__uint_as_float(w.z << 16));
-      hv[5] = static_cast<_Float16>(__uint_as_float(w.z & 0xffff0000u));
-      hv[6] = static_cast<_Float16>(__uint_as_float(w.w << 16));
-      hv[7] = static_cast<_Float16>(__uint_as_float(w.w & 0xffff0000u));
+      hv[0] = static_cast<ts_f16>(__uint_as_float(w.x << 16));
+      hv[1] = static_cast<ts_f16>(__uint_as_float(w.x & 0xffff0000u));
+      hv[2] = static_cast<ts_f16>(__uint_as_float(w.y << 16));
+      hv[3] = static_cast<ts_f16>(__uint_as_float(w.y & 0xffff0000u));
+      hv[4] = static_cast<ts_f16>(__uint_as_float(w.z << 16));
+      hv[5] = static_cast<ts_f16>(__uint_as_float(w.z & 0xffff0000u));
+      hv[6] = static_cast<ts_f16>(__uint_as_float(w.w << 16));
+      hv[7] = static_cast<ts_f16>(__uint_as_float(w.w & 0xffff0000u));
       *reinterpret_cast<half8_t*>(&relA[r * kRelLd + hlf * 8]) = hv;
     }
     // K and V of the tile: all loads first, then the LDS stores. K pieces run along the head dims of a
@@ -405,9 +455,182 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kAttThreads) attend_kernel(Params p) {
     }
     ts_barrier();
 
-    // Bias tile of this wave: R^T[offset][q], offset = q - k + 63, delta = qp0 - kt - 63 + offset.
+    // Bias tile of this wave: R[q][offset], offset = q - k + 63, delta = qp0 - kt - 63 + offset.
     const int wbase = qp0 - kt - (kKB - 1);
     const bool any_bias = wbase + kROff - 1 >= 0 && wbase < kRelExtent;
+#if defined(TS_DEVICE_CUDA)
+    auto mma16x16 = [](const uint32_t a[4], uint32_t b_lo0, uint32_t b_lo1, uint32_t b_hi0, uint32_t b_hi1, float8_t& c) {
+      asm volatile(
+          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+          "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+          : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+          : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b_lo0), "r"(b_lo1));
+      asm volatile(
+          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+          "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+          : "+f"(c[4]), "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
+          : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b_hi0), "r"(b_hi1));
+    };
+    if (any_bias) {
+#pragma unroll
+      for (int r = 0; r < kROff / 16; ++r) {
+        if (wbase + 16 * r + 15 < 0 || wbase + 16 * r >= kRelExtent) continue;  // uniform per wave
+        const ts_f16* r_lo = &relA[((warp & 1) * 16 + 16 * r + g_lane) * kRelLd];
+        const ts_f16* r_hi = &relA[((warp & 1) * 16 + 16 * r + g_lane + 8) * kRelLd];
+        float8_t rv = float8_t{0, 0, 0, 0, 0, 0, 0, 0};
+        mma16x16(sa, *reinterpret_cast<const uint32_t*>(r_lo + 2 * t4_lane),
+                 *reinterpret_cast<const uint32_t*>(r_lo + 8 + 2 * t4_lane),
+                 *reinterpret_cast<const uint32_t*>(r_hi + 2 * t4_lane),
+                 *reinterpret_cast<const uint32_t*>(r_hi + 8 + 2 * t4_lane), rv);
+        const int c0 = 16 * r + 2 * t4_lane;
+        const int c1 = c0 + 8;
+        Rt[warp][g_lane][c0] = to_bf16(rv[0]);
+        Rt[warp][g_lane][c0 + 1] = to_bf16(rv[1]);
+        Rt[warp][g_lane + 8][c0] = to_bf16(rv[2]);
+        Rt[warp][g_lane + 8][c0 + 1] = to_bf16(rv[3]);
+        Rt[warp][g_lane][c1] = to_bf16(rv[4]);
+        Rt[warp][g_lane][c1 + 1] = to_bf16(rv[5]);
+        Rt[warp][g_lane + 8][c1] = to_bf16(rv[6]);
+        Rt[warp][g_lane + 8][c1 + 1] = to_bf16(rv[7]);
+      }
+      ts_fence_wave_release();
+      ts_wave_barrier();
+      ts_fence_wave_acquire();
+    }
+
+#pragma unroll 1
+    for (int st = 0; st < 4; ++st) {
+      float8_t sacc = float8_t{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+      for (int ks = 0; ks < 8; ++ks) {
+        const ts_f16* k_lo = &Ks[(st * 16 + g_lane) * kKsLd + ks * 16];
+        const ts_f16* k_hi = &Ks[(st * 16 + g_lane + 8) * kKsLd + ks * 16];
+        mma16x16(qa[ks], *reinterpret_cast<const uint32_t*>(k_lo + 2 * t4_lane),
+                 *reinterpret_cast<const uint32_t*>(k_lo + 8 + 2 * t4_lane),
+                 *reinterpret_cast<const uint32_t*>(k_hi + 2 * t4_lane),
+                 *reinterpret_cast<const uint32_t*>(k_hi + 8 + 2 * t4_lane), sacc);
+      }
+      const int k_idx[4] = {st * 16 + 2 * t4_lane, st * 16 + 2 * t4_lane + 1,
+                            st * 16 + 8 + 2 * t4_lane, st * 16 + 8 + 2 * t4_lane + 1};
+      auto score_elem = [&](float raw, int qrow, int qpos_r, bool qval_r, int k) -> float {
+        const int delta = qpos_r - (kt + k);
+        const bool valid = qval_r && delta >= 0 && (p.global || delta < kWindow);
+        if (!valid) return -INFINITY;
+        float x = bf(raw);
+        x = bf(x * kAttnScale);
+        if (delta < kRelExtent) x = bf(x + bf16f(Rt[warp][qrow][qrow + (kKB - 1) - k]));
+        return x;
+      };
+      sacc[0] = score_elem(sacc[0], g_lane, qpos_0, qvalid_0, k_idx[0]);
+      sacc[1] = score_elem(sacc[1], g_lane, qpos_0, qvalid_0, k_idx[1]);
+      sacc[4] = score_elem(sacc[4], g_lane, qpos_0, qvalid_0, k_idx[2]);
+      sacc[5] = score_elem(sacc[5], g_lane, qpos_0, qvalid_0, k_idx[3]);
+      sacc[2] = score_elem(sacc[2], g_lane + 8, qpos_1, qvalid_1, k_idx[0]);
+      sacc[3] = score_elem(sacc[3], g_lane + 8, qpos_1, qvalid_1, k_idx[1]);
+      sacc[6] = score_elem(sacc[6], g_lane + 8, qpos_1, qvalid_1, k_idx[2]);
+      sacc[7] = score_elem(sacc[7], g_lane + 8, qpos_1, qvalid_1, k_idx[3]);
+
+      float mx0 = fmaxf(fmaxf(sacc[0], sacc[1]), fmaxf(sacc[4], sacc[5]));
+      mx0 = fmaxf(mx0, ts_shfl_xor(mx0, 1));
+      mx0 = fmaxf(mx0, ts_shfl_xor(mx0, 2));
+      if (mx0 > m0) {
+        const float alpha0 = __expf(m0 - mx0);
+        m0 = mx0;
+        l0 *= alpha0;
+#pragma unroll
+        for (int dt = 0; dt < 8; ++dt) {
+          o[dt][0] *= alpha0;
+          o[dt][1] *= alpha0;
+          o[dt][4] *= alpha0;
+          o[dt][5] *= alpha0;
+        }
+      }
+      float mx1 = fmaxf(fmaxf(sacc[2], sacc[3]), fmaxf(sacc[6], sacc[7]));
+      mx1 = fmaxf(mx1, ts_shfl_xor(mx1, 1));
+      mx1 = fmaxf(mx1, ts_shfl_xor(mx1, 2));
+      if (mx1 > m1) {
+        const float alpha1 = __expf(m1 - mx1);
+        m1 = mx1;
+        l1 *= alpha1;
+#pragma unroll
+        for (int dt = 0; dt < 8; ++dt) {
+          o[dt][2] *= alpha1;
+          o[dt][3] *= alpha1;
+          o[dt][6] *= alpha1;
+          o[dt][7] *= alpha1;
+        }
+      }
+      const float p0 = sacc[0] == -INFINITY ? 0.0f : __expf(sacc[0] - m0);
+      const float p1 = sacc[1] == -INFINITY ? 0.0f : __expf(sacc[1] - m0);
+      const float p4 = sacc[4] == -INFINITY ? 0.0f : __expf(sacc[4] - m0);
+      const float p5 = sacc[5] == -INFINITY ? 0.0f : __expf(sacc[5] - m0);
+      l0 += p0 + p1 + p4 + p5;
+      const float p2 = sacc[2] == -INFINITY ? 0.0f : __expf(sacc[2] - m1);
+      const float p3 = sacc[3] == -INFINITY ? 0.0f : __expf(sacc[3] - m1);
+      const float p6 = sacc[6] == -INFINITY ? 0.0f : __expf(sacc[6] - m1);
+      const float p7 = sacc[7] == -INFINITY ? 0.0f : __expf(sacc[7] - m1);
+      l1 += p2 + p3 + p6 + p7;
+
+      const uint32_t pa[4] = {
+          to_f16(p0) | (to_f16(p1) << 16),
+          to_f16(p2) | (to_f16(p3) << 16),
+          to_f16(p4) | (to_f16(p5) << 16),
+          to_f16(p6) | (to_f16(p7) << 16),
+      };
+#pragma unroll
+      for (int dt = 0; dt < 8; ++dt) {
+        const ts_f16* v_lo = &Vt[(dt * 16 + g_lane) * kVtLd + st * 16];
+        const ts_f16* v_hi = &Vt[(dt * 16 + g_lane + 8) * kVtLd + st * 16];
+        mma16x16(pa, *reinterpret_cast<const uint32_t*>(v_lo + 2 * t4_lane),
+                 *reinterpret_cast<const uint32_t*>(v_lo + 8 + 2 * t4_lane),
+                 *reinterpret_cast<const uint32_t*>(v_hi + 2 * t4_lane),
+                 *reinterpret_cast<const uint32_t*>(v_hi + 8 + 2 * t4_lane), o[dt]);
+      }
+    }
+  }
+
+  l0 += ts_shfl_xor(l0, 1);
+  l0 += ts_shfl_xor(l0, 2);
+  const float L0 = l0 + __expf(sink0 - m0);
+  l1 += ts_shfl_xor(l1, 1);
+  l1 += ts_shfl_xor(l1, 2);
+  const float L1 = l1 + __expf(sink1 - m1);
+
+  if (qvalid_0) {
+    const size_t orow0 = static_cast<size_t>(t0 + qi_0) * kQDim + h * kHeadDim;
+#pragma unroll
+    for (int dt = 0; dt < 8; ++dt) {
+      const int d0 = dt * 16 + 2 * t4_lane;
+      const int d1 = d0 + 8;
+      auto emit0 = [&](int d, float val) {
+        const float ov = bf(val / L0);
+        const float gate = sigmoidf_(bf16f(qr_0[kProjGate + h * kHeadDim + d]));
+        p.attn_out[orow0 + d] = to_bf16(ov * gate);
+      };
+      emit0(d0, o[dt][0]);
+      emit0(d0 + 1, o[dt][1]);
+      emit0(d1, o[dt][4]);
+      emit0(d1 + 1, o[dt][5]);
+    }
+  }
+  if (qvalid_1) {
+    const size_t orow1 = static_cast<size_t>(t0 + qi_1) * kQDim + h * kHeadDim;
+#pragma unroll
+    for (int dt = 0; dt < 8; ++dt) {
+      const int d0 = dt * 16 + 2 * t4_lane;
+      const int d1 = d0 + 8;
+      auto emit1 = [&](int d, float val) {
+        const float ov = bf(val / L1);
+        const float gate = sigmoidf_(bf16f(qr_1[kProjGate + h * kHeadDim + d]));
+        p.attn_out[orow1 + d] = to_bf16(ov * gate);
+      };
+      emit1(d0, o[dt][2]);
+      emit1(d0 + 1, o[dt][3]);
+      emit1(d1, o[dt][6]);
+      emit1(d1 + 1, o[dt][7]);
+    }
+  }
+#else
     if (any_bias) {
 #pragma unroll
       for (int r = 0; r < kROff / 16; ++r) {
@@ -417,9 +640,9 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kAttThreads) attend_kernel(Params p) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) Rt[warp][ql][16 * r + d_row(i, lane)] = to_bf16(rv[i]);
       }
-      __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
-      __builtin_amdgcn_wave_barrier();
-      __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+      ts_fence_wave_release();
+      ts_wave_barrier();
+      ts_fence_wave_acquire();
     }
 
     // S^T = K Q^T: 4 sub-tiles of 16 keys; lane holds 8 keys (d_row) of its query.
@@ -471,12 +694,12 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kAttThreads) attend_kernel(Params p) {
       for (int i = 0; i < 8; ++i) {
         const float own = sacc[i];
         const float oth = ts_shfl_xor(own, 16);
-        pb[2 * i] = static_cast<_Float16>(low ? own : oth);
-        pb[2 * i + 1] = static_cast<_Float16>(low ? oth : own);
+        pb[2 * i] = static_cast<ts_f16>(low ? own : oth);
+        pb[2 * i + 1] = static_cast<ts_f16>(low ? oth : own);
       }
 #else
 #pragma unroll
-      for (int i = 0; i < 8; ++i) pb[i] = static_cast<_Float16>(sacc[i]);
+      for (int i = 0; i < 8; ++i) pb[i] = static_cast<ts_f16>(sacc[i]);
 #endif
 #pragma unroll
       for (int dt = 0; dt < 8; ++dt) {
@@ -499,6 +722,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kAttThreads) attend_kernel(Params p) {
       const float gate = sigmoidf_(bf16f(qr[kProjGate + h * kHeadDim + d]));
       p.attn_out[orow + d] = to_bf16(ov * gate);
     }
+#endif
 }
 
 }  // namespace
@@ -521,10 +745,29 @@ Status launch_prefill_post(backend::Stream& stream, const Params& p) {
   TS_DISPATCH_KV(p.kv_dtype, post_kernel, dim3(static_cast<unsigned>(p.tokens)), dim3(kPostThreads), 0, stream, p);
 }
 
+template <KvDType D>
+Status launch_attend_one(backend::Stream& stream, const dim3& grid, const Params& p) {
+  size_t dyn_smem = 0;
+#if defined(TS_DEVICE_CUDA)
+  dyn_smem = static_cast<size_t>(kKB * kKsLd + kHeadDim * kVtLd) * sizeof(ts_f16);
+  (void)cudaFuncSetAttribute(attend_kernel<D>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(dyn_smem));
+#endif
+  return TS_LAUNCH(attend_kernel<D>, grid, dim3(kAttThreads), dyn_smem, stream, p);
+}
+
 Status launch_prefill_attend(backend::Stream& stream, const Params& p) {
   // Upper bound of sum_b ceil(T_b / 32): tokens / 32 + rows.
   const dim3 grid(static_cast<unsigned>(p.tokens / kQB + p.rows), kKvHeads);
-  TS_DISPATCH_KV(p.kv_dtype, attend_kernel, grid, dim3(kAttThreads), 0, stream, p);
+  switch (p.kv_dtype) {
+    case KvDType::kF16: return launch_attend_one<KvDType::kF16>(stream, grid, p);
+    case KvDType::kFp8E4M3: return launch_attend_one<KvDType::kFp8E4M3>(stream, grid, p);
+    case KvDType::kFp16Int8: return launch_attend_one<KvDType::kFp16Int8>(stream, grid, p);
+    case KvDType::kInt8Pair: return launch_attend_one<KvDType::kInt8Pair>(stream, grid, p);
+    case KvDType::kInt4: return launch_attend_one<KvDType::kInt4>(stream, grid, p);
+    case KvDType::kNvfp4: return launch_attend_one<KvDType::kNvfp4>(stream, grid, p);
+    case KvDType::kTurbo4: return launch_attend_one<KvDType::kTurbo4>(stream, grid, p);
+  }
+  return invalid_argument("attn: unsupported KV dtype");
 }
 
 Status launch_prefill_commit(backend::Stream& stream, const Params& p) {

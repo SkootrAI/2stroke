@@ -56,13 +56,21 @@ struct ForwardArgs {
   const uint16_t* embed_table = nullptr;
   int embed_rows = 0;
   int embed_ld = 0;
+  // Optional host-mirror arrays of step metadata (for host-resident tables such as Qwen4 PLE n-gram lookup).
+  const int32_t* host_row_seq = nullptr;
+  const int32_t* host_row_npast = nullptr;
+  const int32_t* host_row_ntok = nullptr;
+  const int32_t* host_row_tok0 = nullptr;
+  const int32_t* host_row_logit = nullptr;
+  const int32_t* host_input_ids = nullptr;
 };
 
 struct MtpDraftArgs {
   blocks::StepView step;       // decode step (rows=1, tokens=1) for the MTP layer's KV position
   blocks::SeqView seqs;
   blocks::KvView kv;
-  int seq = 0;                 // sequence slot (for last_hidden_[seq])
+  int seq = 0;                 // sequence slot (for rows==1)
+  const int* seq_slots = nullptr;  // optional [rows] sequence slots (for rows > 1)
   bool use_last_hidden = true; // true on draft 0 (backbone hidden), false on drafts 1..K-1 (prev MTP hidden)
   float* logits = nullptr;     // [1][logits_ld]
   int32_t* out_id = nullptr;   // optional device int32: if non-null, writes argmax(logits[0..sample_rows))
@@ -74,20 +82,43 @@ class ForwardModel {
   virtual ModelShape shape() const = 0;
   virtual blocks::StateLayout state() const = 0;
   virtual Status allocate(backend::Device& device, backend::Stream& stream, const Limits& limits) = 0;
+  // Optional host-side per-step preparation (e.g. PLE n-gram lookup / H2D copy). Runs before forward() or graph replay,
+  // never inside graph capture.
+  virtual Status prepare_step(backend::Stream&, const ForwardArgs&) { return Status::ok(); }
   // All layers and, with args.logits, the head. Queues only.
   virtual Status forward(backend::Stream& stream, const ForwardArgs& args) = 0;
   // The head alone, over the token rows of the last forward (step.row_logit, step.rows of them). For scoring a prompt.
   virtual Status head(backend::Stream&, const ForwardArgs&) { return unimplemented("this model has no separate head"); }
   // Native Multi-Token Prediction (MTP) drafter hooks.
   virtual bool has_mtp() const { return false; }
+  // True if verify forward needs host-side token IDs before forward() (e.g. Qwen4 PLE n-gram lookup).
+  virtual bool needs_host_verify_ids() const { return false; }
+  // Synchronizes host-side per-sequence token history (e.g. PLE n-gram prev_ctx_) after speculative rollback.
+  virtual Status sync_seq_history(backend::Stream& /*s*/, int /*seq*/, const std::vector<int32_t>& /*fed*/) {
+    return Status::ok();
+  }
+  // False if forward() performs host-device syncs (e.g. host-resident PLE n-gram table) and cannot be CUDA-graphed.
+  virtual bool supports_graphs() const { return true; }
   virtual Status mtp_draft(backend::Stream&, const MtpDraftArgs&) { return unimplemented("this model has no MTP"); }
   // Fast greedy argmax over `rows` rows of `logits` ([rows][ld], checking [0, sample_rows)) into device `out_ids[rows]`.
   virtual Status argmax_logits(backend::Stream&, const float*, int /*rows*/, int /*ld*/, int32_t* /*out_ids*/) {
     return unimplemented("this model has no argmax_logits");
   }
+  // Device-side int32 transpose [rows][cols] -> [cols][rows] (used by CUDA-graphed batched MTP draft -> verify).
+  virtual Status transpose_ids(backend::Stream&, const int32_t*, int32_t*, int /*rows*/, int /*cols*/) {
+    return unimplemented("this model has no transpose_ids");
+  }
   // After a prefill/decode/verify forward, copies token `tok_idx` of the last forward's hidden states
   // into `last_hidden_[seq]` so the next MTP draft starts from the accepted position.
   virtual Status commit_verify_hidden(backend::Stream&, int /*seq*/, int /*tok_idx*/) { return Status::ok(); }
+  // When true, speculative verify saves compact GDN rank-1 updates instead of full SSM checkpoints,
+  // and StepCore calls commit_fixed_states() instead of copying full checkpoints back to fixed_.
+  virtual bool uses_gdn_replay() const { return false; }
+  virtual Status commit_fixed_states(backend::Stream&, void* /*fixed_data*/, size_t /*fixed_stride*/,
+                                     const void* /*save_steps*/, size_t /*save_step_stride*/, int /*save_max_steps*/,
+                                     const int* /*seqs*/, const int* /*m_steps*/, int /*batch*/) {
+    return unimplemented("commit_fixed_states not supported");
+  }
   // Multimodal vision hooks.
   virtual bool supports_images() const { return false; }
   virtual int image_token_id() const { return -1; }
@@ -147,6 +178,13 @@ class Sampler {
   virtual Status add_prompt(backend::Stream& stream, int seq, const int32_t* ids, int n) = 0;
   // Samples and updates each live row's history. Non-finite logits set the error bit. Queues only.
   virtual Status sample(backend::Stream& stream, const SampleArgs& args) = 0;
+  // Speculative Gumbel-Max coupling: snapshot/restore per-sequence RNG counters so draft and verify
+  // share the exact same Philox Gumbel noise stream, then commit the accepted count m.
+  virtual bool supports_spec_rng() const { return false; }
+  virtual Status save_rng(backend::Stream&) { return Status::ok(); }
+  virtual Status restore_rng(backend::Stream&) { return Status::ok(); }
+  virtual Status copy_saved_rng_to_host(backend::Stream&, uint64_t* /*dst*/, int /*max_seqs*/) { return Status::ok(); }
+  virtual Status set_rng_step(backend::Stream&, int /*seq*/, uint64_t /*step*/) { return Status::ok(); }
 };
 
 class CoreOps {

@@ -29,7 +29,8 @@ constexpr int kDecodeMaxTokens = 16;
 // through 8 rows (avoiding the 50% wasted tile and slowdown at batch 8).
 constexpr int kDecodeAutoTokens = 4;
 inline int decode_auto_tokens(const char* arch) {
-  return arch && std::strcmp(arch, "gfx1151") == 0 ? 8 : kDecodeAutoTokens;
+  if (arch && (std::strcmp(arch, "gfx1151") == 0 || std::strncmp(arch, "sm_12", 5) == 0)) return 8;
+  return kDecodeAutoTokens;
 }
 
 }  // namespace blocks

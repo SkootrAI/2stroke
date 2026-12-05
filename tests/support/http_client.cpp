@@ -1,6 +1,7 @@
 #include "support/http_client.h"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -24,7 +25,12 @@ const std::string* HttpResponse::header(const std::string& lower_name) const {
 }
 
 HttpClient::HttpClient(int port) {
+#if defined(SOCK_CLOEXEC)
   fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#else
+  fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd_ >= 0) ::fcntl(fd_, F_SETFD, FD_CLOEXEC);
+#endif
   if (fd_ < 0) return;
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
