@@ -111,6 +111,13 @@ class ForwardModel {
   // After a prefill/decode/verify forward, copies token `tok_idx` of the last forward's hidden states
   // into `last_hidden_[seq]` so the next MTP draft starts from the accepted position.
   virtual Status commit_verify_hidden(backend::Stream&, int /*seq*/, int /*tok_idx*/) { return Status::ok(); }
+  // Populates the MTP layer's KV cache for `a.step.tokens` committed (hidden, next_token) pairs using
+  // the target model's last forward hidden states at rows 0..tokens-1 and `a.step.input_ids` as the
+  // paired next tokens (skips MTP MLP and lm_head).
+  virtual Status mtp_sync_kv(backend::Stream&, const ForwardArgs&) { return Status::ok(); }
+  // Position offset for MTP attention relative to `npast - 1` (0 for legacy MTP, 1 for Qwen4 where
+  // MTP pairs hidden[i] with embed(x_{i+1}) at position i+1).
+  virtual int mtp_pos_offset() const { return 0; }
   // When true, speculative verify saves compact GDN rank-1 updates instead of full SSM checkpoints,
   // and StepCore calls commit_fixed_states() instead of copying full checkpoints back to fixed_.
   virtual bool uses_gdn_replay() const { return false; }

@@ -9,6 +9,7 @@
 #include <cstdint>
 
 #include "backend/backend.h"
+#include "blocks/matrix.h"
 #include "blocks/step.h"
 #include "core/status.h"
 
@@ -62,6 +63,12 @@ Status qwen4_hc_silu_up_mix(backend::Stream& stream, const uint16_t* h_norm, con
                             const uint16_t* up_w, uint16_t* out, int ld_out, int tokens, int hc_count, int width,
                             int hc_lowrank);
 
+// Fused HC silu_scale + FP8 (E4M3FN) up_proj + hc_mix_streams (3 launches -> 1 launch):
+// Handles both per-row F32 scales (up_w.scales != nullptr) and segment/scalar F32 scales (up_w.segments).
+Status qwen4_hc_silu_up_mix_fp8(backend::Stream& stream, const uint16_t* h_norm, const uint16_t* hc_down, int ld_down,
+                                const MatrixDesc& up_w, uint16_t* out, int ld_out, int tokens, int hc_count, int width,
+                                int hc_lowrank);
+
 // Fused HC inject + next grouped RMSNorm (2 launches -> 1 launch, eliminates re-reading hyper):
 //   w_c = 2 * sigmoid(inject_logits[t, c] / C)
 //   hyper[t, c, d] = round_bf16(hyper[t, c, d] + w_c * sub_out[t, d])
@@ -99,6 +106,11 @@ Status qwen4_ple_dilated_conv_add(backend::Stream& stream, const uint16_t* gv_no
                                   int channels, int kernel_size, int dilation, void* save_steps = nullptr,
                                   size_t save_step_stride = 0, int save_max_steps = 0);
 
+// High-CTA BF16 router (+ optional stacked shared_expert_gate) GEMV for decode / small-B verify (tokens <= 8):
+// 1 CTA per output row (e.g. 257 CTAs for 256 experts + 1 shared gate), 128 threads splitting K.
+Status qwen4_router_sgate_bf16(backend::Stream& stream, const uint16_t* w, const uint16_t* x, int ldx, uint16_t* y,
+                               int ldy, int tokens, int n, int k);
+
 // MoE router: FP32 softmax over num_experts, select top_k (deterministic tie-break: lower id), optional normalize,
 // round weights to BF16->FP32 to match reference router_top_value.to(router_logits.dtype).
 Status qwen4_moe_topk(backend::Stream& stream, const uint16_t* router_logits, int ld_logits, int32_t* topk_ids,
@@ -108,6 +120,7 @@ struct Qwen4MoeScratch {
   int32_t* expert_offsets = nullptr;  // [num_experts + 1]
   int32_t* expert_tks = nullptr;      // [max_tokens * top_k]
   float* down_accum = nullptr;        // [max_tokens * width]
+  mutable bool smallb_packed = false;
 };
 
 // Fused MoE gate_up + SiLU:

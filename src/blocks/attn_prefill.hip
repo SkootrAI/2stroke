@@ -15,8 +15,9 @@
 #include "blocks/attn_prefill.h"
 #include "blocks/wmma_f16.h"
 #include "core/device_error.h"
-#if defined(TS_ATTN_KV)
+#include <atomic>
 #include <mutex>
+#if defined(TS_ATTN_KV)
 #include "blocks/attn_kv.h"
 #include "blocks/kv_kernel.h"
 #endif
@@ -61,6 +62,17 @@ struct Params {
   uint16_t* k_fp16;
   uint16_t* v_fp16;
 #endif
+  // Optional QSA (Qwen4 Block-4 Sparse Attention) indexer state and selected K-tile list.
+  const uint16_t* qsa_qk;
+  const uint16_t* qsa_q_gain;
+  const uint16_t* qsa_k_gain;
+  uint16_t* qsa_k_cache;
+  float* qsa_k_ring;
+  int qsa_qk_ld, qsa_max_blocks, qsa_n_heads, qsa_head_dim, qsa_compress, qsa_budget, qsa_valid_blocks;
+  bool qsa_update_cache;
+  int32_t* sparse_tiles;
+  int32_t* sparse_counts;
+  int sparse_max_tiles;
 };
 
 // The sizes a kernel uses. Runtime (kR 0): head dim compiled (the tile loops), all else launch arguments.
@@ -329,9 +341,11 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kW * 32) attend_kernel(Params p) {
   const int tid = static_cast<int>(ts_thread_x());
   const int wave = tid >> 5, lane = tid & 31, idx = lane & 15;
 
-  // The tile: tiles are counted row by row of the batch.
-  int tile = static_cast<int>(ts_block_x());
-  const int blk_g = static_cast<int>(ts_block_y()), s = static_cast<int>(ts_block_z());
+  // The tile: reversed causal tile order with head groups as fastest-varying dimension (grid.x)
+  // so all head groups of the longest query tiles launch first and eliminate wave tail stragglers.
+  const int blk_g = static_cast<int>(ts_block_x());
+  int tile = static_cast<int>(gridDim.y - 1u - ts_block_y());
+  const int s = static_cast<int>(ts_block_z());
   int b = 0;
   for (; b < p.rows; ++b) {
     const int n = p.row_seq[b] >= 0 && p.row_ntok[b] > 0 ? (p.row_ntok[b] + kTile - 1) / kTile : 0;
@@ -809,9 +823,10 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) attend_fa2_d256_kernel(Params p) {
 
   const RowView rv = row_view(p, 0, false);
   if (rv.seq < 0) return;
-  // Reverse causal tile order: longest tiles launch first to eliminate tail-wave imbalance.
-  const int tile = static_cast<int>(gridDim.x - 1u - ts_block_x());
-  const int hq = static_cast<int>(ts_block_y());
+  // Reverse causal tile order with heads in grid.x (fastest-varying) so all heads of the longest tiles
+  // launch first (eliminating tail-wave stragglers) and GQA group heads share K/V in L2 simultaneously.
+  const int hq = static_cast<int>(ts_block_x());
+  const int tile = static_cast<int>(gridDim.y - 1u - ts_block_y());
   const int R = S::R(p), G = S::G(p);
   const int g = hq / R;
 
@@ -828,6 +843,11 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) attend_fa2_d256_kernel(Params p) {
   };
   auto cp_commit = []() { asm volatile("cp.async.commit_group;\n" ::: "memory"); };
   auto cp_wait0 = []() { asm volatile("cp.async.wait_group 0;\n" ::: "memory"); };
+  auto fast_exp2 = [](float x) -> float {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+  };
 
   // Cooperative load Q [128, 256] -> Q_s [128, 256] with XOR swizzle (16 coalesced cp.async/thread).
   constexpr int kQVec8 = kBr * (D / 8);
@@ -841,6 +861,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) attend_fa2_d256_kernel(Params p) {
   }
 
   const float scale = S::scale(p);
+  const float scale_log2 = scale * 1.4426950408889634f;
   constexpr int kKvVec8 = kBc * (D / 8);
 
   auto issue_k_tile = [&](int k_start) {
@@ -855,7 +876,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) attend_fa2_d256_kernel(Params p) {
         cp_async16_z(K_s + key * kStride + c8 * 8, src, live);
       }
       cp_commit();
-      if (tid < kBc) k_sc_s[tid] = scale;
+      if (tid < kBc) k_sc_s[tid] = scale_log2;
     } else {
       const uint8_t* blks[2];
 #pragma unroll
@@ -887,9 +908,9 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) attend_fa2_d256_kernel(Params p) {
       if (tid < kBc) {
         const int kp = k_start + tid;
         if (kp < rv.npast && kp < rv.end && blks[tid >> 4]) {
-          k_sc_s[tid] = Codec::kKeyScale ? (scale * Codec::key_scale(blks[tid >> 4], G, D, g, tid & 15)) : scale;
+          k_sc_s[tid] = Codec::kKeyScale ? (scale_log2 * Codec::key_scale(blks[tid >> 4], G, D, g, tid & 15)) : scale_log2;
         } else {
-          k_sc_s[tid] = scale;
+          k_sc_s[tid] = scale_log2;
         }
       }
       cp_commit();
@@ -946,8 +967,12 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) attend_fa2_d256_kernel(Params p) {
     }
   };
 
-  // Preload K[0] together with Q_s.
-  if (ke > 0) issue_k_tile(0);
+  const bool use_sparse = (p.sparse_tiles != nullptr && p.sparse_counts != nullptr && p.sparse_max_tiles > 0);
+  const int32_t* sparse_list = use_sparse ? (p.sparse_tiles + static_cast<size_t>(tile) * p.sparse_max_tiles) : nullptr;
+  const int n_iter = use_sparse ? p.sparse_counts[tile] : ((ke + kBc - 1) / kBc);
+
+  // Preload first K tile together with Q_s.
+  if (n_iter > 0) issue_k_tile(use_sparse ? (sparse_list[0] * kBc) : 0);
   else cp_commit();
   cp_wait0();
   ts_barrier();
@@ -965,100 +990,148 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) attend_fa2_d256_kernel(Params p) {
   const bool live_r1 = tok_r1 < nt;
   const int pos_r0 = p0 + tok_r0;
   const int pos_r1 = p0 + tok_r1;
+  const int warp_max_k = (w_tok0 < nt) ? min(ke, p0 + min(w_tok0 + 16, nt)) : 0;
+  const uint32_t q_row_addr =
+      static_cast<uint32_t>(__cvta_generic_to_shared(Q_s + (w_tok0 + (lane & 15)) * kQStride));
+  const int lane_hi = lane >> 4;
+  const int lane_swz = lane & 7;
 
-  for (int k0 = 0; k0 < ke; k0 += kBc) {
+  for (int iter = 0; iter < n_iter; ++iter) {
+    const int k0 = use_sparse ? (sparse_list[iter] * kBc) : (iter * kBc);
+    const int k0_next = (iter + 1 < n_iter) ? (use_sparse ? (sparse_list[iter + 1] * kBc) : ((iter + 1) * kBc)) : -1;
     // 1) Issue V[k0] -> V_s asynchronously while computing Q * K[k0]^T + softmax!
     issue_v_tile(k0);
 
-    // 2) Q * K^T -> sc[0..1] (16 rows x 32 keys per warp), reading XOR-swizzled Q_s
-    float8 sc[2];
-    sc[0] = wmma16::zero8();
-    sc[1] = wmma16::zero8();
+    const bool warp_active = (k0 < warp_max_k);
+    Operand p0_op{}, p1_op{};
+    if (warp_active) {
+      // 2) Q * K^T -> sc[0..1] (16 rows x 32 keys per warp), reading XOR-swizzled Q_s
+      float8 sc[2];
+      sc[0] = wmma16::zero8();
+      sc[1] = wmma16::zero8();
 #pragma unroll
-    for (int st = 0; st < kSteps; ++st) {
-      Operand q_op;
-      const int c8_swz = (st * 2 + (lane >> 4)) ^ (lane & 7);
-      const uint32_t q_addr =
-          static_cast<uint32_t>(__cvta_generic_to_shared(Q_s + (w_tok0 + (lane & 15)) * kQStride + c8_swz * 8));
-      asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-                   : "=r"(q_op.u[0]), "=r"(q_op.u[1]), "=r"(q_op.u[2]), "=r"(q_op.u[3])
-                   : "r"(q_addr));
-      const Operand k0_op = wmma16::load_b(K_s + st * 16, kStride, lane);
-      const Operand k1_op = wmma16::load_b(K_s + 16 * kStride + st * 16, kStride, lane);
-      sc[0] = wmma16::mul_add(q_op, k0_op, sc[0]);
-      sc[1] = wmma16::mul_add(q_op, k1_op, sc[1]);
-    }
+      for (int st = 0; st < kSteps; ++st) {
+        Operand q_op;
+        const int c8_swz = (st * 2 + lane_hi) ^ lane_swz;
+        const uint32_t q_addr = q_row_addr + static_cast<uint32_t>(c8_swz << 4);
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                     : "=r"(q_op.u[0]), "=r"(q_op.u[1]), "=r"(q_op.u[2]), "=r"(q_op.u[3])
+                     : "r"(q_addr));
+        const Operand k0_op = wmma16::load_b(K_s + st * 16, kStride, lane);
+        const Operand k1_op = wmma16::load_b(K_s + 16 * kStride + st * 16, kStride, lane);
+        sc[0] = wmma16::mul_add(q_op, k0_op, sc[0]);
+        sc[1] = wmma16::mul_add(q_op, k1_op, sc[1]);
+      }
 
-    // 3) Online softmax over 32 keys directly into MMA A-operand registers p0_op, p1_op
-    const bool full_block = (k0 + kBc <= p0 + w_tok0 + 1) && (k0 + kBc <= ke) && (w_tok0 + 16 <= nt);
-    const bool all_fp16 = (k0 >= rv.npast);
-    float alpha0 = 1.0f, alpha1 = 1.0f;
-    Operand p0_op, p1_op;
-    {
-      const int cols[4] = {2 * t4, 2 * t4 + 1, 8 + 2 * t4, 8 + 2 * t4 + 1};
-      float x0[8];
-      float mn0 = -INFINITY;
-#pragma unroll
-      for (int jt = 0; jt < 2; ++jt) {
-        const int cbase = jt * 16;
-        const int ei[4] = {0, 1, 4, 5};
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          const int c = cbase + cols[j];
-          const int key = k0 + c;
-          float v = sc[jt][ei[j]] * (all_fp16 ? scale : k_sc_s[c]);
-          if (!full_block && !(live_r0 && key < ke && key <= pos_r0)) v = -INFINITY;
-          x0[jt * 4 + j] = v;
-          mn0 = fmaxf(mn0, v);
-        }
-      }
-      mn0 = fmaxf(mn0, ts_shfl_xor(mn0, 1));
-      mn0 = fmaxf(mn0, ts_shfl_xor(mn0, 2));
-      mn0 = fmaxf(m0, mn0);
-      alpha0 = (m0 == -INFINITY) ? 0.0f : __expf(m0 - mn0);
-      float w0[8];
-      float s0 = 0.0f;
-#pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        w0[i] = (x0[i] == -INFINITY) ? 0.0f : __expf(x0[i] - mn0);
-        s0 += w0[i];
-      }
-      s0 += ts_shfl_xor(s0, 1);
-      s0 += ts_shfl_xor(s0, 2);
-      l0 = l0 * alpha0 + s0;
-      m0 = mn0;
+      // 3) Online softmax in base-2 log space directly into MMA A-operand registers p0_op, p1_op
+      const bool full_block = (k0 + kBc <= p0 + w_tok0 + 1) && (k0 + kBc <= ke) && (w_tok0 + 16 <= nt);
+      const bool all_fp16 = (k0 >= rv.npast);
+      float alpha0 = 1.0f, alpha1 = 1.0f;
+      float w0[8], w1[8];
+      if (full_block && all_fp16) {
+        float mn0 = fmaxf(fmaxf(sc[0][0], sc[0][1]), fmaxf(sc[0][4], sc[0][5]));
+        mn0 = fmaxf(mn0, fmaxf(fmaxf(sc[1][0], sc[1][1]), fmaxf(sc[1][4], sc[1][5])));
+        mn0 = fmaxf(mn0, ts_shfl_xor(mn0, 1));
+        mn0 = fmaxf(mn0, ts_shfl_xor(mn0, 2));
+        mn0 = fmaxf(m0, mn0 * scale_log2);
+        alpha0 = (m0 == -INFINITY) ? 0.0f : fast_exp2(m0 - mn0);
+        w0[0] = fast_exp2(fmaf(sc[0][0], scale_log2, -mn0));
+        w0[1] = fast_exp2(fmaf(sc[0][1], scale_log2, -mn0));
+        w0[2] = fast_exp2(fmaf(sc[0][4], scale_log2, -mn0));
+        w0[3] = fast_exp2(fmaf(sc[0][5], scale_log2, -mn0));
+        w0[4] = fast_exp2(fmaf(sc[1][0], scale_log2, -mn0));
+        w0[5] = fast_exp2(fmaf(sc[1][1], scale_log2, -mn0));
+        w0[6] = fast_exp2(fmaf(sc[1][4], scale_log2, -mn0));
+        w0[7] = fast_exp2(fmaf(sc[1][5], scale_log2, -mn0));
+        float s0 = (w0[0] + w0[1]) + (w0[2] + w0[3]) + (w0[4] + w0[5]) + (w0[6] + w0[7]);
+        s0 += ts_shfl_xor(s0, 1);
+        s0 += ts_shfl_xor(s0, 2);
+        l0 = fmaf(l0, alpha0, s0);
+        m0 = mn0;
 
-      float x1[8];
-      float mn1 = -INFINITY;
+        float mn1 = fmaxf(fmaxf(sc[0][2], sc[0][3]), fmaxf(sc[0][6], sc[0][7]));
+        mn1 = fmaxf(mn1, fmaxf(fmaxf(sc[1][2], sc[1][3]), fmaxf(sc[1][6], sc[1][7])));
+        mn1 = fmaxf(mn1, ts_shfl_xor(mn1, 1));
+        mn1 = fmaxf(mn1, ts_shfl_xor(mn1, 2));
+        mn1 = fmaxf(m1, mn1 * scale_log2);
+        alpha1 = (m1 == -INFINITY) ? 0.0f : fast_exp2(m1 - mn1);
+        w1[0] = fast_exp2(fmaf(sc[0][2], scale_log2, -mn1));
+        w1[1] = fast_exp2(fmaf(sc[0][3], scale_log2, -mn1));
+        w1[2] = fast_exp2(fmaf(sc[0][6], scale_log2, -mn1));
+        w1[3] = fast_exp2(fmaf(sc[0][7], scale_log2, -mn1));
+        w1[4] = fast_exp2(fmaf(sc[1][2], scale_log2, -mn1));
+        w1[5] = fast_exp2(fmaf(sc[1][3], scale_log2, -mn1));
+        w1[6] = fast_exp2(fmaf(sc[1][6], scale_log2, -mn1));
+        w1[7] = fast_exp2(fmaf(sc[1][7], scale_log2, -mn1));
+        float s1 = (w1[0] + w1[1]) + (w1[2] + w1[3]) + (w1[4] + w1[5]) + (w1[6] + w1[7]);
+        s1 += ts_shfl_xor(s1, 1);
+        s1 += ts_shfl_xor(s1, 2);
+        l1 = fmaf(l1, alpha1, s1);
+        m1 = mn1;
+      } else {
+        const int cols[4] = {2 * t4, 2 * t4 + 1, 8 + 2 * t4, 8 + 2 * t4 + 1};
+        float x0[8];
+        float mn0 = -INFINITY;
 #pragma unroll
-      for (int jt = 0; jt < 2; ++jt) {
-        const int cbase = jt * 16;
-        const int ei[4] = {2, 3, 6, 7};
+        for (int jt = 0; jt < 2; ++jt) {
+          const int cbase = jt * 16;
+          const int ei[4] = {0, 1, 4, 5};
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          const int c = cbase + cols[j];
-          const int key = k0 + c;
-          float v = sc[jt][ei[j]] * (all_fp16 ? scale : k_sc_s[c]);
-          if (!full_block && !(live_r1 && key < ke && key <= pos_r1)) v = -INFINITY;
-          x1[jt * 4 + j] = v;
-          mn1 = fmaxf(mn1, v);
+          for (int j = 0; j < 4; ++j) {
+            const int c = cbase + cols[j];
+            const int key = k0 + c;
+            float v = sc[jt][ei[j]] * (all_fp16 ? scale_log2 : k_sc_s[c]);
+            if (!full_block && !(live_r0 && key < ke && key <= pos_r0)) v = -INFINITY;
+            x0[jt * 4 + j] = v;
+            mn0 = fmaxf(mn0, v);
+          }
         }
-      }
-      mn1 = fmaxf(mn1, ts_shfl_xor(mn1, 1));
-      mn1 = fmaxf(mn1, ts_shfl_xor(mn1, 2));
-      mn1 = fmaxf(m1, mn1);
-      alpha1 = (m1 == -INFINITY) ? 0.0f : __expf(m1 - mn1);
-      float w1[8];
-      float s1 = 0.0f;
+        mn0 = fmaxf(mn0, ts_shfl_xor(mn0, 1));
+        mn0 = fmaxf(mn0, ts_shfl_xor(mn0, 2));
+        mn0 = fmaxf(m0, mn0);
+        alpha0 = (m0 == -INFINITY) ? 0.0f : fast_exp2(m0 - mn0);
+        float s0 = 0.0f;
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        w1[i] = (x1[i] == -INFINITY) ? 0.0f : __expf(x1[i] - mn1);
-        s1 += w1[i];
+        for (int i = 0; i < 8; ++i) {
+          w0[i] = (x0[i] == -INFINITY) ? 0.0f : fast_exp2(x0[i] - mn0);
+          s0 += w0[i];
+        }
+        s0 += ts_shfl_xor(s0, 1);
+        s0 += ts_shfl_xor(s0, 2);
+        l0 = fmaf(l0, alpha0, s0);
+        m0 = mn0;
+
+        float x1[8];
+        float mn1 = -INFINITY;
+#pragma unroll
+        for (int jt = 0; jt < 2; ++jt) {
+          const int cbase = jt * 16;
+          const int ei[4] = {2, 3, 6, 7};
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const int c = cbase + cols[j];
+            const int key = k0 + c;
+            float v = sc[jt][ei[j]] * (all_fp16 ? scale_log2 : k_sc_s[c]);
+            if (!full_block && !(live_r1 && key < ke && key <= pos_r1)) v = -INFINITY;
+            x1[jt * 4 + j] = v;
+            mn1 = fmaxf(mn1, v);
+          }
+        }
+        mn1 = fmaxf(mn1, ts_shfl_xor(mn1, 1));
+        mn1 = fmaxf(mn1, ts_shfl_xor(mn1, 2));
+        mn1 = fmaxf(m1, mn1);
+        alpha1 = (m1 == -INFINITY) ? 0.0f : fast_exp2(m1 - mn1);
+        float s1 = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          w1[i] = (x1[i] == -INFINITY) ? 0.0f : fast_exp2(x1[i] - mn1);
+          s1 += w1[i];
+        }
+        s1 += ts_shfl_xor(s1, 1);
+        s1 += ts_shfl_xor(s1, 2);
+        l1 = fmaf(l1, alpha1, s1);
+        m1 = mn1;
       }
-      s1 += ts_shfl_xor(s1, 1);
-      s1 += ts_shfl_xor(s1, 2);
-      l1 = l1 * alpha1 + s1;
-      m1 = mn1;
 
       auto pack_h2 = [](float a, float b) -> uint32_t {
         const __half2 h = __floats2half2_rn(a, b);
@@ -1072,35 +1145,47 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) attend_fa2_d256_kernel(Params p) {
       p1_op.u[1] = pack_h2(w1[4], w1[5]);
       p1_op.u[2] = pack_h2(w0[6], w0[7]);
       p1_op.u[3] = pack_h2(w1[6], w1[7]);
-    }
 
+      if (__any_sync(0xffffffffu, alpha0 != 1.0f)) {
 #pragma unroll
-    for (int st = 0; st < kSteps; ++st) {
-      o[st][0] *= alpha0; o[st][1] *= alpha0; o[st][4] *= alpha0; o[st][5] *= alpha0;
-      o[st][2] *= alpha1; o[st][3] *= alpha1; o[st][6] *= alpha1; o[st][7] *= alpha1;
+        for (int st = 0; st < kSteps; ++st) {
+          o[st][0] *= alpha0; o[st][1] *= alpha0; o[st][4] *= alpha0; o[st][5] *= alpha0;
+        }
+      }
+      if (__any_sync(0xffffffffu, alpha1 != 1.0f)) {
+#pragma unroll
+        for (int st = 0; st < kSteps; ++st) {
+          o[st][2] *= alpha1; o[st][3] *= alpha1; o[st][6] *= alpha1; o[st][7] *= alpha1;
+        }
+      }
     }
 
     // Wait for V[k0] to land in V_s; K_s is now free for K[k0 + kBc]!
     cp_wait0();
     ts_barrier();
 
-    // 4) Prefetch K[k0 + kBc] -> K_s asynchronously while computing O += P * V[k0]!
-    if (k0 + kBc < ke) issue_k_tile(k0 + kBc);
+    // 4) Prefetch next K tile -> K_s asynchronously while computing O += P * V[k0]!
+    if (k0_next >= 0) issue_k_tile(k0_next);
 
     // 5) O += P * V (p0_op, p1_op already in registers!)
+    if (warp_active) {
 #pragma unroll
-    for (int st = 0; st < kSteps; ++st) {
-      const Operand v0_op = wmma16::load_b_transposed(V_s + st * 16, kStride, lane);
-      const Operand v1_op = wmma16::load_b_transposed(V_s + 16 * kStride + st * 16, kStride, lane);
-      o[st] = wmma16::mul_add(p0_op, v0_op, o[st]);
-      o[st] = wmma16::mul_add(p1_op, v1_op, o[st]);
+      for (int st = 0; st < kSteps; ++st) {
+        const Operand v0_op = wmma16::load_b_transposed(V_s + st * 16, kStride, lane);
+        const Operand v1_op = wmma16::load_b_transposed(V_s + 16 * kStride + st * 16, kStride, lane);
+        o[st] = wmma16::mul_add(p0_op, v0_op, o[st]);
+        o[st] = wmma16::mul_add(p1_op, v1_op, o[st]);
+      }
     }
-    if (k0 + kBc < ke) {
+    if (k0_next >= 0) {
       cp_wait0();
       ts_barrier();
     }
   }
 
+  auto pack_bf16x2 = [](float a, float b) -> uint32_t {
+    return static_cast<uint32_t>(blk_to_bf16(a)) | (static_cast<uint32_t>(blk_to_bf16(b)) << 16);
+  };
   const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
   const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
   const size_t out_r0 = static_cast<size_t>(t0 + tok_r0) * S::out_ld(p) + static_cast<size_t>(hq) * D;
@@ -1110,16 +1195,12 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) attend_fa2_d256_kernel(Params p) {
     const int c0 = st * 16 + 2 * t4;
     const int c1 = c0 + 8;
     if (live_r0) {
-      p.out[out_r0 + c0] = blk_to_bf16(o[st][0] * inv0);
-      p.out[out_r0 + c0 + 1] = blk_to_bf16(o[st][1] * inv0);
-      p.out[out_r0 + c1] = blk_to_bf16(o[st][4] * inv0);
-      p.out[out_r0 + c1 + 1] = blk_to_bf16(o[st][5] * inv0);
+      *reinterpret_cast<uint32_t*>(&p.out[out_r0 + c0]) = pack_bf16x2(o[st][0] * inv0, o[st][1] * inv0);
+      *reinterpret_cast<uint32_t*>(&p.out[out_r0 + c1]) = pack_bf16x2(o[st][4] * inv0, o[st][5] * inv0);
     }
     if (live_r1) {
-      p.out[out_r1 + c0] = blk_to_bf16(o[st][2] * inv1);
-      p.out[out_r1 + c0 + 1] = blk_to_bf16(o[st][3] * inv1);
-      p.out[out_r1 + c1] = blk_to_bf16(o[st][6] * inv1);
-      p.out[out_r1 + c1 + 1] = blk_to_bf16(o[st][7] * inv1);
+      *reinterpret_cast<uint32_t*>(&p.out[out_r1 + c0]) = pack_bf16x2(o[st][2] * inv1, o[st][3] * inv1);
+      *reinterpret_cast<uint32_t*>(&p.out[out_r1 + c1]) = pack_bf16x2(o[st][6] * inv1, o[st][7] * inv1);
     }
   }
 #else
@@ -1161,9 +1242,9 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kW * 32) attend_fa2_d256_hip_kernel(Params p) {
   const RowView rv = row_view(p, 0, false);
   if (rv.seq < 0) return;
 
-  // Reverse causal tile order: deepest tiles launch first for balanced wave completion.
-  const int tile = static_cast<int>(gridDim.x - 1u - ts_block_x());
-  const int blk_g = static_cast<int>(ts_block_y());
+  // Reverse causal tile order with head groups as fastest-varying dimension (grid.x) for balanced wave completion.
+  const int blk_g = static_cast<int>(ts_block_x());
+  const int tile = static_cast<int>(gridDim.y - 1u - ts_block_y());
   const int R = S::R(p), G = S::G(p);
   const int sub_groups = R / kW;
   const int g = blk_g / sub_groups;
@@ -1194,7 +1275,12 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kW * 32) attend_fa2_d256_hip_kernel(Params p) {
   constexpr int kLoadIters = kTotalVec8 / kThreads;
   static_assert(kTotalVec8 % kThreads == 0, "kTotalVec8 must be divisible by kThreads");
 
-  for (int k0 = 0; k0 < ke; k0 += kTile) {
+  const bool use_sparse = (p.sparse_tiles != nullptr && p.sparse_counts != nullptr && p.sparse_max_tiles > 0);
+  const int32_t* sparse_list = use_sparse ? (p.sparse_tiles + static_cast<size_t>(tile) * p.sparse_max_tiles) : nullptr;
+  const int n_iter = use_sparse ? p.sparse_counts[tile] : ((ke + kTile - 1) / kTile);
+
+  for (int iter = 0; iter < n_iter; ++iter) {
+    const int k0 = use_sparse ? (sparse_list[iter] * kTile) : (iter * kTile);
 #if defined(TS_ATTN_KV)
     const bool use_fp16_kv = (p.k_fp16 != nullptr) && (k0 >= rv.npast);
     const uint8_t* blk = nullptr;
@@ -1357,7 +1443,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kW * 32) attend_fa2_d256_hip_kernel(Params p) {
         wmma16::pin(o[st]);
       }
     }
-    if (k0 + kTile < ke) ts_barrier();
+    if (iter + 1 < n_iter) ts_barrier();
   }
 
   uint32_t bad = 0;
@@ -1380,6 +1466,285 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kW * 32) attend_fa2_d256_hip_kernel(Params p) {
 }
 #endif
 
+#if !defined(TS_PREFILL_FIXED_NS)
+// ---- Qwen4 Block-4 Sparse Attention (QSA) prefill indexer kernels ----
+
+// Summarizes every 4 consecutive raw indexer keys [4*b..4*b+3] into one block key in qsa_k_cache:
+// average(4 raw keys) -> RMSNorm(1 + k_gain) -> partial 1D NeoX RoPE (rot_dim=64) -> BF16.
+// Partial trailing blocks (< 4 tokens) are saved into qsa_k_ring for the next prefill chunk.
+TS_GLOBAL void TS_LAUNCH_BOUNDS(32) qsa_update_k_cache_kernel(Params p) {
+  const int lane = static_cast<int>(ts_thread_x());
+  const RowView rv = row_view(p, 0, false);
+  if (rv.seq < 0) return;
+  const int b_first = rv.npast >> 2;
+  const int b_last = (rv.end - 1) >> 2;
+  const int blk = b_first + static_cast<int>(ts_block_x());
+  if (blk > b_last || blk >= p.qsa_max_blocks) return;
+
+  const int k_base = p.qsa_n_heads * 128;
+  float* ring_seq = p.qsa_k_ring + static_cast<size_t>(rv.seq) * 4 * 128;
+
+  if ((blk * 4 + 3) < rv.end) {
+    float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const int pos = blk * 4 + s;
+      if (pos < rv.npast) {
+        const float* rsrc = ring_seq + s * 128;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sum[j] += rsrc[lane + j * 32];
+      } else {
+        const uint16_t* ksrc = p.qsa_qk + static_cast<size_t>(rv.tok0 + (pos - rv.npast)) * p.qsa_qk_ld + k_base;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sum[j] += blk_bf16(ksrc[lane + j * 32]);
+      }
+    }
+    float v[4];
+    float sq = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      v[j] = 0.25f * sum[j];
+      sq += attn_square(v[j]);
+    }
+    const float ss = ts_warp_sum(sq);
+    const float r = attn_norm_factor(ss, 128, p.eps);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float g = p.qsa_k_gain ? (blk_bf16(p.qsa_k_gain[lane + j * 32]) + p.gain_bias) : 1.0f;
+      v[j] = attn_norm_apply(v[j], r, g);
+    }
+    if (p.rot_dim == 64) {
+      const auto cs = rope_cs(p.turns[lane], blk * 4);
+      const float r0 = rope_rotate(cs, false, v[0], v[1]);
+      const float r1 = rope_rotate(cs, true, v[1], v[0]);
+      v[0] = r0;
+      v[1] = r1;
+    }
+    uint16_t* dst = p.qsa_k_cache + (static_cast<size_t>(rv.seq) * p.qsa_max_blocks + blk) * 128;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) dst[lane + j * 32] = blk_to_bf16(v[j]);
+  }
+}
+
+// Phase 2: saves any trailing partial block (< 4 tokens) into qsa_k_ring after all completed blocks finish reading it.
+TS_GLOBAL void TS_LAUNCH_BOUNDS(32) qsa_save_k_ring_kernel(Params p) {
+  const int lane = static_cast<int>(ts_thread_x());
+  const RowView rv = row_view(p, 0, false);
+  if (rv.seq < 0 || (rv.end & 3) == 0) return;
+  const int blk = (rv.end - 1) >> 2;
+  if (blk >= p.qsa_max_blocks) return;
+  const int k_base = p.qsa_n_heads * 128;
+  float* ring_seq = p.qsa_k_ring + static_cast<size_t>(rv.seq) * 4 * 128;
+#pragma unroll
+  for (int s = 0; s < 4; ++s) {
+    const int pos = blk * 4 + s;
+    if (pos >= rv.npast && pos < rv.end) {
+      const uint16_t* ksrc = p.qsa_qk + static_cast<size_t>(rv.tok0 + (pos - rv.npast)) * p.qsa_qk_ld + k_base;
+      float* rdst = ring_seq + s * 128;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) rdst[lane + j * 32] = blk_bf16(ksrc[lane + j * 32]);
+    }
+  }
+}
+
+// Per-Q-tile exact top-kSel K-tile selector over the compressed block-4 key cache.
+// Always retains sink K-tiles (first 64 tokens), local window K-tiles ([p0 - 256, ke)), and any unindexed tiles.
+// Outputs ascending-sorted K-tile indices into p.sparse_tiles[tile * kSel ..] and count into p.sparse_counts[tile].
+template <int kBr, int kBc, int kSel, int kMRep>
+TS_GLOBAL void TS_LAUNCH_BOUNDS(256) qsa_select_tiles_kernel(Params p) {
+  static_assert(kBc % 4 == 0, "K-tile width must be a multiple of block-4");
+  static_assert((kSel & (kSel - 1)) == 0 && kSel <= 128, "kSel must be a power of 2 <= 128");
+  constexpr int kN = 2 * kSel;
+  constexpr int kBlocksPerTile = kBc / 4;
+  constexpr int kSinkTiles = 64 / kBc;
+
+  const int tid = static_cast<int>(ts_thread_x());
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int tile = static_cast<int>(ts_block_x());
+
+  const RowView rv = row_view(p, 0, false);
+  if (rv.seq < 0) return;
+
+  const int t0 = rv.tok0 + tile * kBr;
+  const int p0 = rv.npast + tile * kBr;
+  const int nt = min(kBr, rv.end - p0);
+  if (nt <= 0) return;
+  const int ke = min(rv.end, p0 + nt);
+  const int num_ktiles = (ke + kBc - 1) / kBc;
+
+  int32_t* out_tiles = p.sparse_tiles + static_cast<size_t>(tile) * kSel;
+  if (num_ktiles <= kSel) {
+    if (tid < num_ktiles) out_tiles[tid] = tid;
+    if (tid == 0) p.sparse_counts[tile] = num_ktiles;
+    return;
+  }
+
+  // Sum of the 4 normalized + rotated indexer Q heads per representative query (linear in inner product).
+  TS_SHARED float q_sum[kMRep][128];
+  TS_SHARED float top_sc[kN];
+  TS_SHARED int32_t top_id[kN];
+
+  // Step 1: Preprocess kMRep representative queries in this Q-tile (one warp per query).
+  if (warp < kMRep) {
+    const int r_off = min(((warp * 2 + 1) * kBr) / (2 * kMRep), nt - 1);
+    const int rpos = p0 + r_off;
+    const uint16_t* qrow = p.qsa_qk + static_cast<size_t>(t0 + r_off) * p.qsa_qk_ld;
+    float qacc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const auto cs = (p.rot_dim == 64) ? rope_cs(p.turns[lane], rpos) : rope_cs(0, 0);
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+      const uint16_t* qh = qrow + h * 128;
+      float v[4];
+      float sq = 0.0f;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        v[j] = blk_bf16(qh[lane + j * 32]);
+        sq += attn_square(v[j]);
+      }
+      const float ss = ts_warp_sum(sq);
+      const float r = attn_norm_factor(ss, 128, p.eps);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float g = p.qsa_q_gain ? (blk_bf16(p.qsa_q_gain[lane + j * 32]) + p.gain_bias) : 1.0f;
+        v[j] = attn_norm_apply(v[j], r, g);
+      }
+      if (p.rot_dim == 64) {
+        const float r0 = rope_rotate(cs, false, v[0], v[1]);
+        const float r1 = rope_rotate(cs, true, v[1], v[0]);
+        v[0] = r0;
+        v[1] = r1;
+      }
+#pragma unroll
+      for (int j = 0; j < 4; ++j) qacc[j] += v[j];
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) q_sum[warp][lane + j * 32] = qacc[j];
+  }
+  if (tid < kSel) {
+    top_sc[tid] = -INFINITY;
+    top_id[tid] = -1;
+  }
+  ts_barrier();
+
+  auto bitonic_sort = [&](int n, bool by_score) {
+    for (int size = 2; size <= n; size <<= 1) {
+      for (int stride = size >> 1; stride > 0; stride >>= 1) {
+        if (tid < n) {
+          const int ixj = tid ^ stride;
+          if (ixj > tid) {
+            const bool asc = ((tid & size) == 0);
+            bool a_before_b;
+            if (by_score) {
+              a_before_b = (top_sc[tid] > top_sc[ixj]) ||
+                           (top_sc[tid] == top_sc[ixj] && (top_id[ixj] < 0 || (top_id[tid] >= 0 && top_id[tid] < top_id[ixj])));
+            } else {
+              if (top_id[tid] < 0) a_before_b = false;
+              else if (top_id[ixj] < 0) a_before_b = true;
+              else a_before_b = (top_id[tid] < top_id[ixj]);
+            }
+            if (asc ? !a_before_b : a_before_b) {
+              const float tsc = top_sc[tid];
+              top_sc[tid] = top_sc[ixj];
+              top_sc[ixj] = tsc;
+              const int32_t tidv = top_id[tid];
+              top_id[tid] = top_id[ixj];
+              top_id[ixj] = tidv;
+            }
+          }
+        }
+        ts_barrier();
+      }
+    }
+  };
+
+  // Step 2: Stream K-tiles in batches of kSel, merging into top_sc[0..kSel-1].
+  const int n_completed_blocks = min(rv.end >> 2, p.qsa_max_blocks);
+  const int valid_lim = (p.qsa_valid_blocks >= 0) ? min(p.qsa_valid_blocks, n_completed_blocks) : n_completed_blocks;
+  const uint16_t* k_cache_seq = p.qsa_k_cache + static_cast<size_t>(rv.seq) * p.qsa_max_blocks * 128;
+
+  for (int base = 0; base < num_ktiles; base += kSel) {
+    for (int i = warp; i < kSel; i += 8) {
+      const int kt = base + i;
+      if (kt >= num_ktiles) {
+        if (lane == 0) {
+          top_sc[kSel + i] = -INFINITY;
+          top_id[kSel + i] = -1;
+        }
+      } else {
+        const bool is_forced = (kt < kSinkTiles) || ((kt + 1) * kBc > p0 - 256) || ((kt + 1) * kBlocksPerTile > valid_lim);
+        if (is_forced) {
+          if (lane == 0) {
+            top_sc[kSel + i] = 1e30f;
+            top_id[kSel + i] = kt;
+          }
+        } else {
+          float best = -INFINITY;
+          for (int sb = 0; sb < kBlocksPerTile; ++sb) {
+            const int blk = kt * kBlocksPerTile + sb;
+            if (blk >= valid_lim) break;
+            const uint16_t* kb = k_cache_seq + static_cast<size_t>(blk) * 128;
+            const float k0 = blk_bf16(kb[lane]);
+            const float k1 = blk_bf16(kb[lane + 32]);
+            const float k2 = blk_bf16(kb[lane + 64]);
+            const float k3 = blk_bf16(kb[lane + 96]);
+#pragma unroll
+            for (int m = 0; m < kMRep; ++m) {
+              const float* qp = q_sum[m];
+              const float partial = fmaf(k0, qp[lane], fmaf(k1, qp[lane + 32], fmaf(k2, qp[lane + 64], k3 * qp[lane + 96])));
+              const float sc = ts_warp_sum(partial);
+              best = fmaxf(best, sc);
+            }
+          }
+          if (lane == 0) {
+            top_sc[kSel + i] = best;
+            top_id[kSel + i] = kt;
+          }
+        }
+      }
+    }
+    ts_barrier();
+    bitonic_sort(kN, true);
+  }
+
+  // Step 3: Sort the selected kSel tile IDs ascending for monotonic KV access.
+  bitonic_sort(kSel, false);
+  if (tid < kSel && top_id[tid] >= 0) out_tiles[tid] = top_id[tid];
+  if (tid == 0) p.sparse_counts[tile] = kSel;
+}
+
+inline int32_t* qsa_acquire_tile_scratch(int need_ints) {
+  static constexpr int kMaxScratchInts = 1024 * 1024;  // 4 MiB (up to 8192 Q-tiles x 128 K-tiles)
+  if (need_ints > kMaxScratchInts) return nullptr;
+  static std::mutex mu;
+  static std::atomic<int32_t*> scratch[16];
+  int dev = 0;
+#if defined(TS_DEVICE_CUDA)
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return nullptr;
+#else
+  if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 16) return nullptr;
+#endif
+  int32_t* cur = scratch[dev].load(std::memory_order_acquire);
+  if (cur) return cur;
+  std::lock_guard<std::mutex> lock(mu);
+  cur = scratch[dev].load(std::memory_order_relaxed);
+  if (!cur) {
+    void* ptr = nullptr;
+    const size_t bytes = static_cast<size_t>(kMaxScratchInts) * sizeof(int32_t);
+#if defined(TS_DEVICE_CUDA)
+    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+    (void)cudaThreadExchangeStreamCaptureMode(&mode);
+    if (cudaMalloc(&ptr, bytes) == cudaSuccess) cur = static_cast<int32_t*>(ptr);
+    (void)cudaThreadExchangeStreamCaptureMode(&mode);
+#else
+    if (hipMalloc(&ptr, bytes) == hipSuccess) cur = static_cast<int32_t*>(ptr);
+#endif
+    if (cur) scratch[dev].store(cur, std::memory_order_release);
+  }
+  return cur;
+}
+#endif  // !TS_PREFILL_FIXED_NS
+
 // ---- launch ----------------------------------------------------------------------------------------------------------
 
 template <class S, class Codec>
@@ -1388,11 +1753,11 @@ Status launch_attend(backend::Stream& stream, const Params& p, unsigned tiles) {
   const int R = p.R;
   if constexpr (S::D <= 128) {
     if (R % 4 == 0)
-      return TS_LAUNCH((attend_kernel<S, Codec, 4>), dim3(tiles, G * static_cast<unsigned>(R / 4), nsplit), dim3(128), 0, stream, p);
+      return TS_LAUNCH((attend_kernel<S, Codec, 4>), dim3(G * static_cast<unsigned>(R / 4), tiles, nsplit), dim3(128), 0, stream, p);
     if (R % 3 == 0)
-      return TS_LAUNCH((attend_kernel<S, Codec, 3>), dim3(tiles, G * static_cast<unsigned>(R / 3), nsplit), dim3(96), 0, stream, p);
+      return TS_LAUNCH((attend_kernel<S, Codec, 3>), dim3(G * static_cast<unsigned>(R / 3), tiles, nsplit), dim3(96), 0, stream, p);
     if (R % 2 == 0)
-      return TS_LAUNCH((attend_kernel<S, Codec, 2>), dim3(tiles, G * static_cast<unsigned>(R / 2), nsplit), dim3(64), 0, stream, p);
+      return TS_LAUNCH((attend_kernel<S, Codec, 2>), dim3(G * static_cast<unsigned>(R / 2), tiles, nsplit), dim3(64), 0, stream, p);
   }
   size_t dyn_smem = 0;
 #if defined(TS_DEVICE_CUDA)
@@ -1410,15 +1775,15 @@ Status launch_attend(backend::Stream& stream, const Params& p, unsigned tiles) {
         }
       }
       if (ok6 > 0) {
-        return TS_LAUNCH((attend_kernel<S, Codec, 6>), dim3(tiles, G * static_cast<unsigned>(R / 6), nsplit), dim3(192),
+        return TS_LAUNCH((attend_kernel<S, Codec, 6>), dim3(G * static_cast<unsigned>(R / 6), tiles, nsplit), dim3(192),
                          kQDyn6, stream, p);
       }
     }
     if (R % 3 == 0)
-      return TS_LAUNCH((attend_kernel<S, Codec, 3>), dim3(tiles, G * static_cast<unsigned>(R / 3), nsplit), dim3(96), 0,
+      return TS_LAUNCH((attend_kernel<S, Codec, 3>), dim3(G * static_cast<unsigned>(R / 3), tiles, nsplit), dim3(96), 0,
                        stream, p);
     if (R % 2 == 0)
-      return TS_LAUNCH((attend_kernel<S, Codec, 2>), dim3(tiles, G * static_cast<unsigned>(R / 2), nsplit), dim3(64), 0,
+      return TS_LAUNCH((attend_kernel<S, Codec, 2>), dim3(G * static_cast<unsigned>(R / 2), tiles, nsplit), dim3(64), 0,
                        stream, p);
   }
   if constexpr (S::D > 256) {
@@ -1435,12 +1800,20 @@ Status launch_attend(backend::Stream& stream, const Params& p, unsigned tiles) {
     }
   }
 #endif
-  return TS_LAUNCH((attend_kernel<S, Codec, 1>), dim3(tiles, G * static_cast<unsigned>(R), nsplit), dim3(32), dyn_smem, stream, p);
+  return TS_LAUNCH((attend_kernel<S, Codec, 1>), dim3(G * static_cast<unsigned>(R), tiles, nsplit), dim3(32), dyn_smem, stream, p);
 }
 
 template <class S>
 Status launch(backend::Stream& stream, const Params& p) {
   const unsigned T = static_cast<unsigned>(p.tokens), G = static_cast<unsigned>(p.G), H = static_cast<unsigned>(p.G * p.R);
+#if !defined(TS_PREFILL_FIXED_NS)
+  if (p.qsa_qk && p.qsa_update_cache && p.qsa_k_cache && p.qsa_k_ring && p.rows == 1 && p.qsa_head_dim == 128 &&
+      p.qsa_compress == 4) {
+    const unsigned cand_blocks = (T + 3u) / 4u + 1u;
+    TS_RETURN_IF_ERROR(TS_LAUNCH(qsa_update_k_cache_kernel, dim3(cand_blocks, 1, 1), dim3(32), 0, stream, p));
+    TS_RETURN_IF_ERROR(TS_LAUNCH(qsa_save_k_ring_kernel, dim3(1, 1, 1), dim3(32), 0, stream, p));
+  }
+#endif
 #if defined(TS_ATTN_KV)
   TS_RETURN_IF_ERROR(TS_LAUNCH((post_kernel<S, TS_ATTN_KV>), dim3(T, G), dim3(kPostThreads), 0, stream, p));
 #if defined(TS_DEVICE_CUDA)
@@ -1460,7 +1833,22 @@ Status launch(backend::Stream& stream, const Params& p) {
       }
       if (ok_fa2 > 0) {
         const unsigned tiles128 = (T + 127u) / 128u;
-        return TS_LAUNCH((attend_fa2_d256_kernel<S, TS_ATTN_KV>), dim3(tiles128, H, 1), dim3(256), kFa2Smem, stream, p);
+        Params p_fa2 = p;
+#if !defined(TS_PREFILL_FIXED_NS)
+        if (p.qsa_qk && p.qsa_k_cache && p.kv_len > p.qsa_budget && p.qsa_head_dim == 128 && p.qsa_compress == 4 &&
+            p.qsa_n_heads == 4) {
+          constexpr int kSel = 64;
+          const int need = static_cast<int>(tiles128) * (kSel + 1);
+          if (int32_t* sc = qsa_acquire_tile_scratch(need)) {
+            p_fa2.sparse_tiles = sc;
+            p_fa2.sparse_counts = sc + static_cast<size_t>(tiles128) * kSel;
+            p_fa2.sparse_max_tiles = kSel;
+            TS_RETURN_IF_ERROR(TS_LAUNCH((qsa_select_tiles_kernel<128, 32, kSel, 8>), dim3(tiles128, 1, 1), dim3(256), 0,
+                                         stream, p_fa2));
+          }
+        }
+#endif
+        return TS_LAUNCH((attend_fa2_d256_kernel<S, TS_ATTN_KV>), dim3(H, tiles128, 1), dim3(256), kFa2Smem, stream, p_fa2);
       }
     }
   }
@@ -1468,13 +1856,28 @@ Status launch(backend::Stream& stream, const Params& p) {
   if constexpr (S::D == 256) {
     if (p.rows == 1 && p.tokens >= 256 && p.window == 0 && !p.out_f32) {
       const unsigned tiles16 = (T + kTile - 1u) / kTile;
+      Params p_fa2 = p;
+#if !defined(TS_PREFILL_FIXED_NS)
+      if (p.qsa_qk && p.qsa_k_cache && p.kv_len > p.qsa_budget && p.qsa_head_dim == 128 && p.qsa_compress == 4 &&
+          p.qsa_n_heads == 4) {
+        constexpr int kSel = 128;
+        const int need = static_cast<int>(tiles16) * (kSel + 1);
+        if (int32_t* sc = qsa_acquire_tile_scratch(need)) {
+          p_fa2.sparse_tiles = sc;
+          p_fa2.sparse_counts = sc + static_cast<size_t>(tiles16) * kSel;
+          p_fa2.sparse_max_tiles = kSel;
+          TS_RETURN_IF_ERROR(TS_LAUNCH((qsa_select_tiles_kernel<16, 16, kSel, 4>), dim3(tiles16, 1, 1), dim3(256), 0,
+                                       stream, p_fa2));
+        }
+      }
+#endif
       if (p.R % 8 == 0 && tiles16 * G >= 128u) {
         return TS_LAUNCH((attend_fa2_d256_hip_kernel<S, TS_ATTN_KV, 8>),
-                         dim3(tiles16, G * static_cast<unsigned>(p.R / 8), 1), dim3(256), 0, stream, p);
+                         dim3(G * static_cast<unsigned>(p.R / 8), tiles16, 1), dim3(256), 0, stream, p_fa2);
       }
       if (p.R % 4 == 0) {
         return TS_LAUNCH((attend_fa2_d256_hip_kernel<S, TS_ATTN_KV, 4>),
-                         dim3(tiles16, G * static_cast<unsigned>(p.R / 4), 1), dim3(128), 0, stream, p);
+                         dim3(G * static_cast<unsigned>(p.R / 4), tiles16, 1), dim3(128), 0, stream, p_fa2);
       }
     }
   }
@@ -1485,13 +1888,28 @@ Status launch(backend::Stream& stream, const Params& p) {
   if constexpr (S::D == 256) {
     if (p.rows == 1 && p.tokens >= 256 && p.window == 0 && !p.out_f32) {
       const unsigned tiles16 = (T + kTile - 1u) / kTile;
+      Params p_fa2 = p;
+#if !defined(TS_PREFILL_FIXED_NS)
+      if (p.qsa_qk && p.qsa_k_cache && p.kv_len > p.qsa_budget && p.qsa_head_dim == 128 && p.qsa_compress == 4 &&
+          p.qsa_n_heads == 4) {
+        constexpr int kSel = 128;
+        const int need = static_cast<int>(tiles16) * (kSel + 1);
+        if (int32_t* sc = qsa_acquire_tile_scratch(need)) {
+          p_fa2.sparse_tiles = sc;
+          p_fa2.sparse_counts = sc + static_cast<size_t>(tiles16) * kSel;
+          p_fa2.sparse_max_tiles = kSel;
+          TS_RETURN_IF_ERROR(TS_LAUNCH((qsa_select_tiles_kernel<16, 16, kSel, 4>), dim3(tiles16, 1, 1), dim3(256), 0,
+                                       stream, p_fa2));
+        }
+      }
+#endif
       if (p.R % 8 == 0 && tiles16 * G >= 128u) {
         return TS_LAUNCH((attend_fa2_d256_hip_kernel<S, KvFp16, 8>),
-                         dim3(tiles16, G * static_cast<unsigned>(p.R / 8), 1), dim3(256), 0, stream, p);
+                         dim3(G * static_cast<unsigned>(p.R / 8), tiles16, 1), dim3(256), 0, stream, p_fa2);
       }
       if (p.R % 4 == 0) {
         return TS_LAUNCH((attend_fa2_d256_hip_kernel<S, KvFp16, 4>),
-                         dim3(tiles16, G * static_cast<unsigned>(p.R / 4), 1), dim3(128), 0, stream, p);
+                         dim3(G * static_cast<unsigned>(p.R / 4), tiles16, 1), dim3(128), 0, stream, p_fa2);
       }
     }
   }
@@ -1612,6 +2030,19 @@ Status attn_prefill(backend::Stream& stream, const AttnShape& shape, const AttnO
 #endif
   p.q = static_cast<uint16_t*>(a.workspace);
   p.part = reinterpret_cast<float*>(static_cast<uint8_t*>(a.workspace) + (static_cast<size_t>(p.tokens) * qdim * 2 + 255) / 256 * 256);
+  p.qsa_qk = a.qsa.qk;
+  p.qsa_qk_ld = a.qsa.qk_ld;
+  p.qsa_q_gain = a.qsa.q_gain;
+  p.qsa_k_gain = a.qsa.k_gain;
+  p.qsa_k_cache = a.qsa.k_cache;
+  p.qsa_k_ring = a.qsa.k_ring;
+  p.qsa_max_blocks = a.qsa.max_blocks;
+  p.qsa_n_heads = a.qsa.n_heads;
+  p.qsa_head_dim = a.qsa.head_dim;
+  p.qsa_compress = a.qsa.compress_ratio;
+  p.qsa_budget = a.qsa.budget;
+  p.qsa_valid_blocks = a.qsa.valid_blocks;
+  p.qsa_update_cache = a.qsa.update_cache;
 #if defined(TS_PREFILL_FIXED_NS)
   return prefill_detail::launch<prefill_detail::Shape<TS_PREFILL_FIXED_HQ / TS_PREFILL_FIXED_HKV, TS_PREFILL_FIXED_D>>(stream, p);
 #else

@@ -72,6 +72,7 @@ Status BlockAttention::run(backend::Stream& stream, const AttentionArgs& a) {
     p.workspace = workspace_.data();
     p.out = a.out;
     p.out_ld = a.out_ld;
+    p.qsa = a.qsa;
     return blocks::attn_prefill_kv(stream, block_.shape(), block_.options(), p, kv);
   }
   blocks::AttnLayer layer;

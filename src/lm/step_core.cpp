@@ -27,6 +27,53 @@ bool can_fast_argmax(const SampleParams& p) {
          p.presence_penalty == 0.0f && p.frequency_penalty == 0.0f && p.repetition_penalty == 1.0f;
 }
 
+// Multi-window prompt-lookup suffix matcher over fed + last_id.
+// Tries suffix windows W = 6, 4 in descending order (W >= 4 avoids short-prompt false positives).
+// Returns the number of drafted tokens written to out_draft (0 if no high-confidence match).
+int match_prompt_lookup(const std::vector<int32_t>& fed, int32_t last_id, int max_k, bool allow_w3,
+                        const std::vector<int32_t>& stop_ids, int32_t* out_draft, int* out_win) {
+  (void)allow_w3;
+  if (max_k <= 0) return 0;
+  const size_t n = fed.size();
+  constexpr size_t kMaxScan = 32768;
+  constexpr int kWindows[2] = {6, 4};
+  auto is_stop = [&](int32_t id) { return std::find(stop_ids.begin(), stop_ids.end(), id) != stop_ids.end(); };
+
+  for (int w : kWindows) {
+    if (w == 3 && !allow_w3) continue;
+    const int min_cont = (w >= 4) ? 1 : 2;
+    if (n < static_cast<size_t>(w + min_cont)) continue;
+    const size_t min_end = std::max(static_cast<size_t>(w - 1), n > kMaxScan ? n - kMaxScan : size_t{0});
+    const size_t max_end = n - 1 - static_cast<size_t>(min_cont);
+    if (max_end < min_end) continue;
+    for (size_t end_idx = max_end + 1; end_idx-- > min_end;) {
+      if (fed[end_idx] != last_id) continue;
+      bool match = true;
+      for (int j = 1; j < w; ++j) {
+        if (fed[end_idx - static_cast<size_t>(j)] != fed[n - static_cast<size_t>(j)]) {
+          match = false;
+          break;
+        }
+      }
+      if (!match) continue;
+      const int avail = static_cast<int>(n - (end_idx + 1));
+      const int w_cap = (w >= 4) ? max_k : std::min(max_k, 4);
+      int k_out = std::min(w_cap, avail);
+      for (int i = 0; i < k_out; ++i) {
+        const int32_t tok = fed[end_idx + 1 + static_cast<size_t>(i)];
+        out_draft[i] = tok;
+        if (is_stop(tok)) {
+          k_out = i + 1;
+          break;
+        }
+      }
+      if (out_win) *out_win = w;
+      return k_out;
+    }
+  }
+  return 0;
+}
+
 }  // namespace
 
 int StepCore::kv_bucket(int len, int max_context) {
@@ -147,6 +194,10 @@ Status StepCore::init() {
   seq_view_.error = last_err_.as<uint32_t>() + S;
   seq_view_.max_seqs = opt_.max_seqs;
   spec_max_batch_ = 1;
+  prompt_lookup_ = opt_.spec_prompt_lookup;
+  if (const int pl_env = static_cast<int>(env_int("TS_PROMPT_LOOKUP", -1)); pl_env >= 0) {
+    prompt_lookup_ = (pl_env != 0);
+  }
   if (model_.forward->has_mtp()) {
     spec_max_batch_ = std::min(opt_.max_batch, 8);
     if (fixed_view_.stride > 0) {
@@ -167,6 +218,7 @@ Status StepCore::init() {
   TS_RETURN_IF_ERROR(init_batch(&dec_, opt_.max_batch, opt_.max_batch));
   TS_RETURN_IF_ERROR(init_batch(&head_, verify_rows, verify_rows));
   if (model_.forward->has_mtp()) {
+    TS_RETURN_IF_ERROR(init_batch(&mtp_sync_, opt_.max_batch, limits_.max_tokens));
     for (int j = 0; j < kMaxMtpDraft; ++j) TS_RETURN_IF_ERROR(init_batch(&mtp_[j], spec_max_batch_, spec_max_batch_));
     if (fixed_view_.stride > 0)
       TS_RETURN_IF_ERROR(
@@ -277,6 +329,13 @@ Status StepCore::admit(int seq, int cap) {
 Status StepCore::remove_sequence(int seq) {
   if (!in_use(seq)) return invalid_argument("sequence %d is not in use", seq);
   const Status s = lost_.is_ok() ? sync() : lost_;  // no queued work may use the blocks when they are handed out again
+  const Seq& st = seqs_[static_cast<size_t>(seq)];
+  if (st.lookup_hits > 0) {
+    TS_LOG_REQUEST("lm: seq %d prompt-lookup: %llu hits, %llu accepted (of %llu drafted)", seq,
+                   static_cast<unsigned long long>(st.lookup_hits),
+                   static_cast<unsigned long long>(st.lookup_accepted),
+                   static_cast<unsigned long long>(st.lookup_drafted));
+  }
   kv_.release(seq);
   seqs_[static_cast<size_t>(seq)] = Seq{};
   if (std::find(dec_seqs_.begin(), dec_seqs_.end(), seq) != dec_seqs_.end()) dec_seqs_.clear();
@@ -482,6 +541,28 @@ Status StepCore::run_prefill(int seq, const int32_t* ids, int n, bool want_logit
       TS_RETURN_IF_ERROR(model_.sampler->sample(s, sa));
       TS_RETURN_IF_ERROR(model_.ops->step_end(s, 1, a.step.row_seq, sa.out_token, last_err_.as<int32_t>(), nullptr, nullptr, nullptr));
     }
+    if (model_.forward->has_mtp() && T >= 2) {
+      const int mt = T - 1;
+      const int poff = model_.forward->mtp_pos_offset();
+      if (st.npast + poff + mt <= st.cap) {
+        // Dedicated mtp_sync_ staging buffer: the chunk-start sync() guarantees any previous chunk's
+        // mtp_sync_kv DMA has completed, so no mid-chunk sync is needed here.
+        mtp_sync_.h_seq[0] = seq;
+        mtp_sync_.h_npast[0] = st.npast + poff;
+        mtp_sync_.h_ntok[0] = mt;
+        mtp_sync_.h_tok0[0] = 0;
+        mtp_sync_.h_tok0[1] = mt;
+        mtp_sync_.h_logit[0] = -1;
+        for (int i = 0; i < mt; ++i) {
+          mtp_sync_.h_row[i] = 0;
+          mtp_sync_.h_pos[i] = st.npast + i + poff;
+          mtp_sync_.h_ids[i] = ids[t0 + i + 1];
+        }
+        TS_RETURN_IF_ERROR(dev_.copy_to_device_async(mtp_sync_.dev, 0, mtp_sync_.host.data(), mtp_sync_.host.size(), s));
+        ForwardArgs ma = forward_args(mtp_sync_, 1, mt, false, st.npast + poff + mt, false);
+        TS_RETURN_IF_ERROR(model_.forward->mtp_sync_kv(s, ma));
+      }
+    }
     if (after_chunk) TS_RETURN_IF_ERROR(after_chunk(st.npast, T));
     st.npast += T;
     st.fed.insert(st.fed.end(), ids + t0, ids + t0 + T);
@@ -509,7 +590,7 @@ Status StepCore::set_batch(const std::vector<int>& seqs) {
     dec_.h_logit[b] = live ? b : -1;
     dec_.h_row[b] = live ? b : -1;
     dec_.h_pos[b] = live ? st->npast + st->rope_delta : 0;
-    dec_.h_ids[b] = 0;
+    dec_.h_ids[b] = live ? st->last_id : 0;
     model_.sampler->encode(live ? st->params : SampleParams{}, h_params_.as<uint8_t>() + static_cast<size_t>(b) * pb);
   }
   dec_.h_tok0[dec_.rows_cap] = n;
@@ -519,7 +600,6 @@ Status StepCore::set_batch(const std::vector<int>& seqs) {
   TS_RETURN_IF_ERROR(dev_.copy_to_device_async(dec_.dev, 0, dec_.host.data(), dec_.host.size(), *stream_));
   TS_RETURN_IF_ERROR(dev_.copy_to_device_async(params_dec_, 0, h_params_.data(), static_cast<size_t>(opt_.max_batch) * pb, *stream_));
   TS_RETURN_IF_ERROR(model_.ops->gather_inputs(*stream_, B, dec_.view.row_seq, last_err_.as<int32_t>(), dec_.d_ids));
-  TS_RETURN_IF_ERROR(sync());
   dec_seqs_ = seqs;
   dec_rows_ = B;
   return Status::ok();
@@ -572,17 +652,21 @@ Status StepCore::decode(const std::vector<int>& seqs, const std::vector<bool>& w
 }
 
 Status StepCore::run_decode(const std::vector<int>& seqs, const std::vector<bool>& want_logits, StepTokens* out) {
+  bool batch_reset = false;
   if (seqs != dec_seqs_) {
     dec_seqs_.clear();
     TS_RETURN_IF_ERROR(set_batch(seqs));
+    batch_reset = true;
   }
   int len = 1;
   for (int q : seqs) len = std::max(len, seqs_[static_cast<size_t>(q)].npast + 1);
   const int kvb = kv_bucket(len, opt_.max_context);
-  for (size_t i = 0; i < seqs.size(); ++i) {
-    const Seq& st = seqs_[static_cast<size_t>(seqs[i])];
-    dec_.h_npast[i] = st.npast;
-    dec_.h_ids[i] = st.last_id;
+  if (!batch_reset) {
+    for (size_t i = 0; i < seqs.size(); ++i) {
+      const Seq& st = seqs_[static_cast<size_t>(seqs[i])];
+      dec_.h_npast[i] = st.npast;
+      dec_.h_ids[i] = st.last_id;
+    }
   }
   const ForwardArgs prep_args = forward_args(dec_, dec_rows_, dec_rows_, true, kvb, true);
   if (opt_.graphs && model_.forward->supports_graphs()) {
@@ -828,22 +912,51 @@ Status StepCore::run_speculate(int seq, int k, const std::vector<int32_t>& stop_
   backend::Stream& s = *stream_;
   auto is_stop = [&](int32_t id) { return std::find(stop_ids.begin(), stop_ids.end(), id) != stop_ids.end(); };
 
-  // 1-3. Stage draft, verify forward, and verify head metadata before launching the CUDA graph.
-  const int ntok = k + 1;
-  for (int j = 0; j < k; ++j) {
-    const int mpos = std::max(0, st.npast - 1 + j);
-    mtp_[j].h_seq[0] = seq;
-    mtp_[j].h_npast[0] = mpos;
-    mtp_[j].h_ntok[0] = 1;
-    mtp_[j].h_tok0[0] = 0;
-    mtp_[j].h_tok0[1] = 1;
-    mtp_[j].h_logit[0] = 0;
-    mtp_[j].h_row[0] = 0;
-    mtp_[j].h_pos[0] = mpos;
-    mtp_[j].h_ids[0] = st.last_id;
-    TS_RETURN_IF_ERROR(dev_.copy_to_device_async(mtp_[j].dev, 0, mtp_[j].host.data(), mtp_[j].host.size(), s));
+  // 0. Zero-cost multi-window prompt-lookup drafter (only active when enabled via --spec-tokens=auto or TS_PROMPT_LOOKUP=1).
+  int k_eff = k;
+  int lookup_win = 0;
+  bool use_lookup = false;
+  int32_t lookup_draft[kMaxMtpDraft];
+  if (prompt_lookup_) {
+    const int max_lookup_k = std::min(kMaxMtpDraft, st.cap - st.npast - 1);
+    const bool allow_w3 = (st.lookup_w3_cooldown <= 0);
+    if (st.lookup_w3_cooldown > 0) --st.lookup_w3_cooldown;
+    const int k_lookup = match_prompt_lookup(st.fed, st.last_id, max_lookup_k, allow_w3, stop_ids, lookup_draft, &lookup_win);
+    if (k_lookup >= 1) {
+      use_lookup = true;
+      k_eff = k_lookup;
+    }
   }
-  TS_RETURN_IF_ERROR(dev_.copy_to_device_async(spec_ids_, 0, mtp_[0].h_ids, 4, s));
+
+  // 1-3. Stage draft (skipped on prompt-lookup hit), verify forward, and verify head metadata.
+  const int ntok = k_eff + 1;
+  const int poff = model_.forward->mtp_pos_offset();
+  int32_t* h_spec_all = h_spec_ids_.as<int32_t>();
+  int32_t* h_draft = h_spec_all + 1;
+  const int target_off = kMaxMtpDraft + 1;
+  int32_t* h_target = h_spec_all + target_off;
+
+  if (!use_lookup) {
+    for (int j = 0; j < k_eff; ++j) {
+      const int mpos = std::max(0, st.npast - 1 + poff + j);
+      mtp_[j].h_seq[0] = seq;
+      mtp_[j].h_npast[0] = mpos;
+      mtp_[j].h_ntok[0] = 1;
+      mtp_[j].h_tok0[0] = 0;
+      mtp_[j].h_tok0[1] = 1;
+      mtp_[j].h_logit[0] = 0;
+      mtp_[j].h_row[0] = 0;
+      mtp_[j].h_pos[0] = mpos;
+      mtp_[j].h_ids[0] = st.last_id;
+      TS_RETURN_IF_ERROR(dev_.copy_to_device_async(mtp_[j].dev, 0, mtp_[j].host.data(), mtp_[j].host.size(), s));
+    }
+    TS_RETURN_IF_ERROR(dev_.copy_to_device_async(spec_ids_, 0, mtp_[0].h_ids, 4, s));
+  } else {
+    h_spec_all[0] = st.last_id;
+    for (int j = 0; j < k_eff; ++j) h_draft[j] = lookup_draft[j];
+    TS_RETURN_IF_ERROR(dev_.copy_to_device_async(spec_ids_, 0, h_spec_all, static_cast<size_t>(ntok) * 4, s));
+  }
+
   pf_.h_seq[0] = seq;
   pf_.h_npast[0] = st.npast;
   pf_.h_ntok[0] = ntok;
@@ -855,6 +968,10 @@ Status StepCore::run_speculate(int seq, int k, const std::vector<int32_t>& stop_
     pf_.h_pos[i] = st.npast + i;
     pf_.h_ids[i] = 0;
   }
+  if (use_lookup) {
+    pf_.h_ids[0] = st.last_id;
+    for (int j = 0; j < k_eff; ++j) pf_.h_ids[1 + j] = lookup_draft[j];
+  }
   for (int r = 0; r < head_.rows_cap; ++r) {
     const bool live = r < ntok;
     head_.h_seq[r] = live ? seq : -1;
@@ -865,51 +982,64 @@ Status StepCore::run_speculate(int seq, int k, const std::vector<int32_t>& stop_
 
   const int kvb = kv_bucket(st.npast + ntok, opt_.max_context);
   const bool greedy = can_fast_argmax(st.params);
+  const bool couple = !greedy && model_.sampler->supports_spec_rng();
   if (!greedy) {
     const size_t pb = model_.sampler->params_bytes();
     uint8_t* hp = h_params_.as<uint8_t>() + static_cast<size_t>(opt_.max_batch) * pb;
     model_.sampler->encode(st.params, hp);
     TS_RETURN_IF_ERROR(dev_.copy_to_device_async(params_pf_, 0, hp, pb, s));
   }
-  int32_t* h_draft = h_spec_ids_.as<int32_t>() + 1;
-  const int target_off = kMaxMtpDraft + 1;
-  int32_t* h_target = h_spec_ids_.as<int32_t>() + target_off;
-  if (model_.forward->needs_host_verify_ids()) {
+
+  if (use_lookup) {
+    // Prompt-lookup hit: skip mtp_draft completely and jump straight to prepare_step + verify.
+    if (couple) TS_RETURN_IF_ERROR(model_.sampler->save_rng(s));
+    if (model_.forward->needs_host_verify_ids()) {
+      ForwardArgs fa = forward_args(pf_, 1, ntok, false, kvb, false);
+      TS_RETURN_IF_ERROR(model_.forward->prepare_step(s, fa));
+    }
+    if (opt_.graphs && model_.forward->supports_graphs()) {
+      TS_ASSIGN_OR_RETURN(backend::Graph * vg, spec_verify_graph(k_eff, kvb, greedy));
+      TS_RETURN_IF_ERROR(vg->launch(s));
+    } else {
+      TS_RETURN_IF_ERROR(enqueue_spec_verify(k_eff, kvb, greedy));
+    }
+  } else if (model_.forward->needs_host_verify_ids()) {
     // Two-phase graphed speculate: Phase 1 graph (k MTP drafts) -> D2H sync -> prepare_step (PLE) -> Phase 2 graph.
     if (opt_.graphs && model_.forward->supports_graphs()) {
-      TS_ASSIGN_OR_RETURN(backend::Graph * dg, spec_draft_graph(k, kvb, greedy));
+      TS_ASSIGN_OR_RETURN(backend::Graph * dg, spec_draft_graph(k_eff, kvb, greedy));
       TS_RETURN_IF_ERROR(dg->launch(s));
     } else {
-      TS_RETURN_IF_ERROR(enqueue_spec_draft(k, kvb, greedy));
+      TS_RETURN_IF_ERROR(enqueue_spec_draft(k_eff, kvb, greedy));
     }
-    TS_RETURN_IF_ERROR(dev_.copy_to_host_async(h_draft, spec_ids_, 4, static_cast<size_t>(k) * 4, s));
+    TS_RETURN_IF_ERROR(dev_.copy_to_host_async(h_draft, spec_ids_, 4, static_cast<size_t>(k_eff) * 4, s));
     TS_RETURN_IF_ERROR(sync());
     pf_.h_ids[0] = st.last_id;
-    for (int j = 0; j < k; ++j) pf_.h_ids[1 + j] = h_draft[j];
+    for (int j = 0; j < k_eff; ++j) pf_.h_ids[1 + j] = h_draft[j];
     ForwardArgs fa = forward_args(pf_, 1, ntok, false, kvb, false);
     TS_RETURN_IF_ERROR(model_.forward->prepare_step(s, fa));
     if (opt_.graphs && model_.forward->supports_graphs()) {
-      TS_ASSIGN_OR_RETURN(backend::Graph * vg, spec_verify_graph(k, kvb, greedy));
+      TS_ASSIGN_OR_RETURN(backend::Graph * vg, spec_verify_graph(k_eff, kvb, greedy));
       TS_RETURN_IF_ERROR(vg->launch(s));
     } else {
-      TS_RETURN_IF_ERROR(enqueue_spec_verify(k, kvb, greedy));
+      TS_RETURN_IF_ERROR(enqueue_spec_verify(k_eff, kvb, greedy));
     }
   } else if (opt_.graphs && model_.forward->supports_graphs()) {
-    TS_ASSIGN_OR_RETURN(backend::Graph * g, spec_graph(k, kvb, greedy));
+    TS_ASSIGN_OR_RETURN(backend::Graph * g, spec_graph(k_eff, kvb, greedy));
     TS_RETURN_IF_ERROR(g->launch(s));
   } else {
-    TS_RETURN_IF_ERROR(enqueue_speculate(k, kvb, greedy));
+    TS_RETURN_IF_ERROR(enqueue_speculate(k_eff, kvb, greedy));
   }
 
   // 4. Greedy / Gumbel-coupled stochastic verification (all sampled on GPU; one tiny sync per round).
   out_ids->clear();
   *out_err = 0;
   const size_t S = static_cast<size_t>(opt_.max_seqs);
-  const bool couple = !greedy && model_.sampler->supports_spec_rng();
   if (couple) {
     TS_RETURN_IF_ERROR(model_.sampler->copy_saved_rng_to_host(s, h_spec_rng_.as<uint64_t>(), opt_.max_seqs));
   }
-  TS_RETURN_IF_ERROR(dev_.copy_to_host_async(h_draft, spec_ids_, 4, static_cast<size_t>(k) * 4, s));
+  if (!use_lookup) {
+    TS_RETURN_IF_ERROR(dev_.copy_to_host_async(h_draft, spec_ids_, 4, static_cast<size_t>(k_eff) * 4, s));
+  }
   TS_RETURN_IF_ERROR(dev_.copy_to_host_async(h_target, spec_ids_, static_cast<size_t>(target_off) * 4,
                                              static_cast<size_t>(ntok) * 4, s));
   TS_RETURN_IF_ERROR(dev_.copy_to_host_async(h_last_.as<uint32_t>() + S + static_cast<size_t>(seq), last_err_,
@@ -926,7 +1056,7 @@ Status StepCore::run_speculate(int seq, int k, const std::vector<int32_t>& stop_
     return Status::ok();
   }
   int a = 0;
-  while (a < k && h_target[a] == h_draft[a]) {
+  while (a < k_eff && h_target[a] == h_draft[a]) {
     out_ids->push_back(h_draft[a]);
     if (is_stop(h_draft[a])) break;
     ++a;
@@ -937,6 +1067,12 @@ Status StepCore::run_speculate(int seq, int k, const std::vector<int32_t>& stop_
 
   // 5. Commit GDN state, hidden state, RNG counter, and sequence bookkeeping for the m committed tokens.
   const int m = static_cast<int>(out_ids->size());
+  if (use_lookup) {
+    st.lookup_hits += 1;
+    st.lookup_drafted += static_cast<uint64_t>(k_eff);
+    st.lookup_accepted += static_cast<uint64_t>(m - 1);
+    if (lookup_win == 3 && m - 1 <= 1) st.lookup_w3_cooldown = 16;
+  }
   if (couple) {
     TS_RETURN_IF_ERROR(
         model_.sampler->set_rng_step(s, seq, h_spec_rng_.as<uint64_t>()[static_cast<size_t>(seq)] + static_cast<uint64_t>(m)));
@@ -946,13 +1082,33 @@ Status StepCore::run_speculate(int seq, int k, const std::vector<int32_t>& stop_
       const int seq_arr[1] = {seq};
       const int m_arr[1] = {m};
       TS_RETURN_IF_ERROR(model_.forward->commit_fixed_states(s, fixed_.data(), fixed_view_.stride, spec_fixed_.data(),
-                                                             fixed_view_.stride, k, seq_arr, m_arr, 1));
-    } else if (m - 1 < k) {
+                                                             fixed_view_.stride, k_eff, seq_arr, m_arr, 1));
+    } else if (m - 1 < k_eff) {
       TS_RETURN_IF_ERROR(dev_.copy_device_async(fixed_, static_cast<size_t>(seq) * fixed_view_.stride, spec_fixed_,
                                                 static_cast<size_t>(m - 1) * fixed_view_.stride, fixed_view_.stride, s));
     }
   }
   TS_RETURN_IF_ERROR(model_.forward->commit_verify_hidden(s, seq, m - 1));
+  if (m >= 2 && st.npast + poff + (m - 1) <= st.cap) {
+    // Dedicated mtp_sync_ staging buffer: the round readback sync() above guarantees any previous
+    // round's mtp_sync_kv DMA has completed, and the next round does not touch mtp_sync_ until after
+    // its own readback sync(). No trailing sync() is needed.
+    const int mt = m - 1;
+    mtp_sync_.h_seq[0] = seq;
+    mtp_sync_.h_npast[0] = st.npast + poff;
+    mtp_sync_.h_ntok[0] = mt;
+    mtp_sync_.h_tok0[0] = 0;
+    mtp_sync_.h_tok0[1] = mt;
+    mtp_sync_.h_logit[0] = -1;
+    for (int i = 0; i < mt; ++i) {
+      mtp_sync_.h_row[i] = 0;
+      mtp_sync_.h_pos[i] = st.npast + poff + i;
+      mtp_sync_.h_ids[i] = (*out_ids)[static_cast<size_t>(i)];
+    }
+    TS_RETURN_IF_ERROR(dev_.copy_to_device_async(mtp_sync_.dev, 0, mtp_sync_.host.data(), mtp_sync_.host.size(), s));
+    ForwardArgs ma = forward_args(mtp_sync_, 1, mt, false, st.npast + poff + mt, false);
+    TS_RETURN_IF_ERROR(model_.forward->mtp_sync_kv(s, ma));
+  }
   st.fed.push_back(st.last_id);
   for (int i = 0; i < m - 1; ++i) st.fed.push_back((*out_ids)[static_cast<size_t>(i)]);
   TS_RETURN_IF_ERROR(model_.forward->sync_seq_history(s, seq, st.fed));
@@ -1221,10 +1377,11 @@ Status StepCore::run_speculate_batch(const std::vector<int>& seqs, int k, const 
   const int kvb = kv_bucket(max_kv, opt_.max_context);
 
   // 1. Upload draft + verify + head + sampler metadata asynchronously (no mid-round sync).
+  const int poff = model_.forward->mtp_pos_offset();
   for (int j = 0; j < k; ++j) {
     for (int b = 0; b < B; ++b) {
       const int sq = seqs[static_cast<size_t>(b)];
-      const int mpos = std::max(0, seqs_[static_cast<size_t>(sq)].npast - 1 + j);
+      const int mpos = std::max(0, seqs_[static_cast<size_t>(sq)].npast - 1 + poff + j);
       mtp_[j].h_seq[b] = sq;
       mtp_[j].h_npast[b] = mpos;
       mtp_[j].h_ntok[b] = 1;
@@ -1332,12 +1489,26 @@ Status StepCore::run_speculate_batch(const std::vector<int>& seqs, int k, const 
   bool any_replay = false;
   int replay_seqs[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
   int replay_m[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  bool any_mtp_sync = false;
+  bool any_last_update = false;
+  int sync_max_kv = 1;
+  int sync_tokens = 0;
   for (int b = 0; b < B; ++b) {
     const int sq = seqs[static_cast<size_t>(b)];
     Seq& st = seqs_[static_cast<size_t>(sq)];
     const uint32_t err = h_last_.as<uint32_t>()[S + static_cast<size_t>(sq)];
     (*out_errs)[static_cast<size_t>(b)] = err;
     auto& ids_b = (*out_ids)[static_cast<size_t>(b)];
+    mtp_sync_.h_seq[b] = -1;
+    mtp_sync_.h_npast[b] = 0;
+    mtp_sync_.h_ntok[b] = 0;
+    mtp_sync_.h_tok0[b] = b * ntok_per;
+    mtp_sync_.h_logit[b] = -1;
+    for (int i = 0; i < ntok_per; ++i) {
+      mtp_sync_.h_row[b * ntok_per + i] = -1;
+      mtp_sync_.h_pos[b * ntok_per + i] = 0;
+      mtp_sync_.h_ids[b * ntok_per + i] = 0;
+    }
     if (err != 0) {
       if (couple) {
         TS_RETURN_IF_ERROR(model_.sampler->set_rng_step(s, sq, h_spec_rng_.as<uint64_t>()[static_cast<size_t>(sq)]));
@@ -1371,14 +1542,36 @@ Status StepCore::run_speculate_batch(const std::vector<int>& seqs, int k, const 
                                                 fixed_view_.stride, s));
     }
     TS_RETURN_IF_ERROR(model_.forward->commit_verify_hidden(s, sq, b * ntok_per + (m - 1)));
+    if (m >= 2 && st.npast + poff + (m - 1) <= st.cap) {
+      const int mt = m - 1;
+      mtp_sync_.h_seq[b] = sq;
+      mtp_sync_.h_npast[b] = st.npast + poff;
+      mtp_sync_.h_ntok[b] = mt;
+      for (int i = 0; i < mt; ++i) {
+        mtp_sync_.h_row[b * ntok_per + i] = b;
+        mtp_sync_.h_pos[b * ntok_per + i] = st.npast + poff + i;
+        mtp_sync_.h_ids[b * ntok_per + i] = ids_b[static_cast<size_t>(i)];
+      }
+      sync_max_kv = std::max(sync_max_kv, st.npast + poff + mt);
+      sync_tokens = b * ntok_per + mt;
+      any_mtp_sync = true;
+    }
     st.fed.push_back(st.last_id);
     for (int i = 0; i < m - 1; ++i) st.fed.push_back(ids_b[static_cast<size_t>(i)]);
     TS_RETURN_IF_ERROR(model_.forward->sync_seq_history(s, sq, st.fed));
     st.npast += m;
     st.last_id = ids_b.back();
     h_last_.as<int32_t>()[static_cast<size_t>(sq)] = st.last_id;
-    TS_RETURN_IF_ERROR(dev_.copy_to_device_async(last_err_, static_cast<size_t>(sq) * 4,
-                                                 h_last_.as<int32_t>() + static_cast<size_t>(sq), 4, s));
+    any_last_update = true;
+  }
+  if (any_mtp_sync) {
+    mtp_sync_.h_tok0[B] = sync_tokens;
+    TS_RETURN_IF_ERROR(dev_.copy_to_device_async(mtp_sync_.dev, 0, mtp_sync_.host.data(), mtp_sync_.host.size(), s));
+    ForwardArgs ma = forward_args(mtp_sync_, B, sync_tokens, false, sync_max_kv, false);
+    TS_RETURN_IF_ERROR(model_.forward->mtp_sync_kv(s, ma));
+  }
+  if (any_last_update) {
+    TS_RETURN_IF_ERROR(dev_.copy_to_device_async(last_err_, 0, h_last_.data(), S * 4, s));
   }
   if (use_replay && any_replay) {
     TS_RETURN_IF_ERROR(model_.forward->commit_fixed_states(s, fixed_.data(), fixed_view_.stride, spec_fixed_.data(),
@@ -1600,7 +1793,9 @@ Result<size_t> StepCore::decode_graph_nodes(int rows, int kv_len) {
 }
 
 backend::Buffer* StepCore::find_buffer(const void* p, size_t* offset) {
-  for (backend::Buffer* b : {&fixed_, &caps_, &last_err_, &logits_, &out_token_, &params_dec_, &params_pf_, &masks_, &lp_, &pf_.dev, &dec_.dev, &head_.dev}) {
+  for (backend::Buffer* b :
+       {&fixed_, &caps_, &last_err_, &logits_, &out_token_, &params_dec_, &params_pf_, &masks_, &lp_, &pf_.dev, &dec_.dev,
+        &head_.dev, &mtp_sync_.dev}) {
     const uint8_t* base = b->as<uint8_t>();
     const uint8_t* q = static_cast<const uint8_t*>(p);
     if (b->valid() && q >= base && q < base + b->size()) {

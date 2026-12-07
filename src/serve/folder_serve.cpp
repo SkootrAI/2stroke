@@ -104,6 +104,21 @@ std::string formats_text(uint32_t formats) {
   return s;
 }
 
+// Model- and hardware-aware defaults for --spec-tokens=auto (never overrides explicit --spec-tokens=K).
+void select_spec_auto(const std::string& family, const backend::DeviceInfo& di, int* single, int* batch,
+                      bool* is_apu_out) {
+  (void)family;
+  const bool is_apu = di.integrated || di.arch == "gfx1151" || di.arch.rfind("apple", 0) == 0;
+  if (is_apu_out) *is_apu_out = is_apu;
+  if (is_apu) {
+    *single = 1;
+    *batch = 0;
+  } else {
+    *single = 1;
+    *batch = 1;
+  }
+}
+
 }  // namespace
 
 bool is_model_source(const std::string& path) {
@@ -207,6 +222,9 @@ Result<std::unique_ptr<FolderPlan>> plan_folder(const Config& cfg, const std::ve
   p.spec_auto = spec_auto;
   so.spec_tokens = spec_enabled ? req_spec_single : 0;
   so.spec_batch_tokens = spec_enabled ? req_spec_batch : 0;
+  so.spec_auto = spec_auto;
+  so.spec_prompt_lookup = spec_auto;
+  co.spec_prompt_lookup = spec_auto;
   TS_ASSIGN_OR_RETURN(so.spec_max_batch, int_flag(cfg, "spec-max-batch", 8, 1, 16));
   TS_ASSIGN_OR_RETURN(so.spec_default, cfg.get_bool("spec-default", spec_enabled));
   TS_ASSIGN_OR_RETURN(so.spec_truncated, cfg.get_bool("spec-truncated", true));
@@ -260,8 +278,11 @@ Result<std::unique_ptr<FolderPlan>> plan_folder(const Config& cfg, const std::ve
   }
 
   // ---- what the model decides
-  co.prefill_chunk = spec.prefill_chunk;
-  TS_ASSIGN_OR_RETURN(co.prefill_chunk, int_flag(cfg, "prefill-chunk", spec.prefill_chunk, 16, 8192));
+  if (cfg.get("prefill-chunk").has_value()) {
+    TS_ASSIGN_OR_RETURN(co.prefill_chunk, int_flag(cfg, "prefill-chunk", spec.prefill_chunk, 16, 8192));
+  } else {
+    co.prefill_chunk = 0;  // auto-resolved from device memory in FolderServer::start()
+  }
   TS_ASSIGN_OR_RETURN(co.max_context, int_flag(cfg, "max-context", spec.max_context, 64, spec.max_context));
   TS_ASSIGN_OR_RETURN(const int warm, int_flag(cfg, "warm-graphs", co.max_context, 0, 1 << 24));
   p.engine.warm_graphs_up_to = std::min(warm, co.max_context);
@@ -336,18 +357,32 @@ Result<std::unique_ptr<FolderServer>> FolderServer::start(std::unique_ptr<Folder
     return m.status().message().find("allow_untested") != std::string::npos ? m.status().with_context(std::string("--") + kAllowUntestedFlag + " serves it")
                                                                              : m.status().with_context("loading the model");
   p.model.reset();  // the weights are on the device
-  if (p.spec_auto) {
-    const backend::DeviceInfo& di = device.info();
-    const bool is_apu = di.integrated || di.arch == "gfx1151" || di.arch.rfind("apple", 0) == 0;
-    if (is_apu) {
-      p.engine.scheduler.spec_tokens = 1;
-      p.engine.scheduler.spec_batch_tokens = 0;
-    } else {
-      p.engine.scheduler.spec_tokens = 1;
-      p.engine.scheduler.spec_batch_tokens = 1;
+  const backend::DeviceInfo& di = device.info();
+  if (p.engine.core.prefill_chunk == 0) {
+    int chunk = p.about.spec.prefill_chunk;
+    if (di.total_memory >= (size_t{48} << 30) && chunk < 4096) {
+      chunk = 4096;
     }
-    TS_LOG_INFO("2stroke-serve: speculative decoding auto -> %d:%d (%s, %s)", p.engine.scheduler.spec_tokens,
-                p.engine.scheduler.spec_batch_tokens, is_apu ? "APU/unified" : "discrete GPU", di.name.c_str());
+    if (p.engine.core.max_context > 0 && chunk > p.engine.core.max_context) {
+      chunk = p.engine.core.max_context;
+    }
+    if (m->max_prefill_chunk > 0 && chunk > m->max_prefill_chunk) {
+      chunk = m->max_prefill_chunk;
+    }
+    p.engine.core.prefill_chunk = chunk;
+    TS_LOG_INFO("2stroke-serve: prefill_chunk=%d (auto, device memory %.1f GiB)", chunk,
+                static_cast<double>(di.total_memory) / static_cast<double>(size_t{1} << 30));
+  }
+  if (p.spec_auto) {
+    const std::string family_id = p.family ? p.family->id : p.about.spec.family;
+    bool is_apu = false;
+    select_spec_auto(family_id, di, &p.engine.scheduler.spec_tokens, &p.engine.scheduler.spec_batch_tokens, &is_apu);
+    p.engine.scheduler.spec_auto = true;
+    p.engine.scheduler.spec_prompt_lookup = true;
+    p.engine.core.spec_prompt_lookup = true;
+    TS_LOG_INFO("2stroke-serve: speculative decoding auto -> adaptive(0..3)+lookup, batch=%d (family=%s, %s, %s)",
+                p.engine.scheduler.spec_batch_tokens, family_id.c_str(),
+                is_apu ? "APU/unified" : "discrete GPU", di.name.c_str());
   }
   auto e = lm::create_lm_engine(device, std::move(m).value(), p.engine);
   if (!e.is_ok()) return e.status().with_context("starting the engine");

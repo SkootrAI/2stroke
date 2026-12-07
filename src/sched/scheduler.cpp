@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "core/env.h"
 #include "core/log.h"
 #include "core/sha256.h"
 #include "engine/reasoning_tracker.h"
@@ -158,6 +159,8 @@ struct Scheduler::Impl {
     bool spec = false;    // may take speculative rounds (spec_eligible)
     int spec_rounds = 0;
     int spec_accepted = 0;
+    int adapt_k_counts[4] = {0, 0, 0, 0};  // K=0,1,2,3 counts when spec_auto is active
+    int adapt_lookup_bursts = 0;           // rounds where prompt-lookup committed > k+1 tokens
     bool cacheable = false;  // may leave / reuse an idle sequence (prefix cache on, and a tenant or single-tenant)
     PrefixKey key;           // its cache scope (filled when cacheable)
     int cached_images = 0;   // images already in the reused sequence
@@ -195,11 +198,132 @@ struct Scheduler::Impl {
   RequestId next_id = 1;
   std::atomic<uint64_t> seed_counter{0};
 
+  struct AdaptSpec {
+    static constexpr int kMaxK = 3;
+    static constexpr int kExploreEvery = 20;
+    static constexpr double kAlphaP = 0.15;
+    static constexpr double kAlphaL = 0.20;
+    static constexpr double kPlainFallbackP1 = 0.25;
+
+    RequestId last_req = 0;
+    int max_k = 0;
+    int req_steps = 0;
+    int explore_cursor = 0;
+    // Conditional acceptance probabilities q[j] = P(pos j accepted | pos 0..j-1 accepted).
+    double q[kMaxK] = {0.70, 0.55, 0.45};
+    int q_obs[kMaxK] = {0, 0, 0};
+    // Wall-clock round latency EMA L[k] in ms for k in {0, 1, 2, 3}.
+    double lat_ms[kMaxK + 1] = {0.0, 0.0, 0.0, 0.0};
+    int lat_obs[kMaxK + 1] = {0, 0, 0, 0};
+
+    void init(int runner_max_draft) { max_k = std::min(kMaxK, std::max(0, runner_max_draft)); }
+
+    void on_request(RequestId id) {
+      if (id == last_req) return;
+      last_req = id;
+      req_steps = 0;
+      q[0] = 0.70;
+      q[1] = 0.55;
+      q[2] = 0.45;
+      q_obs[0] = q_obs[1] = q_obs[2] = 0;
+    }
+
+    double expected_tokens(int k) const {
+      double e = 1.0;
+      double prod = 1.0;
+      for (int j = 0; j < k && j < kMaxK; ++j) {
+        prod *= q[j];
+        e += prod;
+      }
+      return e;
+    }
+
+    double est_latency(int k) const {
+      if (lat_obs[k] > 0) return lat_ms[k];
+      if (k == 0 && lat_obs[1] > 0) return lat_ms[1] * 0.78;
+      if (k > 1 && lat_obs[1] > 0) return lat_ms[1] * (1.0 + 0.25 * (k - 1));
+      return 10.0 + 3.0 * k;
+    }
+
+    int best_k(int hi) const {
+      int best = 1;
+      double best_rate = -1.0;
+      for (int k = 1; k <= hi; ++k) {
+        const double l = est_latency(k);
+        const double rate = l > 0.0 ? expected_tokens(k) / l : 0.0;
+        if (rate > best_rate) {
+          best_rate = rate;
+          best = k;
+        }
+      }
+      return best;
+    }
+
+    int choose_k(int k_cap) {
+      const int hi = std::min(max_k, k_cap);
+      if (hi < 1) return 0;
+      ++req_steps;
+      // Warmup: gather 2 samples per K in 1..hi so L(K) reflects this hardware.
+      for (int k = 1; k <= hi; ++k) {
+        if (lat_obs[k] < 2) return k;
+      }
+      // Periodic exploration every kExploreEvery steps so transitions (prose <-> code) adapt quickly.
+      if (req_steps % kExploreEvery == 0) {
+        if (q_obs[0] >= 6 && q[0] < kPlainFallbackP1) return 1;
+        const int best = best_k(hi);
+        int probe = 1 + (explore_cursor++ % hi);
+        if (probe == best && hi >= 2) probe = (best < hi) ? best + 1 : best - 1;
+        return probe;
+      }
+      // Collapse guard: if p_1 drops below 0.25, fall back to plain decode (K=0).
+      if (q_obs[0] >= 6 && q[0] < kPlainFallbackP1) return 0;
+      return best_k(hi);
+    }
+
+    void observe_latency(int k, double dt_ms) {
+      if (k < 0 || k > kMaxK || dt_ms <= 0.0) return;
+      if (lat_obs[k] == 0) {
+        lat_ms[k] = dt_ms;
+      } else if (lat_obs[k] == 1) {
+        // First call often includes graph capture / pipeline warmup; replace with the 2nd measurement.
+        lat_ms[k] = dt_ms;
+      } else {
+        // Clamp one-time graph-capture / jitter spikes while still tracking context-length growth.
+        const double clamped = std::min(dt_ms, lat_ms[k] * 1.5);
+        lat_ms[k] = (1.0 - kAlphaL) * lat_ms[k] + kAlphaL * clamped;
+      }
+      ++lat_obs[k];
+      // Latency is monotonically non-decreasing in K; clamp any stale higher lower-K EMA.
+      for (int j = k - 1; j >= 0; --j) {
+        if (lat_obs[j] > 0 && lat_ms[j] > lat_ms[k]) lat_ms[j] = lat_ms[k];
+      }
+    }
+
+    void observe_spec(int k, int committed, double dt_ms) {
+      if (committed > k + 1) return;  // prompt-lookup expanded round: do not pollute MTP stats
+      observe_latency(k, dt_ms);
+      const int accepted = std::max(0, committed - 1);
+      const int lim = std::min(k, kMaxK);
+      for (int j = 0; j < lim; ++j) {
+        if (j < accepted) {
+          q[j] = (1.0 - kAlphaP) * q[j] + kAlphaP * 1.0;
+          ++q_obs[j];
+        } else {
+          q[j] = (1.0 - kAlphaP) * q[j] + kAlphaP * 0.0;
+          ++q_obs[j];
+          break;
+        }
+      }
+    }
+  };
+
   // scheduler thread state
   std::vector<std::shared_ptr<Req>> running;  // admission order
   std::vector<Idle> idle;
   uint64_t idle_clock = 0;
   size_t rotate = 0;
+  AdaptSpec adapt;
+  bool prompt_lookup_active = false;
 
   // stats (guarded by stats_mu)
   mutable std::mutex stats_mu;
@@ -222,6 +346,11 @@ struct Scheduler::Impl {
     opt.spec_batch_tokens =
         opt.spec_batch_tokens >= 0 ? std::min(opt.spec_batch_tokens, runner->max_draft()) : opt.spec_tokens;
     opt.spec_max_batch = std::max(1, opt.spec_max_batch);
+    adapt.init(runner->max_draft());
+    prompt_lookup_active = opt.spec_prompt_lookup;
+    if (const int pl_env = static_cast<int>(env_int("TS_PROMPT_LOOKUP", -1)); pl_env >= 0) {
+      prompt_lookup_active = (pl_env != 0);
+    }
     seed_counter = static_cast<uint64_t>(Clock::now().time_since_epoch().count());
     thread = std::thread([this] { loop(); });
   }
@@ -430,6 +559,15 @@ struct Scheduler::Impl {
                  static_cast<unsigned long long>(q.id), q.r.tag.c_str(), engine::finish_reason_name(reason),
                  e.usage.prompt_tokens, e.usage.cached_prompt_tokens, e.usage.completion_tokens,
                  e.usage.time_to_first_token_ms, e.usage.decode_tokens_per_s, q.spec_rounds, q.spec_accepted);
+    if (opt.spec_auto &&
+        (q.adapt_k_counts[0] + q.adapt_k_counts[1] + q.adapt_k_counts[2] + q.adapt_k_counts[3] > 0)) {
+      TS_LOG_REQUEST("scheduler: request %llu spec_auto: K0=%d K1=%d K2=%d K3=%d lookup_bursts=%d "
+                     "q=[%.2f,%.2f,%.2f] L_ms=[%.1f,%.1f,%.1f,%.1f]",
+                     static_cast<unsigned long long>(q.id), q.adapt_k_counts[0], q.adapt_k_counts[1],
+                     q.adapt_k_counts[2], q.adapt_k_counts[3], q.adapt_lookup_bursts, adapt.q[0], adapt.q[1],
+                     adapt.q[2], adapt.est_latency(0), adapt.est_latency(1), adapt.est_latency(2),
+                     adapt.est_latency(3));
+    }
     {
       std::lock_guard<std::mutex> lock(stats_mu);
       st.total_prompt_tokens += q.r.prompt.size();
@@ -774,12 +912,12 @@ struct Scheduler::Impl {
   // masks), a forced or guarded sample comes next, or a round could reach the budget. In a text or tool body
   // near the budget the round only gets shorter (max_safe_draft, applied by spec_step), so a reply that ended
   // its thinking near B still speculates.
-  bool reasoning_blocks_spec(const Req& q, int k_req) const {
+  bool reasoning_blocks_spec(const Req& q, int k_req, bool allow_lookup) const {
     if (q.masked_last) return true;
     if (!q.rt) return false;
     if (q.rt->needs_guard()) return true;
     const bool answer = q.rt->state() == engine::ReasoningTracker::State::kOtherBody;
-    return q.rt->max_safe_draft() < (answer ? 1 : k_req);
+    return q.rt->max_safe_draft() < ((answer && !allow_lookup) ? 1 : k_req);
   }
 
   // One speculative round for `rows` when the rule allows it (see the header); false: decode plainly.
@@ -787,9 +925,11 @@ struct Scheduler::Impl {
     if (opt.spec_tokens <= 0 || rows.empty() || static_cast<int>(rows.size()) > opt.spec_max_batch ||
         static_cast<int>(rows.size()) > runner->max_batch())
       return false;
+    const bool single_adapt = opt.spec_auto && rows.size() == 1;
+    const bool allow_lookup = prompt_lookup_active && rows.size() == 1;
     const int base_k = rows.size() > 1
                            ? (opt.spec_batch_tokens >= 0 ? opt.spec_batch_tokens : opt.spec_tokens)
-                           : opt.spec_tokens;
+                           : (single_adapt ? std::min(AdaptSpec::kMaxK, runner->max_draft()) : opt.spec_tokens);
     if (base_k <= 0) return false;
     int k = base_k;
     std::vector<TokenId> stops;
@@ -803,22 +943,35 @@ struct Scheduler::Impl {
       for (TokenId id : q->r.sampling.stop_ids) add_stop(id);
     }
     if (k < 1 || static_cast<int>(stops.size()) > runner->max_round_stop_ids()) return false;
+    const int k_guard = allow_lookup ? runner->max_draft() : base_k;
     for (Req* q : rows)
-      if (reasoning_blocks_spec(*q, base_k)) {
+      if (reasoning_blocks_spec(*q, k_guard, allow_lookup)) {
         std::lock_guard<std::mutex> lock(stats_mu);
         st.spec_rounds_skipped_reasoning += 1;
         return false;
       }
     for (Req* q : rows)
       if (q->rt) k = std::min(k, q->rt->max_safe_draft());
+    if (k < 1) return false;
+    if (single_adapt) {
+      adapt.on_request(rows[0]->id);
+      k = adapt.choose_k(k);
+      if (k <= 0) {
+        rows[0]->adapt_k_counts[0] += 1;
+        return false;  // plain decode fallback
+      }
+    }
     std::vector<int> seqs;
     for (Req* q : rows) seqs.push_back(q->seq);
     std::vector<std::vector<SampledToken>> out;
+    const auto t0 = single_adapt ? Clock::now() : Clock::time_point{};
     Status s = runner->speculate(seqs, k, stops, &out);
+    const double dt_ms = single_adapt ? ms_between(t0, Clock::now()) : 0.0;
     if (s.is_ok() && out.size() != rows.size())
       s = internal_error("runner returned %zu rows for %zu", out.size(), rows.size());
+    const int max_commit = allow_lookup ? (runner->max_draft() + 1) : (k + 1);
     for (size_t i = 0; s.is_ok() && i < out.size(); ++i)
-      if (out[i].empty() || static_cast<int>(out[i].size()) > k + 1)
+      if (out[i].empty() || static_cast<int>(out[i].size()) > max_commit)
         s = internal_error("runner committed %zu tokens in a round of k = %d", out[i].size(), k);
     if (!s.is_ok()) {
       for (Req* q : rows) fail(*q, s.with_context("speculative round"));
@@ -829,11 +982,18 @@ struct Scheduler::Impl {
       committed += static_cast<int>(o.size());
       accepted += static_cast<int>(o.size()) - 1;
     }
+    if (single_adapt) {
+      const int idx = std::max(0, std::min(k, AdaptSpec::kMaxK));
+      rows[0]->adapt_k_counts[idx] += 1;
+      if (committed > k + 1) rows[0]->adapt_lookup_bursts += 1;
+      if (out[0][0].error.is_ok()) adapt.observe_spec(k, committed, dt_ms);
+    }
     {
       std::lock_guard<std::mutex> lock(stats_mu);
       decode_rate.add(Clock::now(), committed);
       st.spec_rounds += rows.size();
-      st.spec_drafted += static_cast<uint64_t>(k) * rows.size();
+      const int drafted_per = (rows.size() == 1 && committed > k + 1) ? (committed - 1) : k;
+      st.spec_drafted += static_cast<uint64_t>(drafted_per) * rows.size();
       st.spec_accepted += static_cast<uint64_t>(accepted);
     }
     for (size_t i = 0; i < rows.size(); ++i) {
@@ -895,8 +1055,11 @@ struct Scheduler::Impl {
       q->masked_last = q->use_mask;
     }
     std::vector<SampledToken> out;
+    const bool time_plain = opt.spec_auto && rows.size() == 1;
+    const auto t0 = time_plain ? Clock::now() : Clock::time_point{};
     Status s = set ? runner->set_masks(seqs, masks) : Status::ok();
     if (s.is_ok()) s = runner->decode(seqs, tlp, &out);
+    if (s.is_ok() && time_plain) adapt.observe_latency(0, ms_between(t0, Clock::now()));
     if (!s.is_ok() || out.size() != rows.size()) {
       if (s.is_ok()) s = internal_error("runner returned %zu tokens for %zu rows", out.size(), rows.size());
       for (Req* q : rows) fail(*q, s.with_context("decode"));

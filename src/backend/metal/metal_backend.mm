@@ -103,6 +103,7 @@ class MetalStream final : public Stream {
 
   void reset_encoder_state() {
     cur_pso_ = nil;
+    cur_smem_ = 0;
     for (int i = 0; i < kTrackedSlots; ++i) {
       cur_bufs_[i] = nil;
       cur_offs_[i] = 0;
@@ -176,6 +177,28 @@ class MetalStream final : public Stream {
     [enc setBytes:data length:len atIndex:static_cast<NSUInteger>(idx)];
   }
 
+  inline void bind_smem(id<MTLComputeCommandEncoder> enc, uint32_t smem_bytes) {
+    if (smem_bytes > 0 && smem_bytes != cur_smem_) {
+      [enc setThreadgroupMemoryLength:smem_bytes atIndex:0];
+      cur_smem_ = smem_bytes;
+    }
+  }
+
+  static bool early_flush_enabled() {
+    static const bool on = []() {
+      const char* v = std::getenv("TS_MTL_EARLY_FLUSH");
+      return !(v != nullptr && v[0] == '0');
+    }();
+    return on;
+  }
+
+  inline void note_compute_dispatch() {
+    ++dispatches_since_sync_;
+    if (early_flush_enabled() && (dispatches_since_sync_ == 48u || dispatches_since_sync_ == 384u)) {
+      (void)flush_cmd();
+    }
+  }
+
   id<MTLCommandBuffer> flush_cmd() {
     end_encoder();
     if (!cmd_) return last_cmd_;
@@ -198,6 +221,7 @@ class MetalStream final : public Stream {
 
   Status synchronize() override {
     @autoreleasepool {
+      dispatches_since_sync_ = 0;
       id<MTLCommandBuffer> c = flush_cmd();
       if (c) {
         [c waitUntilCompleted];
@@ -312,10 +336,9 @@ class MetalStream final : public Stream {
       for (const auto& by : op.bytes) {
         bind_bytes(enc, by.data.data(), by.data.size(), by.index);
       }
-      if (op.smem_bytes > 0) {
-        [enc setThreadgroupMemoryLength:op.smem_bytes atIndex:0];
-      }
+      bind_smem(enc, op.smem_bytes);
       [enc dispatchThreadgroups:op.grid threadsPerThreadgroup:op.tg];
+      if (!prof) note_compute_dispatch();
     } else if (op.kind == RecordedOp::Kind::kBlitCopy) {
       if (op.len > 0) {
         id<MTLBlitCommandEncoder> enc = ensure_blit();
@@ -355,7 +378,7 @@ class MetalStream final : public Stream {
   };
   static constexpr int kTrackedSlots = 16;
   static constexpr size_t kPsoCacheSize = 256;
-  static constexpr size_t kBufCacheSize = 16;
+  static constexpr size_t kBufCacheSize = 64;
 
   id<MTLComputePipelineState> lookup_pso_cached(const char* lib, const char* kern) const {
     const size_t h = (reinterpret_cast<uintptr_t>(kern) >> 3) ^ (reinterpret_cast<uintptr_t>(lib) >> 3);
@@ -418,6 +441,8 @@ class MetalStream final : public Stream {
   id<MTLComputeCommandEncoder> compute_enc_ = nil;
   id<MTLBlitCommandEncoder> blit_enc_ = nil;
   id<MTLComputePipelineState> cur_pso_ = nil;
+  uint32_t cur_smem_ = 0;
+  uint32_t dispatches_since_sync_ = 0;
   id<MTLBuffer> cur_bufs_[kTrackedSlots] = {nil};
   size_t cur_offs_[kTrackedSlots] = {0};
   PsoCacheEntry pso_cache_[kPsoCacheSize];
@@ -894,11 +919,10 @@ Status dispatch(Stream& stream, const Dispatch& d) {
       if (!d.bytes[i].data || d.bytes[i].size == 0) continue;
       ms.bind_bytes(enc, d.bytes[i].data, d.bytes[i].size, d.bytes[i].index);
     }
-    if (d.smem_bytes > 0) {
-      [enc setThreadgroupMemoryLength:d.smem_bytes atIndex:0];
-    }
+    ms.bind_smem(enc, d.smem_bytes);
     [enc dispatchThreadgroups:MTLSizeMake(d.grid[0], d.grid[1], d.grid[2])
         threadsPerThreadgroup:MTLSizeMake(d.tg[0], d.tg[1], d.tg[2])];
+    ms.note_compute_dispatch();
     return Status::ok();
   }
 

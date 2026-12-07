@@ -561,6 +561,182 @@ kernel void attn_compute_k(device const uint16_t* qkv [[buffer(0)]],
   }
 }
 
+// Striped GQA-8 decode attention: 1 TG per (kv_head, stripe, token), 8 SIMDs = 8 query heads sharing one KV load.
+// Cuts KV cache DRAM reads by 8x for GQA ratio = 8 (e.g. Qwen4 16Q/2KV, head_dim=256).
+// Grid: (kv_heads, num_stripes, tokens), TG: 256.
+kernel void attn_decode_gqa8_k(device const uint16_t* qkv [[buffer(0)]],
+                               device const uint16_t* q_gain [[buffer(1)]],
+                               device const uint64_t* rope [[buffer(2)]],
+                               device const int32_t* tok_row [[buffer(3)]],
+                               device const int32_t* tok_pos [[buffer(4)]],
+                               device const int32_t* row_seq [[buffer(5)]],
+                               device const int32_t* block_table [[buffer(6)]],
+                               device const uint8_t* kv_pool [[buffer(7)]],
+                               device float* part_mlo [[buffer(8)]],
+                               device const float* pair_scales [[buffer(9)]],
+                               constant AttnParams& p [[buffer(10)]],
+                               uint tid [[thread_index_in_threadgroup]],
+                               uint3 bid [[threadgroup_position_in_grid]]) {
+  constexpr int kStripes = 16;
+  const int g = int(bid.x);
+  const int stripe = int(bid.y);
+  const int t = int(bid.z);
+  const int warp = int(tid >> 5);
+  const int lane = int(tid & 31u);
+  const int hq = g * 8 + warp;
+  if (g >= p.kv_heads || stripe >= kStripes || t >= p.tokens) return;
+  const int d = p.head_dim;
+  const size_t part_stride = size_t(d + 2);
+  const size_t part_base = ((size_t(t) * size_t(p.heads) + size_t(hq)) * size_t(kStripes) + size_t(stripe)) * part_stride;
+  const int row = p.decode ? t : tok_row[t];
+  if (row < 0 || row >= p.rows) {
+    if (lane == 0) {
+      part_mlo[part_base + 0] = -INFINITY;
+      part_mlo[part_base + 1] = 0.0f;
+    }
+    return;
+  }
+  const int seq = row_seq[row];
+  if (seq < 0 || seq >= p.max_seqs) {
+    if (lane == 0) {
+      part_mlo[part_base + 0] = -INFINITY;
+      part_mlo[part_base + 1] = 0.0f;
+    }
+    return;
+  }
+  const int qpos = tok_pos[t];
+  const int elems = d >> 5;  // 4 (d=128) or 8 (d=256)
+  const int k_start = (p.sliding_window > 0 && qpos >= p.sliding_window) ? (qpos - p.sliding_window + 1) : 0;
+
+  if (k_start + stripe > qpos) {
+    if (lane == 0) {
+      part_mlo[part_base + 0] = -INFINITY;
+      part_mlo[part_base + 1] = 0.0f;
+    }
+    return;
+  }
+
+  // Each SIMD w prepares its own query head hq = g*8 + w in q_s[w][0..d-1] with zero cross-SIMD barriers.
+  threadgroup float q_s[8][256];
+  threadgroup float k_s[256];
+  threadgroup float v_s[256];
+
+  device const uint16_t* qsrc = qkv + size_t(t) * p.qkv_ld + p.q_off + hq * d;
+  float qss = 0.0f;
+  for (int e = 0; e < elems; ++e) {
+    const int c = e * 32 + lane;
+    const float qv = bf16_to_f32(qsrc[c]);
+    q_s[warp][c] = qv;
+    qss = fma(qv, qv, qss);
+  }
+  qss = simd_sum(qss);
+  if (p.has_q_gain) {
+    const float q_inv = rsqrt(qss / float(d) + p.norm_eps);
+    for (int e = 0; e < elems; ++e) {
+      const int c = e * 32 + lane;
+      q_s[warp][c] *= q_inv * (bf16_to_f32(q_gain[c]) + p.norm_gain_bias);
+    }
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  const int rdim = p.rot_dim > 0 ? p.rot_dim : d;
+  const int half_r = rdim >> 1;
+  for (int pair = lane; pair < half_r; pair += 32) {
+    float cv, sv;
+    rope_sincos(rope[pair], qpos, cv, sv);
+    const int i0 = p.rope_half ? pair : (pair * 2);
+    const int i1 = p.rope_half ? (pair + half_r) : (pair * 2 + 1);
+    const float x0 = q_s[warp][i0], x1 = q_s[warp][i1];
+    q_s[warp][i0] = x0 * cv - x1 * sv;
+    q_s[warp][i1] = x1 * cv + x0 * sv;
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+
+  float q_reg[8];
+  float o_reg[8];
+  for (int e = 0; e < elems; ++e) {
+    const int c = e * 32 + lane;
+    float qx = q_s[warp][c];
+    if (p.use_pair_scales) qx *= pair_scales[c];
+    if (p.use_hadamard) qx = kv_fwht32(qx, c);
+    q_reg[e] = qx;
+    o_reg[e] = 0.0f;
+  }
+
+  float m_max = -INFINITY;
+  float l_sum = 0.0f;
+
+  for (int kp = k_start + stripe; kp <= qpos; kp += kStripes) {
+    const int blk = kv_block_id(block_table, p, seq, kp);
+    if (blk < 0) continue;
+    const int slot = kp & 15;
+    device const uint8_t* bptr = kv_pool + size_t(blk) * p.block_bytes;
+    const KvPlace kpl = kv_place(p, false, g, slot);
+    const KvPlace vpl = kv_place(p, true, g, slot);
+    const float k_gscale = (p.k_f32_b > 0) ? *reinterpret_cast<device const float*>(bptr + kpl.f32) : 1.0f;
+    const float v_gscale = (p.v_f32_b > 0) ? *reinterpret_cast<device const float*>(bptr + vpl.f32) : 1.0f;
+    if (int(tid) < d) {
+      k_s[tid] = kv_decode_elem(bptr, kpl, p.k_part, int(tid)) * k_gscale;
+      v_s[tid] = kv_decode_elem(bptr, vpl, p.v_part, int(tid)) * v_gscale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float dot = 0.0f;
+    for (int e = 0; e < elems; ++e) {
+      dot = fma(q_reg[e], k_s[e * 32 + lane], dot);
+    }
+    const float score = simd_sum(dot) * p.score_scale;
+    const float new_m = max(m_max, score);
+    const float alpha = (m_max == -INFINITY) ? 0.0f : exp(m_max - new_m);
+    const float beta = exp(score - new_m);
+    l_sum = l_sum * alpha + beta;
+    for (int e = 0; e < elems; ++e) {
+      o_reg[e] = fma(o_reg[e], alpha, beta * v_s[e * 32 + lane]);
+    }
+    m_max = new_m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (lane == 0) {
+    part_mlo[part_base + 0] = m_max;
+    part_mlo[part_base + 1] = l_sum;
+  }
+  for (int e = 0; e < elems; ++e) {
+    part_mlo[part_base + 2 + e * 32 + lane] = o_reg[e];
+  }
+}
+
+// Merge stripes produced by attn_decode_gqa8_k. Grid: (heads, tokens), TG: 256.
+kernel void attn_decode_gqa_merge_k(device const float* part_mlo [[buffer(0)]],
+                                    device uint16_t* out [[buffer(1)]],
+                                    constant AttnParams& p [[buffer(2)]],
+                                    uint tid [[thread_index_in_threadgroup]],
+                                    uint2 bid [[threadgroup_position_in_grid]]) {
+  constexpr int kStripes = 16;
+  const int hq = int(bid.x);
+  const int t = int(bid.y);
+  const int d = p.head_dim;
+  if (hq >= p.heads || t >= p.tokens || int(tid) >= d) return;
+  const size_t part_stride = size_t(d + 2);
+  const size_t head_base = (size_t(t) * size_t(p.heads) + size_t(hq)) * size_t(kStripes) * part_stride;
+  float gm = -INFINITY;
+  for (int s = 0; s < kStripes; ++s) {
+    gm = max(gm, part_mlo[head_base + size_t(s) * part_stride + 0]);
+  }
+  float gl = 0.0f;
+  float go = 0.0f;
+  for (int s = 0; s < kStripes; ++s) {
+    const size_t sb = head_base + size_t(s) * part_stride;
+    const float sl = part_mlo[sb + 1];
+    if (sl > 0.0f) {
+      const float f = exp(part_mlo[sb + 0] - gm);
+      gl += sl * f;
+      go += part_mlo[sb + 2 + tid] * f;
+    }
+  }
+  const float res = gl > 0.0f ? (go / gl) : 0.0f;
+  out[size_t(t) * p.out_ld + hq * d + tid] = f32_to_bf16(res);
+}
+
 // Tiled simdgroup_half8x8 -> float8x8 FlashAttention prefill (single-sequence prefill, D=128 or D=256).
 // Reads contiguous FP16 k_scratch/v_scratch for current-chunk tokens (kp >= pos0) with zero dequantization,
 // and falls back to paged kv_pool decode for cached prefix tokens (kp < pos0).
@@ -595,8 +771,9 @@ inline void attn_prefill_fa_impl(device const uint16_t* qkv,
                                  uint2 bid,
                                  threadgroup FaShared<kBq, kD>& sm) {
   const int hq = int(bid.x);
-  const int q0 = int(bid.y) * kBq;
-  if (hq >= p.heads || q0 >= p.tokens) return;
+  const int num_q_tiles = (p.tokens + kBq - 1) / kBq;
+  const int q0 = (num_q_tiles - 1 - int(bid.y)) * kBq;
+  if (hq >= p.heads || q0 < 0 || q0 >= p.tokens) return;
   const int seq = row_seq[0];
   if (seq < 0 || seq >= p.max_seqs) return;
   const int g = hq / (p.heads / p.kv_heads);
@@ -965,11 +1142,9 @@ kernel void gdn_conv1d_silu_k(device const int32_t* row_seq [[buffer(0)]],
       ckpt[2 * p.qkv_dim + c] = f32_to_bf16(s2);
     }
   }
-  if (!p.has_save) {
-    state[0 * p.qkv_dim + c] = f32_to_bf16(s0);
-    state[1 * p.qkv_dim + c] = f32_to_bf16(s1);
-    state[2 * p.qkv_dim + c] = f32_to_bf16(s2);
-  }
+  state[0 * p.qkv_dim + c] = f32_to_bf16(s0);
+  state[1 * p.qkv_dim + c] = f32_to_bf16(s1);
+  state[2 * p.qkv_dim + c] = f32_to_bf16(s2);
 }
 
 // Zero-copy parallel prefill conv1d: pass 1 saves 3-token halos per chunk + updates conv state.
@@ -1354,15 +1529,21 @@ kernel void gdn_wy_prep_k(device const int32_t* row_seq [[buffer(0)]],
     G_buf[chunk_id * C + c] = g_pref;
   }
 
-  for (int idx = int(tid); idx < C * D; idx += 128) {
-    const int c = idx >> 7, d = idx & 127;
+  for (int idx = int(tid); idx < (C * D) / 8; idx += 128) {
+    const int c = idx >> 4, d = (idx & 15) * 8;
+    threadgroup half4* qdst = reinterpret_cast<threadgroup half4*>(&qv_s[c][d]);
+    threadgroup half4* kdst = reinterpret_cast<threadgroup half4*>(&k_s[c][d]);
     if (c < nc) {
       device const uint16_t* qkv_t = qkv + size_t(tok0 + t0 + c) * p.qkv_ld;
-      qv_s[c][d] = half(bf16_to_f32(qkv_t[q_off + d]));
-      k_s[c][d] = half(bf16_to_f32(qkv_t[k_off + d]));
+      const uint4 qv = *reinterpret_cast<device const uint4*>(qkv_t + q_off + d);
+      const uint4 kv = *reinterpret_cast<device const uint4*>(qkv_t + k_off + d);
+      qdst[0] = half4(as_type<float4>(uint4(qv.x << 16, qv.x & 0xffff0000u, qv.y << 16, qv.y & 0xffff0000u)));
+      qdst[1] = half4(as_type<float4>(uint4(qv.z << 16, qv.z & 0xffff0000u, qv.w << 16, qv.w & 0xffff0000u)));
+      kdst[0] = half4(as_type<float4>(uint4(kv.x << 16, kv.x & 0xffff0000u, kv.y << 16, kv.y & 0xffff0000u)));
+      kdst[1] = half4(as_type<float4>(uint4(kv.z << 16, kv.z & 0xffff0000u, kv.w << 16, kv.w & 0xffff0000u)));
     } else {
-      qv_s[c][d] = half(0.0f);
-      k_s[c][d] = half(0.0f);
+      qdst[0] = half4(0.0h); qdst[1] = half4(0.0h);
+      kdst[0] = half4(0.0h); kdst[1] = half4(0.0h);
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1424,9 +1605,16 @@ kernel void gdn_wy_prep_k(device const int32_t* row_seq [[buffer(0)]],
     const int i = idx >> 5, j = idx & 31;
     T_s[i][j] = (j <= i && i < nc) ? half(A_s[i][j] * bet_s[j] * exp(G_s[j])) : half(0.0f);
   }
-  for (int idx = int(tid); idx < C * D; idx += 128) {
-    const int c = idx >> 7, d = idx & 127;
-    qv_s[c][d] = (c < nc) ? half(bf16_to_f32(qkv[size_t(tok0 + t0 + c) * p.qkv_ld + v_off + d])) : half(0.0f);
+  for (int idx = int(tid); idx < (C * D) / 8; idx += 128) {
+    const int c = idx >> 4, d = (idx & 15) * 8;
+    threadgroup half4* vdst = reinterpret_cast<threadgroup half4*>(&qv_s[c][d]);
+    if (c < nc) {
+      const uint4 vv = *reinterpret_cast<device const uint4*>(qkv + size_t(tok0 + t0 + c) * p.qkv_ld + v_off + d);
+      vdst[0] = half4(as_type<float4>(uint4(vv.x << 16, vv.x & 0xffff0000u, vv.y << 16, vv.y & 0xffff0000u)));
+      vdst[1] = half4(as_type<float4>(uint4(vv.z << 16, vv.z & 0xffff0000u, vv.w << 16, vv.w & 0xffff0000u)));
+    } else {
+      vdst[0] = half4(0.0h); vdst[1] = half4(0.0h);
+    }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1513,6 +1701,7 @@ kernel void gdn_wy_scan_k(device const int32_t* row_seq [[buffer(0)]],
   threadgroup half M_s[C][C];
   threadgroup float tmp_s[C][kDvPerBlk];
   threadgroup float exp_g_s[C];
+  threadgroup float exp_dec_s[C];
 
   device uint4* s_v4 = reinterpret_cast<device uint4*>(fixed_base + size_t(seq) * p.fixed_stride + p.ssm_offset) +
                        size_t(hv) * (D * D / 8);
@@ -1535,6 +1724,7 @@ kernel void gdn_wy_scan_k(device const int32_t* row_seq [[buffer(0)]],
     if (tid < uint(C)) {
       const float gt = (int(tid) < nc) ? G_buf[chunk_id * C + int(tid)] : 0.0f;
       exp_g_s[tid] = (int(tid) < nc) ? exp(gt) : 0.0f;
+      exp_dec_s[tid] = (int(tid) < nc) ? exp(g_end - gt) : 0.0f;
     }
 
     // Load W -> x_s (vectorized uint4 = 8 halfs/load), U_raw -> u_s, M_qk -> M_s
@@ -1611,14 +1801,19 @@ kernel void gdn_wy_scan_k(device const int32_t* row_seq [[buffer(0)]],
       out[size_t(tok0 + t0 + c) * p.out_ld + hv * D + dv_blk * kDvPerBlk + j] = f32_to_bf16(tmp_s[c][j]);
     }
 
-    // Load K_dec = K * exp(g_end - G) -> x_s
-    for (int idx = int(tid); idx < C * D; idx += 128) {
-      const int c = idx >> 7, d = idx & 127;
+    // Load K_dec = K * exp(g_end - G) -> x_s (vectorized uint4 + precomputed exp_dec_s)
+    for (int idx = int(tid); idx < (C * D) / 8; idx += 128) {
+      const int c = idx >> 4;
+      const int d = (idx & 15) * 8;
+      threadgroup half4* xdst = reinterpret_cast<threadgroup half4*>(&x_s[c][d]);
       if (c < nc) {
-        const float ed = exp(g_end - G_buf[chunk_id * C + c]);
-        x_s[c][d] = half(bf16_to_f32(qkv[size_t(tok0 + t0 + c) * p.qkv_ld + k_off + d]) * ed);
+        const float ed = exp_dec_s[c];
+        const uint4 kv = *reinterpret_cast<device const uint4*>(qkv + size_t(tok0 + t0 + c) * p.qkv_ld + k_off + d);
+        xdst[0] = half4(as_type<float4>(uint4(kv.x << 16, kv.x & 0xffff0000u, kv.y << 16, kv.y & 0xffff0000u)) * ed);
+        xdst[1] = half4(as_type<float4>(uint4(kv.z << 16, kv.z & 0xffff0000u, kv.w << 16, kv.w & 0xffff0000u)) * ed);
       } else {
-        x_s[c][d] = half(0.0f);
+        xdst[0] = half4(0.0h);
+        xdst[1] = half4(0.0h);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1877,6 +2072,60 @@ Status run_attn(backend::Stream& s, const AttnShape& sh, const AttnOptions& o, c
     d.bytes = bytes;
     d.num_bytes = 1;
     return mtl::dispatch(s, d);
+  }
+  static const bool gqa_decode_enabled = []() {
+    const char* v = std::getenv("TS_MTL_GQA_DECODE");
+    return v != nullptr && v[0] == '1';
+  }();
+  if (gqa_decode_enabled && decode && sh.kv_heads > 0 && sh.heads == sh.kv_heads * 8 &&
+      (sh.head_dim == 128 || sh.head_dim == 256) && !step.pos3 && step.tokens <= 8) {
+    const size_t part_bytes =
+        static_cast<size_t>(step.tokens) * static_cast<size_t>(sh.heads) * 16u * static_cast<size_t>(sh.head_dim + 2) *
+        sizeof(float);
+    void* part_mlo = mtl::scratch_buffer(s, "attn_gqa_part", part_bytes);
+    if (part_mlo) {
+      mtl::BufferArg bufs[10] = {
+          {0, qkv},
+          {1, q_gain ? static_cast<const void*>(q_gain) : dummy},
+          {2, rope},
+          {3, step.tok_row ? static_cast<const void*>(step.tok_row) : dummy},
+          {4, step.tok_pos},
+          {5, step.row_seq},
+          {6, kv.table},
+          {7, kv.pool},
+          {8, part_mlo},
+          {9, ps_ptr},
+      };
+      mtl::BytesArg bytes[1] = {{10, &p, sizeof(p)}};
+      mtl::Dispatch d;
+      d.library_name = kLib;
+      d.msl_source = kAttnGdnMsl;
+      d.kernel_name = "attn_decode_gqa8_k";
+      d.grid[0] = static_cast<uint32_t>(sh.kv_heads);
+      d.grid[1] = 16u;
+      d.grid[2] = static_cast<uint32_t>(step.tokens);
+      d.tg[0] = 256;
+      d.bufs = bufs;
+      d.num_bufs = 10;
+      d.bytes = bytes;
+      d.num_bytes = 1;
+      TS_RETURN_IF_ERROR(mtl::dispatch(s, d));
+
+      mtl::BufferArg mbufs[2] = {{0, part_mlo}, {1, out}};
+      mtl::BytesArg mbytes[1] = {{2, &p, sizeof(p)}};
+      mtl::Dispatch md;
+      md.library_name = kLib;
+      md.msl_source = kAttnGdnMsl;
+      md.kernel_name = "attn_decode_gqa_merge_k";
+      md.grid[0] = static_cast<uint32_t>(sh.heads);
+      md.grid[1] = static_cast<uint32_t>(step.tokens);
+      md.tg[0] = 256;
+      md.bufs = mbufs;
+      md.num_bufs = 2;
+      md.bytes = mbytes;
+      md.num_bytes = 1;
+      return mtl::dispatch(s, md);
+    }
   }
   {
     mtl::BufferArg bufs[11] = {

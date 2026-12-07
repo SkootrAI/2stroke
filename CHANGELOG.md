@@ -2,6 +2,16 @@
 
 Versions use `YYYY.MM.DD` (with a letter suffix for a second release on the same day).
 
+## v2026.12.07
+
+### Highlights
+
+- **Qwen4 Block-4 Sparse Attention (QSA) long-context prefill:** Activates native `self_attn.indexer` weights (`TS_QWEN4_QSA=1` default on CUDA and ROCm, `TS_QWEN4_QSA=0` to disable) with zero weight changes, delivering up to **+39.5%** faster 32K prefill on RTX PRO 6000 Blackwell (`23,978 tok/s`, staying flat at `22,896 tok/s` through 64K), **+27.8%** at 32K on DGX Spark GB10, and **+12.2%** at 16K on AMD Strix Halo with 100% needle-in-a-haystack recall.
+- **Adaptive speculative decoding & prompt-lookup:** Added an online cost-model `--spec-tokens=auto` controller, zero-cost multi-window prompt-lookup (`W = 6, 4`) for lossless verbatim/editing acceleration, a 64K shortlist draft `lm_head` (`TS_DRAFT_HEAD_ROWS`, 100% exact full-vocab target verification), and zero-sync batched `mtp_sync_kv` staging.
+- **NVIDIA Blackwell (`sm_120a` / `sm_121a`) & DGX Spark GB10 acceleration:** Enabled native `sm_121a` Tensor Core kernels for DGX Spark GB10, `kBM=128` grouped NVFP4 MoE prefill, `T=2..16` MoE expert deduplication, cached FP8 `cublasLt` plans with `FAST_ACCUM`, auto `prefill_chunk=4096` on >= 48 GiB GPUs, parallel 8-warp `moe_topk_256`, split-K GDN recurrence/WY scan, and reversed-causal FA2 `D=256` prefill.
+- **AMD ROCm (`gfx1201` / `gfx1151`) & Apple Silicon (Metal) kernel optimizations:** Added Wave32 sub-wave NVFP4 MoE, `gfx12` FP8 WMMA prefill, fused FP8 `qwen4_hc_silu_up_mix_fp8` across all three backends (eliminating 162 launches/step), Metal `sg16x32`/`sg64` FP8 prefill, and Metal GDN conv1d full-accept commit (pushing M1 Ultra past `100 tok/s` with `--spec`).
+- **Hardware detection & build hygiene:** `tools/install.sh` now auto-detects NVIDIA Hopper/Blackwell arch suffixes (`90a`, `100a`, `103a`, `110a`, `120a`, `121a`) and AMD HIP GPU targets (`amdgpu-arch`/`offload-arch`/`rocminfo`), device arch mapping covers `gfx1200`, `gfx1100`, `gfx1101`, `gfx1150`, `sm_100`, and `sm_110`, and NVCC `#128-D` unreachable-loop warnings are silenced.
+
 ## v2026.12.05
 
 ### Highlights

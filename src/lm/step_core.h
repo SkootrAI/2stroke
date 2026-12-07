@@ -43,6 +43,7 @@ struct CoreOptions {
   size_t kv_margin = size_t{2} << 30;
   bool graphs = true;        // capture decode steps
   int64_t stream_recycle = -1;  // token reads between stream replacements; 0 = never; < 0: TWOSTROKE_STREAM_RECYCLE (32768)
+  bool spec_prompt_lookup = false;  // multi-window prompt-lookup drafter in single-seq speculate (--spec-tokens=auto)
 };
 
 struct RowLogprobs {
@@ -160,6 +161,10 @@ class StepCore {
     std::vector<int32_t> prompt_embed_row;
     std::vector<int32_t> prompt_pos3;
     int rope_delta = 0;
+    uint64_t lookup_hits = 0;
+    uint64_t lookup_drafted = 0;
+    uint64_t lookup_accepted = 0;
+    int lookup_w3_cooldown = 0;
   };
   struct Batch {
     backend::Buffer dev, host;
@@ -227,9 +232,10 @@ class StepCore {
   backend::Buffer lp_;          // out_logprob [B], top ids [B][20], top log-probabilities [B][20], at lp_off()
   backend::Buffer h_params_, h_masks_, h_last_, h_lp_;  // pinned
   blocks::SeqView seq_view_;
-  Batch pf_, dec_, head_;
+  Batch pf_, dec_, head_, mtp_sync_;
   Batch mtp_[kMaxMtpDraft];
   int spec_max_batch_ = 1;
+  bool prompt_lookup_ = false;
   backend::Buffer spec_fixed_, spec_ids_;
   backend::Buffer h_spec_ids_, h_spec_rng_;  // pinned host staging for speculative D2H reads
   backend::Buffer pf_embed_row_, pf_pos3_;

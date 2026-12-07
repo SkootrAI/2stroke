@@ -66,23 +66,30 @@ Status run(backend::Stream& s, const GemvArgs& a, const GemvConfig& cfg) {
 }
 
 // The architecture of the current device, asked once a device: those the blocks treat apart.
-constexpr const char* kArchs[] = {"gfx1151", "gfx1201"};
+constexpr const char* kArchs[] = {"gfx1151", "gfx1201", "gfx1200", "gfx1100", "gfx1101", "gfx1150"};
 const char* current_arch() {
 #if defined(TS_DEVICE_CUDA)
   constexpr int kMost = 16;
-  static std::atomic<int> known[kMost];  // 0 not asked, 1 other, 2 sm_120+
+  static std::atomic<int> known[kMost];  // 0 not asked, 1 other, 2 sm_100, 3 sm_110, 4 sm_120+
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMost) return "";
   int v = known[dev].load(std::memory_order_relaxed);
   if (v == 0) {
     int major = 0;
-    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 12)
-      v = 2;
-    else
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
+      if (major >= 12) v = 4;
+      else if (major == 11) v = 3;
+      else if (major == 10) v = 2;
+      else v = 1;
+    } else {
       v = 1;
+    }
     known[dev].store(v, std::memory_order_relaxed);
   }
-  return v == 2 ? "sm_120" : "";
+  if (v == 4) return "sm_120";
+  if (v == 3) return "sm_110";
+  if (v == 2) return "sm_100";
+  return "";
 #else
   constexpr int kMost = 16;
   static std::atomic<int> known[kMost];  // 0 not asked, 1 another, 2 + i kArchs[i]
@@ -94,7 +101,8 @@ const char* current_arch() {
     if (hipGetDeviceProperties(&p, dev) != hipSuccess) return "";
     const std::string name = std::string(p.gcnArchName).substr(0, std::string(p.gcnArchName).find(':'));
     v = 1;
-    for (int i = 0; i < 2; ++i)
+    constexpr int kNumArchs = static_cast<int>(sizeof(kArchs) / sizeof(kArchs[0]));
+    for (int i = 0; i < kNumArchs; ++i)
       if (name == kArchs[i]) v = 2 + i;
     known[dev].store(v, std::memory_order_relaxed);
   }

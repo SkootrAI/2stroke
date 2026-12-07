@@ -200,6 +200,8 @@ struct SchedulerOptions {
   int spec_batch_tokens = -1;  // draft length when active batch >= 2 (-1 = same as spec_tokens, 0 = off for batch)
   int spec_max_batch = 1;
   bool spec_default = true;
+  bool spec_auto = false;           // online cost-model adaptive K controller for single-stream decode (--spec-tokens=auto)
+  bool spec_prompt_lookup = false;  // runner may expand single-stream draft via prompt-lookup up to max_draft()
   // Whether truncated sampling (temperature > 0 with 0 < top_k < vocab_size, top_p < 1 or min_p > 0)
   // speculates. true (the default): such requests speculate, and their output follows the
   // verify chunk's logits, which differ slightly from a decode step's. false: they

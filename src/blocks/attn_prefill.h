@@ -15,6 +15,25 @@
 namespace ts {
 namespace blocks {
 
+// Optional Qwen4 Block-4 Sparse Attention (QSA) prefill indexer arguments.
+// When qk != nullptr, attn_prefill updates the per-layer compressed block-key cache and,
+// when kv_len > budget, selects top-K KV tiles per Q-tile for block-sparse FA2 prefill.
+struct AttnQsaArgs {
+  const uint16_t* qk = nullptr;      // [T][qk_ld] BF16: [n_heads * head_dim] Q then [head_dim] K
+  int qk_ld = 0;
+  const uint16_t* q_gain = nullptr;  // [head_dim] BF16 (RMSNorm gain)
+  const uint16_t* k_gain = nullptr;  // [head_dim] BF16 (RMSNorm gain)
+  uint16_t* k_cache = nullptr;       // [max_seqs][max_blocks][head_dim] BF16 (this layer)
+  float* k_ring = nullptr;           // [max_seqs][4][head_dim] FP32 partial block-4 buffer (this layer)
+  int max_blocks = 0;
+  int n_heads = 4;                   // indexer Q heads (4)
+  int head_dim = 128;                // indexer head dim (128)
+  int compress_ratio = 4;            // tokens per block key (4)
+  int budget = 2048;                 // token budget (2048 -> 512 blocks)
+  int valid_blocks = -1;             // >= 0: blocks < valid_blocks are indexed; -1: all completed blocks
+  bool update_cache = true;          // true: write newly completed block keys into k_cache
+};
+
 struct AttnPrefillArgs {
   StepView step;                     // decode == false; tok_row, tok_pos, row_npast, row_ntok, row_tok0 are read
   SeqView seqs;
@@ -31,6 +50,7 @@ struct AttnPrefillArgs {
   int out_ld = 0;
   float* out_f32 = nullptr;          // tests only: [T][Hq d], the result before the BF16 rounding
   uint16_t* q_codes = nullptr;       // tests only: [T][Hq d]
+  AttnQsaArgs qsa;                   // optional QSA block-sparse prefill indexer
 };
 
 // Key-split chunk size: split small-batch verify steps (tokens <= 64) across up to 8 splits

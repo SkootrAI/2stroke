@@ -268,7 +268,7 @@ elif [ "$BACKEND" = "cuda" ]; then
   if [ -z "$CUDA_ARCHS" ] && command -v nvidia-smi >/dev/null 2>&1; then
     cap="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d ' .')"
     case "$cap" in
-      120) CUDA_ARCHS="120a" ;;
+      90|100|103|110|120|121) CUDA_ARCHS="${cap}a" ;;
       "")  CUDA_ARCHS="native" ;;
       *)   CUDA_ARCHS="$cap" ;;
     esac
@@ -281,10 +281,27 @@ elif [ "$BACKEND" = "cuda" ]; then
     -DCMAKE_CUDA_COMPILER="$NVCC_BIN" \
     -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCHS"
 else
-  say "Configuring ROCm/HIP build (compiler: $CXX_BIN)..."
+  HIP_ARCHS="${TWOSTROKE_HIP_ARCHITECTURES:-}"
+  if [ -z "$HIP_ARCHS" ]; then
+    if command -v amdgpu-arch >/dev/null 2>&1; then
+      HIP_ARCHS="$(amdgpu-arch 2>/dev/null | grep -E '^gfx[0-9a-f]+' | sort -u | paste -sd ';' -)"
+    elif command -v offload-arch >/dev/null 2>&1; then
+      HIP_ARCHS="$(offload-arch 2>/dev/null | grep -E '^gfx[0-9a-f]+' | sort -u | paste -sd ';' -)"
+    elif command -v rocminfo >/dev/null 2>&1; then
+      HIP_ARCHS="$(rocminfo 2>/dev/null | awk '/^[[:space:]]*Name:[[:space:]]+gfx[0-9a-f]+/{print $2}' | sort -u | paste -sd ';' -)"
+    fi
+  fi
+  HIP_CMAKE_EXTRA=()
+  if [ -n "$HIP_ARCHS" ]; then
+    HIP_CMAKE_EXTRA+=(-DCMAKE_HIP_ARCHITECTURES="$HIP_ARCHS")
+    say "Configuring ROCm/HIP build (compiler: $CXX_BIN, arch: $HIP_ARCHS)..."
+  else
+    say "Configuring ROCm/HIP build (compiler: $CXX_BIN)..."
+  fi
   cmake -S "$SRC_DIR" -B "$BUILD_DIR" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_CXX_COMPILER="$CXX_BIN" \
-    -DCMAKE_HIP_COMPILER="$CXX_BIN"
+    -DCMAKE_HIP_COMPILER="$CXX_BIN" \
+    "${HIP_CMAKE_EXTRA[@]}"
 fi
 
 say "Building 2stroke..."

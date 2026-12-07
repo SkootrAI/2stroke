@@ -7,6 +7,7 @@ Cross-vendor measurements taken through `2stroke serve` (`/v1/chat/completions`,
 - **AMD Radeon AI PRO R9700** (`gfx1201`, 32 GB VRAM, 640 GB/s)
 - **AMD Strix Halo iGPU** (`gfx1151`, 128 GB unified memory, 256 GB/s)
 - **Apple M1 Ultra** (Metal, 64 GB unified memory, 800 GB/s)
+- **NVIDIA DGX Spark** (`GB10`, `sm_121`, 128 GB unified memory)
 - **NVIDIA RTX PRO 5000 Blackwell** (`sm_120`, 48 GB VRAM)
 - **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 96 GB VRAM, 1,792 GB/s)
 
@@ -14,14 +15,25 @@ Cross-vendor measurements taken through `2stroke serve` (`/v1/chat/completions`,
 
 ## [Qwen4-35B-A3B-premix](https://huggingface.co/SkootrAI/Qwen4-35B-A3B-premix) (Skootr Premix, `turbo4` KV)
 
-Measured at `temperature = 0`, `turbo4` 4-bit KV cache, default reasoning enabled, `--prefix-cache=false`. `pp512` and `pp2048` averaged across 3 unique-prefix runs at exact 512 and 2,048 prompt tokens.
+Measured at `temperature = 0`, `turbo4` 4-bit KV cache, default reasoning enabled, `--prefix-cache=false`. RTX PRO 6000 Blackwell numbers measured on a 300W Max-Q card.
 
-| Hardware | `pp512` Prefill | `pp2048` Prefill | Plain Decode (MTP off) | Speculative Decode (`--spec`) |
+| Hardware | `pp512` Prefill | `pp2048` Prefill | Plain Decode (MTP off) | Speculative Decode (`--spec`) | Decode `4s` / `8s` (agg) |
+|---|---:|---:|---:|---:|---:|
+| **AMD Radeon AI PRO R9700** (`gfx1201`, 32 GB) | `2,947 tok/s` | `3,619 tok/s` | `119.4 tok/s` | `159.1 tok/s` | `195.5 / 222.2` |
+| **AMD Strix Halo iGPU** (`gfx1151`, unified) | `1,308 tok/s` | `1,821 tok/s` | `60.3 tok/s` | `90.0-93.1 tok/s` | `134.3 / 155.7` |
+| **Apple M1 Ultra** (Metal, 64 GB unified) | `918 tok/s` | `1,103 tok/s` | `72.0-75.8 tok/s` | `101.8 tok/s` | `120.8 / 115.8` |
+| **NVIDIA DGX Spark** (`GB10`, `sm_121`, 128 GB unified) | `3,372 tok/s` | `4,747 tok/s` | `72.7 tok/s` | `107.0 tok/s` | `209.6 / 300.5` |
+| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 96 GB) | `14,359 tok/s` | `25,122 tok/s` | `277.3 tok/s` | `363.2-370.0 tok/s` | `675.6 / 887.2` |
+
+### Long-context QSA sparse prefill (`Qwen4-35B-A3B-premix`)
+
+Native Block-4 Sparse Attention (`TS_QWEN4_QSA=1`, default on CUDA and ROCm) vs dense prefill (`TS_QWEN4_QSA=0`), verified with 100% needle-in-a-haystack passkey recall at 16K and 32K:
+
+| Hardware | `pp4096` | `pp16384` (QSA OFF -> ON) | `pp32768` (QSA OFF -> ON) | `pp65536` (QSA ON) |
 |---|---:|---:|---:|---:|
-| **AMD Radeon AI PRO R9700** (`gfx1201`, 32 GB) | `2,644 tok/s` | `3,351 tok/s` | `79.1 tok/s` | `117.0 tok/s` |
-| **AMD Strix Halo iGPU** (`gfx1151`, unified) | `1,307 tok/s` | `1,785 tok/s` | `46.5 tok/s` | `56.6 tok/s` |
-| **Apple M1 Ultra** (Metal, 64 GB unified) | `740 tok/s` | `1,020 tok/s` | `59.1 tok/s` | `83.5 tok/s` |
-| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 96 GB) | `12,489 tok/s` | `20,230 tok/s` | `234.7 tok/s` | `307.5 tok/s` |
+| **AMD Strix Halo iGPU** (`gfx1151`) | `-` | `1,541 -> 1,730 tok/s` (+12.2%) | `-` | `-` |
+| **NVIDIA DGX Spark** (`GB10`, `sm_121`) | `4,803 tok/s` | `4,298 -> 4,755 tok/s` (+10.6%) | `3,657 -> 4,675 tok/s` (+27.8%) | `-` |
+| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`) | `28,314 tok/s` | `21,732 -> 25,764 tok/s` (+18.5%) | `17,189 -> 23,978 tok/s` (+39.5%) | `22,896 tok/s` |
 
 **Quality vs unquantized BF16 (`49,104` tokens across Code, Math, WikiText-2, UltraChat, `turbo4` KV):**
 `KL = 0.0417`, `Top-1 = 93.51%`, `Top-5 = 99.76%`, `dPPL = +0.40%`.
@@ -38,7 +50,8 @@ Prefill at 512 / 2048 / 4096 tokens, single-stream decode (code / prose), and 4-
 | **AMD Strix Halo iGPU** (`gfx1151`) | `1,311 / 1,503 / 1,567` | `39.2 / 44.4` | `101.4` | `116.1` |
 | **Apple M1 Ultra** (Metal, no MTP) | `601 / 628 / 612` | `43.1 / 43.0` | `78.8` | `88.3` |
 | **Apple M1 Ultra** (Metal, + MTP `k=2`) | `599 / 623 / 608` | `42.7 / 46.2` | `71.0` | `81.8` |
-| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`) | `7,162 / 9,414 / 10,415` | `160.1 / 172.0` | `373.4` | `410.0` |
+| **NVIDIA DGX Spark** (`GB10`, `sm_121`) | `2,215 / 3,300 / 3,308` | `62.0 / 54.0` (`51.3` plain) | `103.0` | `142.0` |
+| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`) | `8,529 / 13,424 / 12,515` | `209.2 / 178.7` (`176.9` plain) | `389.0` | `509.4` |
 
 ---
 
@@ -56,10 +69,12 @@ Prefill at 512 / 2048 / 4096 tokens, single-stream decode (code / prose), and 4-
 
 ## [SenseNova-Loop-9B-premix](https://huggingface.co/SkootrAI/SenseNova-Loop-9B-premix) (Skootr Premix, `turbo4` KV)
 
-| Hardware | `pp512` Prefill | `pp2048` Prefill | Plain Decode (MTP off) | Speculative Decode (`--spec`) |
-|---|---:|---:|---:|---:|
-| **AMD Radeon AI PRO R9700** (`gfx1201`, 32 GB) | `1,894 tok/s` | `1,845 tok/s` | `43.1-46.8 tok/s` | `46.4-52.3 tok/s` |
-| **AMD Strix Halo iGPU** (`gfx1151`, unified) | `889 tok/s` | `861 tok/s` | `19.4-21.1 tok/s` | `20.8-24.5 tok/s` |
+| Hardware | `pp512` Prefill | `pp2048` Prefill | Plain Decode (MTP off) | Speculative Decode (`--spec`) | Decode `4s` / `8s` (agg) |
+|---|---:|---:|---:|---:|---:|
+| **AMD Radeon AI PRO R9700** (`gfx1201`, 32 GB) | `1,894 tok/s` | `1,845 tok/s` | `43.1-46.8 tok/s` | `46.4-52.3 tok/s` | `-` |
+| **AMD Strix Halo iGPU** (`gfx1151`, unified) | `889 tok/s` | `861 tok/s` | `19.4-21.1 tok/s` | `20.8-24.5 tok/s` | `-` |
+| **NVIDIA DGX Spark** (`GB10`, `sm_121`, 128 GB unified) | `2,973 tok/s` | `3,997 tok/s` | `24.0-24.2 tok/s` | `31.2-33.0 tok/s` | `114.9 / 207.4` |
+| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 96 GB) | `15,386 tok/s` | `19,577 tok/s` | `105.4-105.5 tok/s` | `150.3-155.4 tok/s` | `569.9 / 1,032.5` |
 
 ---
 

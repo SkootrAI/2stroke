@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "backend/backend.h"
+#include "blocks/attn_prefill.h"
 #include "blocks/state.h"
 #include "blocks/step.h"
 #include "core/status.h"
@@ -47,6 +48,7 @@ struct AttentionArgs {
   int k_off = -1, v_off = -1;        // optional offsets in qkv row (-1: default qdim, qdim+kdim)
   uint16_t* out = nullptr;           // [T][out_ld] BF16
   int out_ld = 0;
+  blocks::AttnQsaArgs qsa;           // optional QSA block-sparse prefill indexer
 };
 
 class Attention {

@@ -242,20 +242,25 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) gemv_kernel(GemvParams p, typename Out
       }
     }
 #endif
+#if defined(TS_DEVICE_CUDA)
+    if constexpr (WT != WeightType::kQ8)
+#endif
+    {
 #pragma unroll
-    for (int s = 0; s < kSub; ++s) {
-      const size_t k0 = static_cast<size_t>(c) * Tr::kPerChunk + 4 * s;
-      float xv[B][4];
+      for (int s = 0; s < kSub; ++s) {
+        const size_t k0 = static_cast<size_t>(c) * Tr::kPerChunk + 4 * s;
+        float xv[B][4];
 #pragma unroll
-      for (int b = 0; b < B; ++b) dev::load4<XT>(xrow[b] + k0 * kXBytes, xv[b]);
+        for (int b = 0; b < B; ++b) dev::load4<XT>(xrow[b] + k0 * kXBytes, xv[b]);
 #pragma unroll
-      for (int r = 0; r < RW; ++r) {
-        float wf[4];
-        Tr::dequant4(wv[r], s, sc[r], wf);
+        for (int r = 0; r < RW; ++r) {
+          float wf[4];
+          Tr::dequant4(wv[r], s, sc[r], wf);
 #pragma unroll
-        for (int b = 0; b < B; ++b)
+          for (int b = 0; b < B; ++b)
 #pragma unroll
-          for (int j = 0; j < 4; ++j) acc[r][b] = fmaf(wf[j], xv[b][j], acc[r][b]);
+            for (int j = 0; j < 4; ++j) acc[r][b] = fmaf(wf[j], xv[b][j], acc[r][b]);
+        }
       }
     }
   }

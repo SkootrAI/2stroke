@@ -5,6 +5,8 @@
 // Every value of the loop has a compile-time place: a lane holds 64 channels of one key, and 8 channels of one or two
 // values. Sizes come from a Shape type: constants (a class, or the test-only fixed builds) or the launch arguments (the
 // runtime-size build, where loops run to the bound and skip).
+#include <atomic>
+
 #include "backend/device_compat.h"
 #include "blocks/attn_decode.h"
 #include "blocks/attn_decode_math.h"
@@ -78,10 +80,10 @@ constexpr int kChains = 2;
 constexpr int kChains = 4;
 #endif
 
-// The sizes a kernel uses. 0 = the launch argument.
-template <int kR, int kD>
+// The sizes a kernel uses. 0 = the launch argument. kSubR > 0 overrides max Q-heads per CTA (splitting R across grid.y).
+template <int kR, int kD, int kSubR = 0>
 struct Shape {
-  static constexpr int kMaxR = kR ? kR : kMaxRuntimeR;
+  static constexpr int kMaxR = kSubR ? kSubR : (kR ? kR : kMaxRuntimeR);
   static constexpr int kMaxD = kD ? kD : kMaxHeadDim;
   TS_DEVICE static int R(const Params& p) { return kR ? kR : p.R; }
   TS_DEVICE static int D(const Params& p) { return kD ? kD : p.D; }
@@ -221,7 +223,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) decode_kernel(Params p) {
   }
   ts_barrier();
   if (pos >= cap) {  // the same for the whole workgroup: nothing is written
-    if (g == 0 && s == 0 && tid == 0) blk_set_error(p.error, seq, model::kErrPastCap);
+    if (g == 0 && r_sub == 0 && s == 0 && tid == 0) blk_set_error(p.error, seq, model::kErrPastCap);
     return;
   }
   uint32_t bad = 0;
@@ -407,7 +409,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) decode_kernel(Params p) {
         for (int h = 0; h < kMaxR; ++h) {
           if (h >= R) continue;
           // The queries are read from LDS when they are used: without this the compiler loads them all early and spills.
-          __asm__ volatile("" ::: "memory");
+          if constexpr (kMaxR > 1) __asm__ volatile("" ::: "memory");
           const blk_half8 qh = *reinterpret_cast<const blk_half8*>(&q_lds[h][sg * 64 + j * 8]);
 #pragma unroll
           for (int e = 0; e < 4; ++e) {
@@ -575,7 +577,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) decode_kernel(Params p) {
       }
     }
   }
-  if (!pairs || !(wave & 1)) {
+  if ((!pairs && wave < units) || (pairs && !(wave & 1))) {
 #pragma unroll
     for (int h = 0; h < kMaxR; ++h) {
       if (h >= R) continue;
@@ -1005,13 +1007,22 @@ Status launch(backend::Stream& stream, const Params& p) {
   constexpr int kMaxRD = S::kMaxR * S::kMaxD;
   constexpr int kMergeLds = kWaves * kMaxRD < kMergeFloats ? kWaves * kMaxRD : kMergeFloats;
   dyn_smem = static_cast<size_t>(kMergeLds) * sizeof(float);
+  static std::atomic<uint32_t> smem_inited{0};
+  int dev_id = 0;
+  (void)cudaGetDevice(&dev_id);
+  const uint32_t bit = (dev_id >= 0 && dev_id < 32) ? (1u << dev_id) : 0u;
+  if (bit == 0u || (smem_inited.load(std::memory_order_acquire) & bit) == 0u) {
 #if defined(TS_ATTN_KV)
-  (void)cudaFuncSetAttribute(decode_kernel<S, TS_ATTN_KV>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             static_cast<int>(dyn_smem));
+    const cudaError_t err = cudaFuncSetAttribute(decode_kernel<S, TS_ATTN_KV>,
+                                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                 static_cast<int>(dyn_smem));
 #else
-  (void)cudaFuncSetAttribute(decode_kernel<S, KvFp16>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             static_cast<int>(dyn_smem));
+    const cudaError_t err = cudaFuncSetAttribute(decode_kernel<S, KvFp16>,
+                                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                 static_cast<int>(dyn_smem));
 #endif
+    if (err == cudaSuccess && bit != 0u) smem_inited.fetch_or(bit, std::memory_order_release);
+  }
 #endif
 #if defined(TS_ATTN_KV)
   Status st = TS_LAUNCH((decode_kernel<S, TS_ATTN_KV>), grid, dim3(kThreads), dyn_smem, stream, p);
@@ -1089,6 +1100,12 @@ Status attn_decode_kv(backend::Stream& stream, const AttnShape& shape, const Att
   Params p = make_params(shape, options, args);
   p.pair_scales = kv.pair_scales;
   if (p.D == 512) return launch_d512(stream, p);
+  // At low CTA count (short/medium context, small batch), split Q-heads 1-per-CTA for higher SM occupancy,
+  // 3x smaller LDS (no wave-pair merge), and zero register spills while KV stays L2-resident.
+  if (p.R > 1 && p.rows * p.G * p.nsplit < 32) {
+    if (p.D == 256) return launch<Shape<0, 256, 1>>(stream, p);
+    if (p.D == 128) return launch<Shape<0, 128, 1>>(stream, p);
+  }
   return launch<Shape<0, 0>>(stream, p);
 }
 }  // namespace TS_ATTN_KV_NS
@@ -1112,6 +1129,10 @@ Status attn_decode(backend::Stream& stream, const AttnShape& shape, const AttnOp
 #include "blocks/attn_decode_classes.inc"
 #undef TS_ATTN_CLASS
     if (options.build == AttnBuild::kClass) return unimplemented("attention: no compiled class for this shape");
+  }
+  if (p.R > 1 && p.rows * p.G * p.nsplit < 32) {
+    if (p.D == 256) return launch<Shape<0, 256, 1>>(stream, p);
+    if (p.D == 128) return launch<Shape<0, 128, 1>>(stream, p);
   }
   return launch<Shape<0, 0>>(stream, p);
 }

@@ -563,8 +563,9 @@ kernel void ink_attn_prefill_fa_k(device const uint16_t* proj [[buffer(0)]],
   const uint sg = tid >> 5;
   const uint lane = tid & 31u;
   const int h = int(bid.x);
-  const int q0 = int(bid.y) * 16;
-  if (h >= kHeads || q0 >= p.tokens) return;
+  const int num_q_tiles = (p.tokens + 15) >> 4;
+  const int q0 = (num_q_tiles - 1 - int(bid.y)) * 16;
+  if (h >= kHeads || q0 < 0 || q0 >= p.tokens) return;
   const int nq = min(16, p.tokens - q0);
   const int seq = row_seq[0];
   if (seq < 0 || seq >= p.max_seqs) return;
