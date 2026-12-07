@@ -106,6 +106,21 @@ inline ReplyFormat qwen3_reply_format() {
   return f;
 }
 
+// Qwen4. Same inline-think framing as Qwen3, with 248k-vocab control token ids.
+inline ReplyFormat qwen4_reply_format() {
+  ReplyFormat f;
+  f.kind = ReplyFormat::Kind::kInlineThink;
+  f.end_of_turn = {248046, 248044};
+  f.stop_on_all_ends = true;
+  f.think_open = 248068;
+  f.think_close = 248069;
+  f.forced_close = {198, 248069, 271};
+  f.framing_tokens = 3;
+  f.tool_open = 248058;
+  f.tool_close = 248059;
+  return f;
+}
+
 // Gemma 4: <|channel>thought\n...<channel|> followed by the answer, ending on <turn|> (106) or <eos> (1).
 inline ReplyFormat gemma4_reply_format() {
   ReplyFormat f;

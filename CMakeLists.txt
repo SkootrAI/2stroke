@@ -186,6 +186,7 @@ if(ICU_FOUND)
     src/text/response_parser.cpp
     src/text/stop_strings.cpp
     src/text/qwen3_chat.cpp
+    src/text/qwen4_chat.cpp
     src/text/gemma4_chat.cpp)
   target_link_libraries(twostroke_text PUBLIC twostroke_core ICU::uc ICU::i18n)
 
@@ -251,7 +252,7 @@ add_custom_target(tests)
 # Each public interface header must compile on its own (catches missing includes).
 set(TWOSTROKE_STANDALONE_HEADERS
   core/status.h core/log.h core/timer.h core/span.h core/arena.h core/thread_pool.h core/env.h core/heap.h core/test.h
-  backend/backend.h text/tokenizer.h text/chat.h text/chat_format.h text/effort_rules.h engine/engine.h engine/reply_format.h engine/reply_start.h text/qwen3_chat.h engine/mock_engine.h engine/reasoning_tracker.h vision/image.h)
+  backend/backend.h text/tokenizer.h text/chat.h text/chat_format.h text/effort_rules.h engine/engine.h engine/reply_format.h engine/reply_start.h text/qwen3_chat.h text/qwen4_chat.h engine/mock_engine.h engine/reasoning_tracker.h vision/image.h)
 set(TWOSTROKE_HEADER_TUS "")
 foreach(h ${TWOSTROKE_STANDALONE_HEADERS})
   string(REPLACE "/" "_" stem ${h})
@@ -295,6 +296,7 @@ if(TARGET twostroke_text)
     tests/test_tokenizer.cpp
     tests/test_qwen3_tokenizer.cpp
     tests/test_qwen3_chat.cpp
+    tests/test_qwen4_chat.cpp
     tests/test_chat.cpp
     tests/test_response_parser.cpp
     tests/test_chat_format.cpp)

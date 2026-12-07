@@ -2,6 +2,14 @@
 
 Versions use `YYYY.MM.DD` (with a letter suffix for a second release on the same day).
 
+## v2026.12.07b
+
+### Highlights
+
+- **Dedicated Qwen4 chat format & XML tool calling:** Added `qwen4` chat format matching Qwen4's official template (`Reasoning effort is set to <xhigh|high|low|off>.`, XML `# Tools`, `<|im_start|>tool` results, and `<function=NAME><parameter=KEY>VALUE</parameter></function>` streaming parser with JSON fallback for constrained `tool_choice`).
+- **248k-vocab fallback fix:** Fixed `Qwen3ReplyParser` malformed-tool fallback to emit tokenizer-resolved `<tool_call>` / `</tool_call>` tokens instead of hardcoded Qwen3 token IDs.
+- **Updated Qwen4 `1207` MTP & QSA benchmarks:** Updated `README.md` and `docs/BENCHMARKS.md` with verified `1207` MTP and long-context QSA numbers across all five tested GPUs.
+
 ## v2026.12.07
 
 ### Highlights

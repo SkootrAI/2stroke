@@ -2129,7 +2129,7 @@ Result<Description> describe_qwen4_moe(const weights::HfModel& m, const CreateOp
   sv.plain = sv.thinking;
   sv.plain.temperature = 0.7f;
   sv.plain.top_p = 0.8f;
-  sv.chat_format = "qwen3";
+  sv.chat_format = "qwen4";
   sv.profile = &engine::kQwen3;
   for (int64_t id : m.generation.eos_token_ids) sv.stop_ids.push_back(static_cast<engine::TokenId>(id));
   if (sv.stop_ids.empty() && c.eos_token_id >= 0) sv.stop_ids.push_back(static_cast<engine::TokenId>(c.eos_token_id));

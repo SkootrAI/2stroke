@@ -8,6 +8,7 @@
 #include "core/sha256.h"
 #include "engine/reply_format.h"
 #include "text/gemma4_chat.h"
+#include "text/qwen4_chat.h"
 #include "text/template_json.h"
 
 namespace ts {
@@ -569,9 +570,9 @@ struct Qwen3ReplyParser::State {
       end_call(true);
     } else if (closed) {
       warn("tool call body is not valid JSON {name, arguments}; kept as content");
-      send(ChatDelta::Kind::kContent, tokenizer.token_bytes(ids().tool_open));
+      send(ChatDelta::Kind::kContent, tokenizer.token_bytes(tool_open));
       send(ChatDelta::Kind::kContent, body);
-      send(ChatDelta::Kind::kContent, tokenizer.token_bytes(ids().tool_close));
+      send(ChatDelta::Kind::kContent, tokenizer.token_bytes(tool_close));
     } else {
       warn("tool call cut off before </tool_call>");
     }
@@ -673,7 +674,7 @@ const struct {
     // Qwen3.8-27B-NVFP4.
     {"c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041", qwen3_chat_format},
     // Qwen4-35B-A3B.
-    {"33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0", qwen3_chat_format},
+    {"33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0", qwen4_chat_format},
     // Gemma 4 31B IT (NVFP4 and BF16 templates).
     {"94899c0f917d93f6fe81c95744d1e8ddab2d21d39228d2e4aec1fb2a25bff413", gemma4_chat_format},
     {"ae53464bf3be25802b3a5b37def7fd89667067d7577049b3b2d74c4d8de4c6d4", gemma4_chat_format},

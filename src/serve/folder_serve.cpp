@@ -13,6 +13,7 @@
 #include "server/json.h"
 #include "text/gemma4_chat.h"
 #include "text/qwen3_chat.h"
+#include "text/qwen4_chat.h"
 #include "weights/sw2.h"
 
 namespace ts {
@@ -64,6 +65,7 @@ Result<std::string> optional_text(const weights::ModelSource& source, const char
 
 const text::ChatFormat* chat_by_name(const std::string& name) {
   if (name == text::qwen3_chat_format().name()) return &text::qwen3_chat_format();
+  if (name == text::qwen4_chat_format().name()) return &text::qwen4_chat_format();
   if (name == text::gemma4_chat_format().name()) return &text::gemma4_chat_format();
   if (name == text::inkling_chat_format().name()) return &text::inkling_chat_format();
   return nullptr;

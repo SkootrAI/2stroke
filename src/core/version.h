@@ -8,7 +8,7 @@
 
 namespace ts {
 
-inline constexpr const char kVersion[] = "2026.12.07";
+inline constexpr const char kVersion[] = "2026.12.07b";
 
 // True (and prints "<tool> v<version>") when --version is the only argument.
 inline bool print_version(int argc, char** argv, const char* tool) {

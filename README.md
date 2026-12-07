@@ -39,11 +39,11 @@ Measured through `2stroke serve` (`/v1/chat/completions`, `temperature = 0`, `tu
 
 | Hardware | `pp512` Prefill | `pp2048` Prefill | Plain Decode (MTP off) | Speculative Decode (`--spec`) |
 |---|---:|---:|---:|---:|
-| **AMD Radeon AI PRO R9700** (`gfx1201`, 32 GB) | `2,947 tok/s` | `3,619 tok/s` | `119.4 tok/s` | `159.1 tok/s` |
-| **AMD Strix Halo iGPU** (`gfx1151`, unified) | `1,308 tok/s` | `1,821 tok/s` | `60.3 tok/s` | `90.0-93.1 tok/s` |
-| **Apple M1 Ultra** (Metal, 64 GB unified) | `918 tok/s` | `1,103 tok/s` | `72.0-75.8 tok/s` | `101.8 tok/s` |
-| **NVIDIA DGX Spark** (`GB10`, `sm_121`, 128 GB unified) | `3,372 tok/s` | `4,747 tok/s` | `72.7 tok/s` | `107.0 tok/s` |
-| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 96 GB) | `14,359 tok/s` | `25,122 tok/s` | `277.3 tok/s` | `363.2-370.0 tok/s` |
+| **AMD Radeon AI PRO R9700** (`gfx1201`, 32 GB) | `2,947 tok/s` | `3,619 tok/s` | `119.7 tok/s` | `189.5 tok/s` (pk `206.8`) |
+| **AMD Strix Halo iGPU** (`gfx1151`, unified) | `1,308 tok/s` | `1,821 tok/s` | `60.3 tok/s` | `100.3 tok/s` (pk `106.3`) |
+| **Apple M1 Ultra** (Metal, 64 GB unified) | `918 tok/s` | `1,103 tok/s` | `72.0 tok/s` | `115.2 tok/s` (pk `117.2`) |
+| **NVIDIA DGX Spark** (`GB10`, `sm_121`, 128 GB unified) | `3,372 tok/s` | `4,747 tok/s` | `72.7 tok/s` | `123.7 tok/s` (pk `125.1`) |
+| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 96 GB) | `14,359 tok/s` | `25,122 tok/s` | `277.3 tok/s` | `384.7 tok/s` (pk `391.6`) |
 
 ### [Inkling-2-Mini-premix](https://huggingface.co/SkootrAI/Inkling-2-Mini-premix) (Skootr Premix)
 
