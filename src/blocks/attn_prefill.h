@@ -32,6 +32,8 @@ struct AttnQsaArgs {
   int budget = 2048;                 // token budget (2048 -> 512 blocks)
   int valid_blocks = -1;             // >= 0: blocks < valid_blocks are indexed; -1: all completed blocks
   bool update_cache = true;          // true: write newly completed block keys into k_cache
+  int32_t* tile_scratch = nullptr;   // pre-allocated device scratch for sparse tile list + counts
+  int tile_scratch_ints = 0;         // capacity of tile_scratch in int32_t elements
 };
 
 struct AttnPrefillArgs {

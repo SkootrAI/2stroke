@@ -418,6 +418,9 @@ void Matcher::compute_mask(uint32_t* out) {
   if (inl) {
     if (phase_ == kHeader) {
       allow(in.tool_open);
+      if (calls_ > 0) {
+        for (TokenId e : c_->options().end_ids) allow(e);
+      }
       if (thinking_allowed()) allow(in.think_open);
       if (lf_allowed()) allow_lf(2 - static_cast<size_t>(lf_));
       return;
@@ -552,7 +555,7 @@ bool Matcher::allowed(TokenId id) const {
     const bool normal = !v.special[static_cast<size_t>(id)] && !v.bytes[static_cast<size_t>(id)].empty();
     const bool lf = lf_allowed() && is_lf(id, 2 - static_cast<size_t>(lf_));
     switch (phase_) {
-      case kHeader: return id == in.tool_open || (id == in.think_open && thinking_allowed()) || lf;
+      case kHeader: return id == in.tool_open || (calls_ > 0 && is_end) || (id == in.think_open && thinking_allowed()) || lf;
       case kThink: return id == in.think_close || normal;
       case kAfterBody: return is_end || (c_->options().parallel_tool_calls && is_lf(id, 1));
       case kDone: return false;
@@ -619,7 +622,11 @@ Status Matcher::advance(TokenId id) {
       lf_ += static_cast<int>(v.bytes[static_cast<size_t>(id)].size());
       return Status::ok();
     }
-    if (phase_ == kHeader) {  // tool_open
+    if (phase_ == kHeader) {  // tool_open, or an end id after >=1 completed call + trailing LF
+      if (calls_ > 0 && id != in.tool_open) {
+        phase_ = kDone;
+        return Status::ok();
+      }
       after_think_ = false;
       start_name();
       return Status::ok();

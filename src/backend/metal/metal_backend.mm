@@ -8,7 +8,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <string>
@@ -21,6 +23,20 @@ namespace ts {
 namespace backend {
 namespace metal {
 namespace {
+
+size_t metal_vram_limit_bytes() {
+  const char* v = std::getenv("TS_METAL_VRAM_LIMIT_MB");
+  if (!v || !*v) return 0;
+  char* end = nullptr;
+  const unsigned long long mb = std::strtoull(v, &end, 10);
+  if (end == v || *end != '\0') {
+    TS_LOG_WARN("TS_METAL_VRAM_LIMIT_MB='%s' is not a valid integer in MB; ignoring", v);
+    return 0;
+  }
+  if (mb == 0) return 0;
+  if (mb > (std::numeric_limits<size_t>::max() >> 20)) return 0;
+  return static_cast<size_t>(mb) * (1024ULL * 1024ULL);
+}
 
 struct AllocEntry {
   id<MTLBuffer> buf;
@@ -217,6 +233,12 @@ class MetalStream final : public Stream {
     [c commit];
     last_cmd_ = c;
     return c;
+  }
+
+  void flush() override {
+    @autoreleasepool {
+      (void)flush_cmd();
+    }
   }
 
   Status synchronize() override {
@@ -456,7 +478,8 @@ class MetalStream final : public Stream {
 
 class MetalDevice final : public Device {
  public:
-  MetalDevice(id<MTLDevice> dev, DeviceInfo info) : dev_(dev), info_(std::move(info)) {}
+  MetalDevice(id<MTLDevice> dev, DeviceInfo info)
+      : dev_(dev), info_(std::move(info)), vram_limit_bytes_(metal_vram_limit_bytes()) {}
   ~MetalDevice() override = default;
 
   id<MTLDevice> mtl_device() const { return dev_; }
@@ -464,8 +487,12 @@ class MetalDevice final : public Device {
   const DeviceInfo& info() const override { return info_; }
 
   Status memory_usage(size_t* free_bytes, size_t* total_bytes) override {
-    const size_t total = static_cast<size_t>(dev_.recommendedMaxWorkingSetSize);
-    const size_t used = static_cast<size_t>(dev_.currentAllocatedSize);
+    size_t total = static_cast<size_t>(dev_.recommendedMaxWorkingSetSize);
+    size_t used = static_cast<size_t>(dev_.currentAllocatedSize);
+    if (vram_limit_bytes_ > 0) {
+      total = std::min(total, vram_limit_bytes_);
+      used = tracked_bytes_.load(std::memory_order_relaxed);
+    }
     if (total_bytes) *total_bytes = total;
     if (free_bytes) *free_bytes = used < total ? (total - used) : 0;
     return Status::ok();
@@ -473,6 +500,13 @@ class MetalDevice final : public Device {
 
   Result<Buffer> alloc(size_t bytes, MemoryKind kind) override {
     if (bytes == 0) return invalid_argument("metal: cannot allocate 0 bytes");
+    if (vram_limit_bytes_ > 0) {
+      const size_t cur = tracked_bytes_.load(std::memory_order_relaxed);
+      if (bytes > vram_limit_bytes_ || cur > vram_limit_bytes_ - bytes) {
+        return resource_exhausted("metal: allocation of %zu bytes exceeds VRAM limit (%zu / %zu bytes used)",
+                                  bytes, cur, vram_limit_bytes_);
+      }
+    }
     @autoreleasepool {
       // Unified memory on Apple Silicon: StorageModeShared gives direct CPU + GPU access.
       const MTLResourceOptions opts = MTLResourceStorageModeShared;
@@ -484,7 +518,15 @@ class MetalDevice final : public Device {
       if (!ptr) return internal_error("metal: shared buffer returned null contents");
       {
         std::lock_guard<std::mutex> lock(alloc_mu_);
+        if (vram_limit_bytes_ > 0) {
+          const size_t cur = tracked_bytes_.load(std::memory_order_relaxed);
+          if (bytes > vram_limit_bytes_ || cur > vram_limit_bytes_ - bytes) {
+            return resource_exhausted("metal: allocation of %zu bytes exceeds VRAM limit (%zu / %zu bytes used)",
+                                      bytes, cur, vram_limit_bytes_);
+          }
+        }
         allocs_[reinterpret_cast<uintptr_t>(ptr)] = AllocEntry{buf, bytes, kind};
+        tracked_bytes_.fetch_add(bytes, std::memory_order_relaxed);
       }
       return wrap_buffer(this, ptr, bytes, kind);
     }
@@ -728,15 +770,22 @@ class MetalDevice final : public Device {
   }
 
   void* get_scratch(const char* tag, size_t bytes, bool capturing) {
+    (void)capturing;
     if (!tag || bytes == 0) return nullptr;
     std::lock_guard<std::mutex> lock(scratch_mu_);
     auto it = scratch_.find(tag);
     if (it != scratch_.end() && it->second.size() >= bytes) return it->second.data();
-    if (capturing) return nullptr;
     auto buf = alloc(bytes, MemoryKind::kDevice);
     if (!buf.is_ok()) return nullptr;
     void* ptr = buf.value().data();
-    scratch_.insert_or_assign(tag, std::move(buf.value()));
+    if (it != scratch_.end()) {
+      // Keep the replaced buffer alive for the lifetime of the device so any already-captured
+      // MetalGraph referencing the previous pointer never dangles.
+      retired_scratch_.push_back(std::move(it->second));
+      it->second = std::move(buf.value());
+    } else {
+      scratch_.emplace(tag, std::move(buf.value()));
+    }
     return ptr;
   }
 
@@ -744,13 +793,19 @@ class MetalDevice final : public Device {
   void free_buffer(void* data, MemoryKind) override {
     if (!data) return;
     std::lock_guard<std::mutex> lock(alloc_mu_);
-    allocs_.erase(reinterpret_cast<uintptr_t>(data));
-    alloc_gen_.fetch_add(1, std::memory_order_release);
+    auto it = allocs_.find(reinterpret_cast<uintptr_t>(data));
+    if (it != allocs_.end()) {
+      tracked_bytes_.fetch_sub(it->second.size, std::memory_order_relaxed);
+      allocs_.erase(it);
+      alloc_gen_.fetch_add(1, std::memory_order_release);
+    }
   }
 
  private:
   id<MTLDevice> dev_ = nil;
   DeviceInfo info_;
+  size_t vram_limit_bytes_ = 0;
+  std::atomic<size_t> tracked_bytes_{0};
   mutable std::mutex alloc_mu_;
   std::map<uintptr_t, AllocEntry> allocs_;
   std::atomic<uint64_t> alloc_gen_{1};
@@ -759,6 +814,7 @@ class MetalDevice final : public Device {
   std::unordered_map<std::string, id<MTLComputePipelineState>> psos_;
   std::mutex scratch_mu_;
   std::unordered_map<std::string, Buffer> scratch_;
+  std::vector<Buffer> retired_scratch_;
 };
 
 Status MetalGraph::launch(Stream& stream) {
@@ -842,7 +898,12 @@ DeviceInfo make_device_info(id<MTLDevice> dev, int index) {
   info.max_threads_per_block = static_cast<int>(dev.maxThreadsPerThreadgroup.width);
   info.shared_mem_per_block = static_cast<size_t>(dev.maxThreadgroupMemoryLength);
   info.total_memory = static_cast<size_t>(dev.recommendedMaxWorkingSetSize);
-  const size_t used = static_cast<size_t>(dev.currentAllocatedSize);
+  size_t used = static_cast<size_t>(dev.currentAllocatedSize);
+  const size_t vram_limit = metal_vram_limit_bytes();
+  if (vram_limit > 0) {
+    info.total_memory = std::min(info.total_memory, vram_limit);
+    used = 0;
+  }
   info.free_memory = used < info.total_memory ? (info.total_memory - used) : 0;
   info.integrated = dev.hasUnifiedMemory ? true : false;
   info.managed_memory = true;

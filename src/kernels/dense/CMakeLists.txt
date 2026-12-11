@@ -31,7 +31,7 @@ elseif(TWOSTROKE_ENABLE_METAL)
   target_link_libraries(twostroke_dense PUBLIC twostroke_dense_host twostroke_backend)
 endif()
 
-if(TWOSTROKE_ENABLE_GPU)
+if(TWOSTROKE_ENABLE_GPU OR TWOSTROKE_ENABLE_METAL)
 
   add_executable(twostroke_tests_dense_gpu
     ${PROJECT_SOURCE_DIR}/tests/test_main.cpp
@@ -41,6 +41,9 @@ if(TWOSTROKE_ENABLE_GPU)
   add_test(NAME dense_gpu COMMAND ${TWOSTROKE_GPU_TEST_PREFIX}
            $<TARGET_FILE:twostroke_tests_dense_gpu>)
   set_tests_properties(dense_gpu PROPERTIES LABELS gpu)
+endif()
+
+if(TWOSTROKE_ENABLE_GPU)
 
   if(TWOSTROKE_BUILD_DEV_TOOLS)
     # Benchmark: compares against hipBLASLt / hipBLAS FP16 GEMM when they are installed.

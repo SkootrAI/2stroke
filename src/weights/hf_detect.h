@@ -136,6 +136,19 @@ struct Qwen4MoeConfig {
   int64_t indexer_compress_ratio = 4;
 };
 
+// MiniCPM5 MoE (GQA + optional gated attention + sparse routed/shared MoE + optional DSpark).
+struct MiniCpm5MoeConfig {
+  bool present = false;
+  int moe_intermediate_size = 0;
+  int n_routed_experts = 0;
+  int n_shared_experts = 0;
+  int num_experts_per_tok = 0;
+  int first_k_dense_replace = 0;
+  double routed_scaling_factor = 1.0;
+  bool use_gated_attention = false;
+  bool has_dspark = false;
+};
+
 // Number formats that were measured on single devices only.
 struct HfTestedRun {
   uint32_t formats;   // format_bit()s: every matrix and vector is in one of these
@@ -166,12 +179,13 @@ struct DetectOptions {
 };
 
 struct HfModel {
-  std::string family;       // "qwen3", "qwen3_5", "qwen4_moe", "gemma4", "sensenova_loop", or "inkling2"
+  std::string family;       // "qwen3", "qwen3_5", "qwen4_moe", "minicpm5_moe", "nanbeige", "gemma4", "sensenova_loop", or "inkling2"
   Qwen3Config config;
   Qwen35Hybrid hybrid;
   Gemma4Config gemma4;
   LoopMhcConfig loop;
   Qwen4MoeConfig qwen4_moe;
+  MiniCpm5MoeConfig minicpm5_moe;
   HfGeneration generation;
   HfQuantConfig quant;
   const HfProfile* profile = nullptr;  // the known model with this config, or nullptr

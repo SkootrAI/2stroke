@@ -63,6 +63,22 @@ struct ForwardArgs {
   const int32_t* host_row_tok0 = nullptr;
   const int32_t* host_row_logit = nullptr;
   const int32_t* host_input_ids = nullptr;
+  // When true, the model captures context activations/KV for a block drafter (e.g. MiniCPM5 DSpark).
+  bool capture_drafter = false;
+};
+
+struct BlockDraftArgs {
+  blocks::StepView step;
+  blocks::SeqView seqs;
+  blocks::KvView kv;
+  const int32_t* anchor_ids = nullptr;
+  int k = 0;
+  int32_t* out_ids = nullptr;
+  // Optional host-side metadata/output mirrors for zero-sync block drafters (e.g. Nanbeige DFlash2).
+  const int32_t* host_anchor_ids = nullptr;
+  const int32_t* host_row_seq = nullptr;
+  const int32_t* host_row_npast = nullptr;
+  int32_t* host_out_ids = nullptr;
 };
 
 struct MtpDraftArgs {
@@ -91,6 +107,10 @@ class ForwardModel {
   virtual Status head(backend::Stream&, const ForwardArgs&) { return unimplemented("this model has no separate head"); }
   // Native Multi-Token Prediction (MTP) drafter hooks.
   virtual bool has_mtp() const { return false; }
+  // Block speculative drafter hooks (e.g. MiniCPM5 DSpark).
+  virtual bool has_block_draft() const { return false; }
+  virtual int max_draft() const { return has_mtp() ? 5 : 0; }
+  virtual Status draft_block(backend::Stream&, const BlockDraftArgs&) { return unimplemented("no block drafter"); }
   // True if verify forward needs host-side token IDs before forward() (e.g. Qwen4 PLE n-gram lookup).
   virtual bool needs_host_verify_ids() const { return false; }
   // Synchronizes host-side per-sequence token history (e.g. PLE n-gram prev_ctx_) after speculative rollback.

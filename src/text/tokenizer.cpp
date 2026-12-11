@@ -228,9 +228,9 @@ class BpeTokenizer final : public Tokenizer {
   void init_ids(std::string_view piece, std::vector<TokenId>* ids) const;
   // Merge rank and result of an adjacent pair; kNoRank if the pair is not a merge.
   uint32_t pair_rank(TokenId left, TokenId right, TokenId* result) const;
-  void encode_text(std::string_view text, std::vector<TokenId>* out) const;
+  void encode_text(std::string_view text, std::vector<TokenId>* out, bool at_start = false) const;
   void encode_piece(std::string_view piece, std::vector<TokenId>* out) const;
-  void encode_run(std::string_view text, std::vector<TokenId>* out) const;
+  void encode_run(std::string_view text, std::vector<TokenId>* out, bool at_start = false) const;
   void bpe(std::string_view piece, std::vector<TokenId>* out) const {
     if (piece.size() <= 128) bpe_small(piece, out);
     else bpe_large(piece, out);
@@ -253,6 +253,8 @@ class BpeTokenizer final : public Tokenizer {
   bool ignore_merges_ = true;
   bool nfc_ = false;
   bool sp_bpe_ = false;
+  bool sp_prepend_first_ = false;
+  bool sp_prepend_always_ = false;
   TokenId byte_id_[256];
 
   std::vector<TokenId> piece_table_;  // open addressing, -1 = empty
@@ -301,6 +303,8 @@ Result<std::unique_ptr<Tokenizer>> BpeTokenizer::from_json(std::string_view json
   const tjson::Value* normalizer = root.find("normalizer");
   bool nfc = false;
   bool sp_bpe = false;
+  bool sp_prepend_first = false;
+  bool sp_prepend_always = false;
   if (present(normalizer)) {
     nfc = has_type(normalizer, "NFC") && normalizer->object.size() == 1;
     if (!nfc) {
@@ -324,6 +328,21 @@ Result<std::unique_ptr<Tokenizer>> BpeTokenizer::from_json(std::string_view json
     const tjson::Value* pat = pre ? pre->find("pattern") : nullptr;
     const tjson::Value* pat_str = pat ? pat->find("String") : nullptr;
     pre_ok = has_type(pre, "Split") && pat_str && pat_str->str == " ";
+  } else if (!present(normalizer) && has_type(pre, "Metaspace")) {
+    // SentencePiece Metaspace BPE (e.g. Nanbeige4.3-3B LlamaTokenizer).
+    const tjson::Value* rep = pre->find("replacement");
+    const tjson::Value* scheme = pre->find("prepend_scheme");
+    const tjson::Value* sp = pre->find("split");
+    const bool rep_ok = rep && rep->is_string() && rep->str == "\xE2\x96\x81";
+    const bool split_ok = sp && !sp->truthy();
+    const bool scheme_ok = !scheme || (scheme->is_string() && (scheme->str == "first" || scheme->str == "always" ||
+                                                                scheme->str == "never"));
+    if (rep_ok && split_ok && scheme_ok) {
+      sp_bpe = true;
+      sp_prepend_always = !scheme || scheme->str == "always";
+      sp_prepend_first = scheme && scheme->str == "first";
+      pre_ok = true;
+    }
   } else if (list && list->is_array() && list->array.size() == 2) {
     const tjson::Value& split = list->array[0];
     const tjson::Value& bl = list->array[1];
@@ -342,6 +361,26 @@ Result<std::unique_ptr<Tokenizer>> BpeTokenizer::from_json(std::string_view json
     pre_ok = (inkling || qwen3 || qwen35) && has_type(&split, "Split") && behavior && behavior->str == "Isolated" &&
              (!invert || !invert->truthy()) && has_type(&bl, "ByteLevel") && bl_regex && !bl_regex->truthy() &&
              (!bl_space || !bl_space->truthy());
+  } else if (list && list->is_array() && list->array.size() == 3 && !nfc) {
+    const tjson::Value& s0 = list->array[0];
+    const tjson::Value& s1 = list->array[1];
+    const tjson::Value& bl = list->array[2];
+    const tjson::Value* p0 = s0.find("pattern");
+    const tjson::Value* r0 = p0 ? p0->find("Regex") : nullptr;
+    const tjson::Value* b0 = s0.find("behavior");
+    const tjson::Value* i0 = s0.find("invert");
+    const tjson::Value* p1 = s1.find("pattern");
+    const tjson::Value* r1 = p1 ? p1->find("Regex") : nullptr;
+    const tjson::Value* b1 = s1.find("behavior");
+    const tjson::Value* i1 = s1.find("invert");
+    const tjson::Value* bl_regex = bl.find("use_regex");
+    const tjson::Value* bl_space = bl.find("add_prefix_space");
+    if (has_type(&s0, "Split") && r0 && r0->str == "\\p{N}{1,3}" && b0 && b0->str == "Isolated" && (!i0 || !i0->truthy()) &&
+        has_type(&s1, "Split") && r1 && r1->str == kMiniCpm5SplitPattern && b1 && b1->str == "Isolated" && (!i1 || !i1->truthy()) &&
+        has_type(&bl, "ByteLevel") && bl_regex && !bl_regex->truthy() && (!bl_space || !bl_space->truthy())) {
+      kind = SplitKind::kMiniCpm5;
+      pre_ok = true;
+    }
   }
   if (!pre_ok)
     return unimplemented("tokenizer.json: the normalizer and pre-tokenizer are not those of a supported model");
@@ -349,7 +388,13 @@ Result<std::unique_ptr<Tokenizer>> BpeTokenizer::from_json(std::string_view json
     // Only ByteLevel stages, which add no tokens and no text, may follow the model.
     for (const char* key : {"post_processor", "decoder"}) {
       const tjson::Value* v = root.find(key);
-      if (present(v) && !has_type(v, "ByteLevel")) return unimplemented("tokenizer.json: %s is not ByteLevel", key);
+      if (present(v) && !has_type(v, "ByteLevel")) {
+        if (kind == SplitKind::kMiniCpm5 && std::strcmp(key, "post_processor") == 0 &&
+            has_type(v, "TemplateProcessing")) {
+          continue;  // BOS <s> is emitted by minicpm5_chat_format
+        }
+        return unimplemented("tokenizer.json: %s is not ByteLevel", key);
+      }
     }
   }
   // Ignore "truncation" (context length is enforced by the scheduler); only refuse non-null padding.
@@ -372,6 +417,8 @@ Result<std::unique_ptr<Tokenizer>> BpeTokenizer::from_json(std::string_view json
   tok->ignore_merges_ = ignore_merges && ignore_merges->truthy();
   tok->nfc_ = nfc;
   tok->sp_bpe_ = sp_bpe;
+  tok->sp_prepend_first_ = sp_prepend_first;
+  tok->sp_prepend_always_ = sp_prepend_always;
   for (int b = 0; b < 256; ++b) tok->byte_id_[b] = -1;
   if (tok->ignore_merges_ && kind == SplitKind::kQwen3)
     return unimplemented("tokenizer.json: ignore_merges with the Qwen3 split is not supported");
@@ -456,6 +503,7 @@ Result<std::unique_ptr<Tokenizer>> BpeTokenizer::from_json(std::string_view json
       if (content->str.size() > kMaxAddedBytes || !is_valid_utf8(content->str))
         return invalid_argument("tokenizer.json: an added token is too long or not UTF-8");
       for (const char* flag : {"lstrip", "rstrip", "single_word", "normalized"}) {
+        if ((kind == SplitKind::kMiniCpm5 || (sp_bpe && !nfc)) && std::strcmp(flag, "normalized") == 0) continue;
         const tjson::Value* v = a.find(flag);
         if (v && v->truthy())
           return unimplemented("tokenizer.json: added token %s has %s set", content->str.c_str(), flag);
@@ -465,7 +513,7 @@ Result<std::unique_ptr<Tokenizer>> BpeTokenizer::from_json(std::string_view json
       if (static_cast<size_t>(id) >= bytes_of.size()) bytes_of.resize(id + 1);
       if (sp_bpe && static_cast<size_t>(id) >= sp_sym_of.size()) sp_sym_of.resize(id + 1);
       flags.resize(bytes_of.size(), 0);
-      const bool same_sp = sp_bpe && bytes_of[id] == content->str;
+      const bool same_sp = (sp_bpe || kind == SplitKind::kMiniCpm5) && bytes_of[id] == content->str;
       if ((!bytes_of[id].empty() && !same_sp) ||
           !tok->added_by_name_.emplace(content->str, static_cast<TokenId>(id)).second)
         return invalid_argument("tokenizer.json: added token id %ld or its text is used twice", id);
@@ -781,11 +829,15 @@ void BpeTokenizer::encode_piece(std::string_view piece, std::vector<TokenId>* ou
   }
 }
 
-void BpeTokenizer::encode_text(std::string_view text, std::vector<TokenId>* out) const {
+void BpeTokenizer::encode_text(std::string_view text, std::vector<TokenId>* out, bool at_start) const {
   if (text.empty()) return;
   if (sp_bpe_) {
     std::string norm;
-    norm.reserve(text.size() + text.size() / 4);
+    norm.reserve(text.size() + text.size() / 4 + 3);
+    const bool starts_with_sp = (text[0] == ' ') || (text.size() >= 3 && text.compare(0, 3, "\xE2\x96\x81") == 0);
+    if ((sp_prepend_always_ || (sp_prepend_first_ && at_start)) && !starts_with_sp) {
+      norm.append("\xE2\x96\x81", 3);
+    }
     for (char c : text) {
       if (c == ' ') norm.append("\xE2\x96\x81", 3);
       else norm.push_back(c);
@@ -808,17 +860,17 @@ void BpeTokenizer::encode_text(std::string_view text, std::vector<TokenId>* out)
 }
 
 // A stretch without added tokens.
-void BpeTokenizer::encode_run(std::string_view text, std::vector<TokenId>* out) const {
-  if (!nfc_) return encode_text(text, out);
+void BpeTokenizer::encode_run(std::string_view text, std::vector<TokenId>* out, bool at_start) const {
+  if (!nfc_) return encode_text(text, out, at_start);
   std::string storage;
-  encode_text(normalize_nfc(text, &storage), out);
+  encode_text(normalize_nfc(text, &storage), out, at_start);
 }
 
 std::vector<TokenId> BpeTokenizer::encode(std::string_view text, const EncodeOptions& options) const {
   std::vector<TokenId> out;
   out.reserve(text.size() / 3 + 4);
   if (!options.allow_special || added_by_name_.empty()) {
-    encode_run(text, &out);
+    encode_run(text, &out, !options.continuation);
     return out;
   }
   size_t run_start = 0;
@@ -833,12 +885,12 @@ std::vector<TokenId> BpeTokenizer::encode(std::string_view text, const EncodeOpt
       ++i;
       continue;
     }
-    encode_run(text.substr(run_start, i - run_start), &out);
+    encode_run(text.substr(run_start, i - run_start), &out, !options.continuation && run_start == 0);
     out.push_back(match);
     i += token_bytes(match).size();
     run_start = i;
   }
-  encode_run(text.substr(run_start), &out);
+  encode_run(text.substr(run_start), &out, !options.continuation && run_start == 0);
   return out;
 }
 
@@ -890,7 +942,10 @@ std::vector<TokenId> Tokenizer::encode_parts(Span<const TextPart> parts) const {
   };
   const auto flush = [&] {
     if (!run.empty()) {
-      const std::vector<TokenId> ids = encode(run, EncodeOptions{false});
+      EncodeOptions eo;
+      eo.allow_special = false;
+      eo.continuation = !out.empty();
+      const std::vector<TokenId> ids = encode(run, eo);
       out.insert(out.end(), ids.begin(), ids.end());
     }
     run = {};

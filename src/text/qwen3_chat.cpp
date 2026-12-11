@@ -8,6 +8,8 @@
 #include "core/sha256.h"
 #include "engine/reply_format.h"
 #include "text/gemma4_chat.h"
+#include "text/minicpm5_chat.h"
+#include "text/nanbeige_chat.h"
 #include "text/qwen4_chat.h"
 #include "text/template_json.h"
 
@@ -675,11 +677,16 @@ const struct {
     {"c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041", qwen3_chat_format},
     // Qwen4-35B-A3B.
     {"33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0", qwen4_chat_format},
+    // MiniCPM5-15B-A2.5B.
+    {"eccc632436e249fd22eb8543d70c4459b88829a241563810332a4c811665ce11", minicpm5_chat_format},
+    {"f921403fdf57b3c8ee5bfef4c8ede0260a80c89e1e4f51b2bf13f5fbdf707a55", minicpm5_chat_format},
     // Gemma 4 31B IT (NVFP4 and BF16 templates).
     {"94899c0f917d93f6fe81c95744d1e8ddab2d21d39228d2e4aec1fb2a25bff413", gemma4_chat_format},
     {"ae53464bf3be25802b3a5b37def7fd89667067d7577049b3b2d74c4d8de4c6d4", gemma4_chat_format},
     // SenseNova-Loop-9B.
     {"a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715", qwen3_chat_format},
+    // Nanbeige4.3-3B.
+    {"f2b1e2a1be25d277e8c903a2aa4d69ca5fd8a0fcb37d4792088e72426df5b91c", nanbeige_chat_format},
     // Inkling 2 Mini.
     {"53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc", inkling_chat_format},
 };

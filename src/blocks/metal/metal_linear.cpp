@@ -848,6 +848,200 @@ kernel void nvfp4_gemm_sg_glu_k(device const uint8_t* codes [[buffer(0)]],
                            sm.ld.xs, sm.ld.ws, sm.ld.ws_up, sm.out_s, lut_s);
 }
 
+// Skinny-M NVFP4 x BF16 4-warp K-split hardware MMA GEMM (8 M x 16 N x 32 K, 128 threads = 4 warps, 7 KB SRAM).
+// Zero cross-warp barriers in the K loop, 1 T16 band/TG -> 4x higher GPU occupancy on N=1024..3072 for DFlash2 B=8!
+template <bool kGlu>
+inline void nvfp4_gemm8x16_ks4_impl(device const uint8_t* codes,
+                                    device const uint8_t* scales,
+                                    device const uint8_t* codes_up,
+                                    device const uint8_t* scales_up,
+                                    device const uint16_t* x,
+                                    device uint8_t* y,
+                                    device const uint8_t* residual,
+                                    constant Nvfp4Params& p,
+                                    uint tid,
+                                    uint2 bid,
+                                    threadgroup half (*xs)[8][32],
+                                    threadgroup half (*ws)[16][32],
+                                    threadgroup float (*part)[8][16],
+                                    threadgroup half2* lut_s) {
+  lut_s[tid] = half2(half(kE2M1[tid & 15u]), half(kE2M1[(tid >> 4) & 15u]));
+  lut_s[tid + 128u] = half2(half(kE2M1[(tid + 128u) & 15u]), half(kE2M1[((tid + 128u) >> 4) & 15u]));
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int warp = int(tid >> 5);   // 0..3 K-slice
+  const int lane = int(tid & 31u);  // 0..31
+  const int m0 = int(bid.y) * 8;
+  const int n0 = int(bid.x) * 16;
+  const int band = n0 >> 4;
+  if (n0 >= p.n) return;
+
+  simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 accu0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 accu1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+  const int xr = lane >> 2;         // 0..7
+  const int xc = (lane & 3) * 8;    // 0, 8, 16, 24
+  const bool valid_x = (m0 + xr) < p.tokens;
+  threadgroup half4* xdst = reinterpret_cast<threadgroup half4*>(&xs[warp][xr][xc]);
+
+  const int r = lane >> 1;          // 0..15
+  const int sub = lane & 1;         // 0 or 1
+  threadgroup half4* wdst = reinterpret_cast<threadgroup half4*>(&ws[warp][r][sub * 16]);
+
+  const int steps = p.k / 64;
+  const size_t c_band_base = size_t(band) * 8u * size_t(p.k);
+  const size_t s_band_base = size_t(band) * size_t(p.k);
+  for (int st = warp; st < steps; st += 4) {
+    for (int h = 0; h < 2; ++h) {
+      const int k0 = st * 64 + h * 32;
+      if (valid_x) {
+        const uint4 xv = *reinterpret_cast<device const uint4*>(x + size_t(m0 + xr) * size_t(p.ldx) + size_t(k0 + xc));
+        xdst[0] = half4(half(as_type<float>(xv.x << 16)), half(as_type<float>(xv.x & 0xffff0000u)),
+                        half(as_type<float>(xv.y << 16)), half(as_type<float>(xv.y & 0xffff0000u)));
+        xdst[1] = half4(half(as_type<float>(xv.z << 16)), half(as_type<float>(xv.z & 0xffff0000u)),
+                        half(as_type<float>(xv.w << 16)), half(as_type<float>(xv.w & 0xffff0000u)));
+      } else {
+        xdst[0] = half4(0.0h);
+        xdst[1] = half4(0.0h);
+      }
+
+      const size_t c_off = c_band_base + size_t(st) * 512u + size_t(h * 16 + r) * 16u + size_t(sub) * 8u;
+      const size_t s_off = s_band_base + size_t(st) * 64u + size_t(r) * 4u + size_t(h * 2 + sub);
+      {
+        const uint2 q = *reinterpret_cast<device const uint2*>(codes + c_off);
+        const half sh = half(e4m3_to_f32(scales[s_off]));
+        wdst[0] = half4(lut_s[q.x & 255u], lut_s[(q.x >> 8) & 255u]) * sh;
+        wdst[1] = half4(lut_s[(q.x >> 16) & 255u], lut_s[(q.x >> 24) & 255u]) * sh;
+        wdst[2] = half4(lut_s[q.y & 255u], lut_s[(q.y >> 8) & 255u]) * sh;
+        wdst[3] = half4(lut_s[(q.y >> 16) & 255u], lut_s[(q.y >> 24) & 255u]) * sh;
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+
+      #pragma unroll
+      for (int kk = 0; kk < 32; kk += 8) {
+        simdgroup_half8x8 a, b0, b1;
+        simdgroup_load(a, &xs[warp][0][kk], 32);
+        simdgroup_load(b0, &ws[warp][0][kk], 32, ulong2(0, 0), true);
+        simdgroup_load(b1, &ws[warp][8][kk], 32, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc0, a, b0, acc0);
+        simdgroup_multiply_accumulate(acc1, a, b1, acc1);
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+
+      if (kGlu) {
+        const uint2 qu = *reinterpret_cast<device const uint2*>(codes_up + c_off);
+        const half shu = half(e4m3_to_f32(scales_up[s_off]));
+        wdst[0] = half4(lut_s[qu.x & 255u], lut_s[(qu.x >> 8) & 255u]) * shu;
+        wdst[1] = half4(lut_s[(qu.x >> 16) & 255u], lut_s[(qu.x >> 24) & 255u]) * shu;
+        wdst[2] = half4(lut_s[qu.y & 255u], lut_s[(qu.y >> 8) & 255u]) * shu;
+        wdst[3] = half4(lut_s[(qu.y >> 16) & 255u], lut_s[(qu.y >> 24) & 255u]) * shu;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (int kk = 0; kk < 32; kk += 8) {
+          simdgroup_half8x8 a, b0, b1;
+          simdgroup_load(a, &xs[warp][0][kk], 32);
+          simdgroup_load(b0, &ws[warp][0][kk], 32, ulong2(0, 0), true);
+          simdgroup_load(b1, &ws[warp][8][kk], 32, ulong2(0, 0), true);
+          simdgroup_multiply_accumulate(accu0, a, b0, accu0);
+          simdgroup_multiply_accumulate(accu1, a, b1, accu1);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+      }
+    }
+  }
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  simdgroup_store(acc0, &part[warp][0][0], 16);
+  simdgroup_store(acc1, &part[warp][0][8], 16);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int mr = int(tid >> 4);   // 0..7
+  const int nc = int(tid & 15u);  // 0..15
+  const int row = m0 + mr;
+  const int col = n0 + nc;
+  const float g_sum = (part[0][mr][nc] + part[1][mr][nc]) + (part[2][mr][nc] + part[3][mr][nc]);
+
+  if (kGlu) {
+    const float g = g_sum * seg_scale(col, p.seg_end, p.seg_sc);
+    const float g_silu = g / (1.0f + exp(-g));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_store(accu0, &part[warp][0][0], 16);
+    simdgroup_store(accu1, &part[warp][0][8], 16);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (row < p.tokens && col < p.n) {
+      const float u_sum = (part[0][mr][nc] + part[1][mr][nc]) + (part[2][mr][nc] + part[3][mr][nc]);
+      float v = g_silu * (u_sum * seg_scale(col, p.seg_up_end, p.seg_up_sc));
+      const size_t yoff = size_t(row) * size_t(p.ldy) + size_t(col);
+      if (p.has_res) {
+        const size_t roff = size_t(row) * size_t(p.ld_res) + size_t(col);
+        v += p.y_f32 ? reinterpret_cast<device const float*>(residual)[roff]
+                     : bf16_to_f32(reinterpret_cast<device const uint16_t*>(residual)[roff]);
+      }
+      if (p.y_f32) reinterpret_cast<device float*>(y)[yoff] = v;
+      else reinterpret_cast<device uint16_t*>(y)[yoff] = f32_to_bf16(v);
+    }
+  } else {
+    if (row < p.tokens && col < p.n) {
+      float v = g_sum * seg_scale(col, p.seg_end, p.seg_sc);
+      const size_t yoff = size_t(row) * size_t(p.ldy) + size_t(col);
+      if (p.has_res) {
+        const size_t roff = size_t(row) * size_t(p.ld_res) + size_t(col);
+        v += p.y_f32 ? reinterpret_cast<device const float*>(residual)[roff]
+                     : bf16_to_f32(reinterpret_cast<device const uint16_t*>(residual)[roff]);
+      }
+      if (p.y_f32) reinterpret_cast<device float*>(y)[yoff] = v;
+      else reinterpret_cast<device uint16_t*>(y)[yoff] = f32_to_bf16(v);
+    }
+  }
+}
+
+kernel void nvfp4_gemm8x16_ks4_lin_k(device const uint8_t* codes [[buffer(0)]],
+                                 device const uint8_t* scales [[buffer(1)]],
+                                 device const uint8_t* codes_up [[buffer(2)]],
+                                 device const uint8_t* scales_up [[buffer(3)]],
+                                 device const uint16_t* x [[buffer(4)]],
+                                 device uint8_t* y [[buffer(5)]],
+                                 device const uint8_t* residual [[buffer(6)]],
+                                 constant Nvfp4Params& p [[buffer(7)]],
+                                 uint2 tid2 [[thread_position_in_threadgroup]],
+                                 uint2 bid [[threadgroup_position_in_grid]]) {
+  threadgroup union {
+    struct {
+      half xs[4][8][32];
+      half ws[4][16][32];
+    } ld;
+    float part[4][8][16];
+  } sm;
+  threadgroup half2 lut_s[256];
+  nvfp4_gemm8x16_ks4_impl<false>(codes, scales, codes_up, scales_up, x, y, residual, p, tid2.x, bid,
+                                 sm.ld.xs, sm.ld.ws, sm.part, lut_s);
+}
+
+kernel void nvfp4_gemm8x16_ks4_glu_k(device const uint8_t* codes [[buffer(0)]],
+                                 device const uint8_t* scales [[buffer(1)]],
+                                 device const uint8_t* codes_up [[buffer(2)]],
+                                 device const uint8_t* scales_up [[buffer(3)]],
+                                 device const uint16_t* x [[buffer(4)]],
+                                 device uint8_t* y [[buffer(5)]],
+                                 device const uint8_t* residual [[buffer(6)]],
+                                 constant Nvfp4Params& p [[buffer(7)]],
+                                 uint2 tid2 [[thread_position_in_threadgroup]],
+                                 uint2 bid [[threadgroup_position_in_grid]]) {
+  threadgroup union {
+    struct {
+      half xs[4][8][32];
+      half ws[4][16][32];
+    } ld;
+    float part[4][8][16];
+  } sm;
+  threadgroup half2 lut_s[256];
+  nvfp4_gemm8x16_ks4_impl<true>(codes, scales, codes_up, scales_up, x, y, residual, p, tid2.x, bid,
+                                sm.ld.xs, sm.ld.ws, sm.part, lut_s);
+}
+
 // ---- FP8 E4M3FN batched GEMV/GEMM ----
 struct Fp8Params {
   int32_t n;
@@ -1130,6 +1324,20 @@ kernel void fp8_2r_t4_k(device const uint8_t* w [[buffer(0)]],
   fp8_2r_impl<4>(w, row_sc, x, y, residual, p, tid2.x, bid);
 }
 
+kernel void fp8_2r_t8_k(device const uint8_t* w [[buffer(0)]],
+                        device const uint8_t* w_up [[buffer(1)]],
+                        device const float* row_sc [[buffer(2)]],
+                        device const float* row_sc_up [[buffer(3)]],
+                        device const uint16_t* x [[buffer(4)]],
+                        device uint8_t* y [[buffer(5)]],
+                        device const uint8_t* residual [[buffer(6)]],
+                        constant Fp8Params& p [[buffer(7)]],
+                        uint2 tid2 [[thread_position_in_threadgroup]],
+                        uint2 bid [[threadgroup_position_in_grid]]) {
+  (void)w_up; (void)row_sc_up;
+  fp8_2r_impl<8>(w, row_sc, x, y, residual, p, tid2.x, bid);
+}
+
 // Fast 16-lane sub-warp FP8 decode GEMV for small K <= 256 (e.g. hc.up N=8192, K=256: 100% SIMD lane utilization!).
 // Grid: (ceil(n / 16), 1), TG: 128 (8 half-warps x 2 rows = 16 rows/TG).
 template <int kTok>
@@ -1343,6 +1551,19 @@ kernel void fp8_glu_t2_k(device const uint8_t* w [[buffer(0)]],
                          uint2 tid2 [[thread_position_in_threadgroup]],
                          uint2 bid [[threadgroup_position_in_grid]]) {
   fp8_glu_impl<2>(w, w_up, row_sc, row_sc_up, x, y, residual, p, tid2.x, bid);
+}
+
+kernel void fp8_glu_t8_k(device const uint8_t* w [[buffer(0)]],
+                         device const uint8_t* w_up [[buffer(1)]],
+                         device const float* row_sc [[buffer(2)]],
+                         device const float* row_sc_up [[buffer(3)]],
+                         device const uint16_t* x [[buffer(4)]],
+                         device uint8_t* y [[buffer(5)]],
+                         device const uint8_t* residual [[buffer(6)]],
+                         constant Fp8Params& p [[buffer(7)]],
+                         uint2 tid2 [[thread_position_in_threadgroup]],
+                         uint2 bid [[threadgroup_position_in_grid]]) {
+  fp8_glu_impl<8>(w, w_up, row_sc, row_sc_up, x, y, residual, p, tid2.x, bid);
 }
 
 kernel void fp8_glu_tn_k(device const uint8_t* w [[buffer(0)]],
@@ -1816,6 +2037,7 @@ kernel void NAME(device const uint16_t* w [[buffer(0)]], \
 DEF_BF16_SM(bf16_2r_t2_k, 2)
 DEF_BF16_SM(bf16_2r_t3_k, 3)
 DEF_BF16_SM(bf16_2r_t4_k, 4)
+DEF_BF16_SM(bf16_2r_t8_k, 8)
 #undef DEF_BF16_SM
 // ---- BF16 simdgroup_half8x8 -> float8x8 tiled prefill GEMM (M >= 16, split linear / SwiGLU) ----
 template <bool kGlu>
@@ -2490,6 +2712,96 @@ kernel void fp8_gemm_sg64_lin_k(device const uint8_t* w [[buffer(0)]],
 
 // High-occupancy 16x32x32 FP8 prefill GEMM for small N (<= 512, e.g. hc.down N=256 K=8192, router N=256, in_proj_ab N=96).
 // 4x more threadgroups than 32x64 -> saturates all 64 cores; 3.8 KB SRAM; threads 0..63 load X and 64..127 load W in parallel.
+// Grid: (ceil(n / 16), 1), TG: 64 (2 warps). Optimized 8x16 simdgroup_matrix tile for B=5..8 decode:
+// 100% active threads during load (warp 0 loads 8x32 X, warp 1 loads 16x32 W), 2x TGs for M1 Ultra saturation.
+kernel void fp8_gemm_sg8x16_lin_k(device const uint8_t* w [[buffer(0)]],
+                                  device const uint8_t* w_up [[buffer(1)]],
+                                  device const float* row_sc [[buffer(2)]],
+                                  device const float* row_sc_up [[buffer(3)]],
+                                  device const uint16_t* x [[buffer(4)]],
+                                  device uint8_t* y [[buffer(5)]],
+                                  device const uint8_t* residual [[buffer(6)]],
+                                  constant Fp8Params& p [[buffer(7)]],
+                                  uint2 tid2 [[thread_position_in_threadgroup]],
+                                  uint2 bid [[threadgroup_position_in_grid]]) {
+  (void)w_up; (void)row_sc_up;
+  threadgroup union {
+    struct {
+      half xs[8][40];
+      half ws[16][40];
+    } ld;
+    float out_s[8][16];
+  } sm;
+  const uint tid = tid2.x;
+  const int warp = int(tid >> 5);  // 0..1 (8 N-cols each -> 16)
+  const int m0 = int(bid.y) * 8;
+  const int n0 = int(bid.x) * 16;
+
+  simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+  const bool is_w = (tid >= 32u);
+  const int t32 = int(tid & 31u);
+  const int xr = t32 >> 2;  // 0..7
+  const int xc = (t32 & 3) * 8;
+  const int wr = t32 >> 1;  // 0..15
+  const int wc = (t32 & 1) * 16;
+  const bool valid_x = (!is_w) && (m0 + xr < p.tokens);
+  const bool valid_w = is_w && (n0 + wr < p.n);
+
+  for (int k0 = 0; k0 < p.k; k0 += 32) {
+    if (!is_w) {
+      threadgroup half4* xdst = reinterpret_cast<threadgroup half4*>(&sm.ld.xs[xr][xc]);
+      if (valid_x) {
+        const uint4 xv = *reinterpret_cast<device const uint4*>(x + size_t(m0 + xr) * p.ldx + k0 + xc);
+        xdst[0] = bf16x4_to_h4(uint2(xv.x, xv.y));
+        xdst[1] = bf16x4_to_h4(uint2(xv.z, xv.w));
+      } else {
+        xdst[0] = half4(0.0h); xdst[1] = half4(0.0h);
+      }
+    } else {
+      threadgroup half4* wdst = reinterpret_cast<threadgroup half4*>(&sm.ld.ws[wr][wc]);
+      if (valid_w) {
+        const uint4 q = *reinterpret_cast<device const uint4*>(w + size_t(n0 + wr) * p.k + k0 + wc);
+        wdst[0] = e4m3x4_to_h4_raw(q.x);
+        wdst[1] = e4m3x4_to_h4_raw(q.y);
+        wdst[2] = e4m3x4_to_h4_raw(q.z);
+        wdst[3] = e4m3x4_to_h4_raw(q.w);
+      } else {
+        wdst[0] = half4(0.0h); wdst[1] = half4(0.0h); wdst[2] = half4(0.0h); wdst[3] = half4(0.0h);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    #pragma unroll
+    for (int kk = 0; kk < 32; kk += 8) {
+      simdgroup_half8x8 a0, b;
+      simdgroup_load(a0, &sm.ld.xs[0][kk], 40);
+      simdgroup_load(b, &sm.ld.ws[warp * 8][kk], 40, ulong2(0, 0), true);
+      simdgroup_multiply_accumulate(acc0, a0, b, acc0);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  simdgroup_store(acc0, &sm.out_s[0][warp * 8], 16);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (int idx = int(tid); idx < 8 * 16; idx += 64) {
+    const int mr = idx >> 4, nc = idx & 15;
+    const int row = m0 + mr, col = n0 + nc;
+    if (row >= p.tokens || col >= p.n) continue;
+    const float sg = (p.has_row_scale ? row_sc[col] : seg_scale(col, p.seg_end, p.seg_sc)) * 256.0f;
+    float v = sm.out_s[mr][nc] * sg;
+    const size_t yoff = size_t(row) * p.ldy + col;
+    if (p.has_res) {
+      const size_t roff = size_t(row) * p.ld_res + col;
+      v += p.y_f32 ? reinterpret_cast<device const float*>(residual)[roff]
+                   : bf16_to_f32(reinterpret_cast<device const uint16_t*>(residual)[roff]);
+    }
+    if (p.y_f32) reinterpret_cast<device float*>(y)[yoff] = v;
+    else reinterpret_cast<device uint16_t*>(y)[yoff] = f32_to_bf16(v);
+  }
+}
+
 // Grid: (ceil(n / 32), ceil(tokens / 16)), TG: 128.
 kernel void fp8_gemm_sg16x32_lin_k(device const uint8_t* w [[buffer(0)]],
                                    device const uint8_t* w_up [[buffer(1)]],
@@ -2660,6 +2972,7 @@ Status run_nvfp4(backend::Stream& s, const Nvfp4Args& a) {
   };
   mtl::BytesArg bytes[1] = {{7, &p, sizeof(p)}};
   const bool use_sg = (a.tokens >= 16 && (a.w.n % 64 == 0) && (a.w.k % 64 == 0));
+  const bool use_sg8 = (a.tokens >= 5 && a.tokens <= 15 && (a.w.n % 16 == 0) && (a.w.k % 64 == 0) && (a.ldx & 7) == 0);
   mtl::Dispatch d;
   d.library_name = kLib;
   d.msl_source = kLinearMsl;
@@ -2667,6 +2980,11 @@ Status run_nvfp4(backend::Stream& s, const Nvfp4Args& a) {
     d.kernel_name = a.glu ? "nvfp4_gemm_sg_glu_k" : "nvfp4_gemm_sg_lin_k";
     d.grid[0] = static_cast<uint32_t>(a.w.n / 64);
     d.grid[1] = static_cast<uint32_t>(backend::div_up(a.tokens, 32));
+    d.tg[0] = 128;
+  } else if (use_sg8) {
+    d.kernel_name = a.glu ? "nvfp4_gemm8x16_ks4_glu_k" : "nvfp4_gemm8x16_ks4_lin_k";
+    d.grid[0] = static_cast<uint32_t>(a.w.n / 16);
+    d.grid[1] = static_cast<uint32_t>(backend::div_up(a.tokens, 8));
     d.tg[0] = 128;
   } else if (a.tokens == 1 && (a.w.n > 8192) && (a.w.n % 16 == 0) && (a.w.k % 64 == 0)) {
     d.kernel_name = a.glu ? "nvfp4_1tok_glu_k" : "nvfp4_1tok_lin_k";
@@ -2678,7 +2996,7 @@ Status run_nvfp4(backend::Stream& s, const Nvfp4Args& a) {
     d.grid[0] = static_cast<uint32_t>(a.w.n / 16);
     d.grid[1] = 1;
     d.tg[0] = 256;
-  } else if (a.tokens >= 2 && a.tokens <= 4 && (a.w.n % 16 == 0) && (a.w.k % 64 == 0) && (a.ldx & 7) == 0) {
+  } else if ((a.tokens >= 2 && a.tokens <= 4) && (a.w.n % 16 == 0) && (a.w.k % 64 == 0) && (a.ldx & 7) == 0) {
     static constexpr const char* kLinNames[3] = {"nvfp4_t2_lin_k", "nvfp4_t3_lin_k", "nvfp4_t4_lin_k"};
     static constexpr const char* kGluNames[3] = {"nvfp4_t2_glu_k", "nvfp4_t3_glu_k", "nvfp4_t4_glu_k"};
     d.kernel_name = a.glu ? kGluNames[a.tokens - 2] : kLinNames[a.tokens - 2];
@@ -2759,9 +3077,9 @@ Status run_fp8(backend::Stream& s, const Fp8Args& a) {
     d.grid[1] = backend::div_up<uint32_t>(static_cast<uint32_t>(a.tokens), 4);
     d.tg[0] = 256;
   } else if (a.glu && (a.w.k & 15) == 0 && (a.ldx & 15) == 0) {
-    d.kernel_name = (a.tokens == 1) ? "fp8_glu_t1_k" : ((a.tokens == 2) ? "fp8_glu_t2_k" : "fp8_glu_tn_k");
+    d.kernel_name = (a.tokens == 1) ? "fp8_glu_t1_k" : ((a.tokens == 2) ? "fp8_glu_t2_k" : ((a.tokens == 8) ? "fp8_glu_t8_k" : "fp8_glu_tn_k"));
     d.grid[0] = backend::div_up<uint32_t>(static_cast<uint32_t>(a.w.n), 8);
-    d.grid[1] = (a.tokens <= 2) ? 1u : backend::div_up<uint32_t>(static_cast<uint32_t>(a.tokens), 4);
+    d.grid[1] = (a.tokens <= 2 || a.tokens == 8) ? 1u : backend::div_up<uint32_t>(static_cast<uint32_t>(a.tokens), 4);
     d.tg[0] = 128;
   } else if (!a.glu && a.w.n <= 512 && a.w.k >= 2048 && (a.w.k & 15) == 0 && (a.ldx & 15) == 0) {
     d.kernel_name = "fp8_1r_k";
@@ -2772,6 +3090,16 @@ Status run_fp8(backend::Stream& s, const Fp8Args& a) {
     static constexpr const char* kFp8_sub16[4] = {"fp8_sub16_t1_k", "fp8_sub16_t2_k", "fp8_sub16_t3_k", "fp8_sub16_t4_k"};
     d.kernel_name = kFp8_sub16[a.tokens - 1];
     d.grid[0] = backend::div_up<uint32_t>(static_cast<uint32_t>(a.w.n), 16);
+    d.grid[1] = 1;
+    d.tg[0] = 128;
+  } else if (!a.glu && a.tokens >= 5 && a.tokens <= 8 && (a.w.k % 32) == 0 && (a.ldx & 7) == 0) {
+    d.kernel_name = "fp8_gemm_sg8x16_lin_k";
+    d.grid[0] = backend::div_up<uint32_t>(static_cast<uint32_t>(a.w.n), 16);
+    d.grid[1] = 1;
+    d.tg[0] = 64;
+  } else if (!a.glu && a.tokens >= 9 && a.tokens < 16 && (a.w.k % 32) == 0 && (a.ldx & 7) == 0) {
+    d.kernel_name = "fp8_gemm_sg16x32_lin_k";
+    d.grid[0] = backend::div_up<uint32_t>(static_cast<uint32_t>(a.w.n), 32);
     d.grid[1] = 1;
     d.tg[0] = 128;
   } else if (!a.glu && a.tokens <= 4 && (a.tokens >= 3 || a.w.n <= 8192) && (a.w.k & 15) == 0 && (a.ldx & 15) == 0) {
@@ -2839,9 +3167,9 @@ Status run_bf16(backend::Stream& s, const uint16_t* w, const uint16_t* w_up, int
     d.grid[0] = backend::div_up<uint32_t>(static_cast<uint32_t>(n), 16);
     d.grid[1] = 1;
     d.tg[0] = 128;
-  } else if (!glu && tokens >= 2 && tokens <= 4 && (k & 7) == 0 && (ldx & 7) == 0) {
+  } else if (!glu && ((tokens >= 2 && tokens <= 4) || tokens == 8) && (k & 7) == 0 && (ldx & 7) == 0) {
     static constexpr const char* kBf16SmNames[3] = {"bf16_2r_t2_k", "bf16_2r_t3_k", "bf16_2r_t4_k"};
-    d.kernel_name = kBf16SmNames[tokens - 2];
+    d.kernel_name = (tokens == 8) ? "bf16_2r_t8_k" : kBf16SmNames[tokens - 2];
     d.grid[0] = backend::div_up<uint32_t>(static_cast<uint32_t>(n), 8);
     d.grid[1] = 1;
     d.tg[0] = 128;

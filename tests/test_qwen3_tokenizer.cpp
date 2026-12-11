@@ -424,7 +424,8 @@ TEST(qwen3_loader_refuses) {
   f = File(); f.bytelevel = "\"use_regex\":true"; CHECK(load_code(f) == kNo);
   f = File(); f.ignore_merges = "true"; CHECK(load_code(f) == kNo);
   f = File(); f.top = "\"post_processor\":{\"type\":\"TemplateProcessing\"},"; CHECK(load_code(f) == kNo);
-  f = File(); f.top = "\"truncation\":{},"; CHECK(load_code(f) == kNo);
+  f = File(); f.top = "\"truncation\":{},"; CHECK(load_code(f) == ts::StatusCode::kOk);
+  f = File(); f.top = "\"padding\":{},"; CHECK(load_code(f) == kNo);
   f = File(); f.added += ",{\"id\":260,\"content\":\"<x>\",\"normalized\":true}"; CHECK(load_code(f) == kNo);
   f = File(); f.added += ",{\"id\":260,\"content\":\"<x>\",\"lstrip\":true}"; CHECK(load_code(f) == kNo);
   // An id or a text used twice, sparse or huge ids, oversized tokens, broken text.

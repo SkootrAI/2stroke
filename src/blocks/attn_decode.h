@@ -67,7 +67,11 @@ struct AttnArgs {
 // twice the time at 4,096 keys.
 constexpr int kAttnChunk = 1024;
 constexpr int kAttnMaxChunk = 4096;
+#if defined(TWOSTROKE_HAVE_METAL) || defined(TWOSTROKE_ENABLE_METAL)
+constexpr int kMaxQueriesPerGroup = 16;
+#else
 constexpr int kMaxQueriesPerGroup = 8;
+#endif
 
 // Workspace of a step of `rows` rows with up to kv_len keys; 0 when no combine runs.
 size_t attn_workspace_bytes(const AttnShape& shape, const AttnOptions& options, int rows, int kv_len);

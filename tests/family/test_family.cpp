@@ -664,7 +664,8 @@ TEST(family_kv_formats) {
     REQUIRE_OK(r.status());
     const size_t notes = r->spec.notes.size();
     for (const std::string& n : r->spec.notes) CHECK(no_measurement(n));
-    for (KvType t : {KvType::kFp16Int8, KvType::kInt8Pair, KvType::kFp16Int4s, KvType::kFp16Nvfp4s}) {
+    for (KvType t : {KvType::kFp16Int8, KvType::kInt8Pair, KvType::kFp16Int4s, KvType::kFp16Nvfp4s, KvType::kInt4,
+                     KvType::kNvfp4, KvType::kTurboQuant}) {
       o.kv_type = t;
       auto c = qwen3_dense(*m, o);
       REQUIRE_OK(c.status());
@@ -673,7 +674,7 @@ TEST(family_kv_formats) {
       CHECK_EQ(c->spec.notes[0], "compressed KV can reduce accuracy");
       for (const std::string& n : c->spec.notes) CHECK(no_measurement(n));
     }
-    for (KvType t : {KvType::kBf16, KvType::kInt8, KvType::kInt4, KvType::kNvfp4, KvType::kTurboQuant}) {
+    for (KvType t : {KvType::kBf16, KvType::kInt8, KvType::kFp8}) {
       o.kv_type = t;
       const Status s = qwen3_dense(*m, o).status();
       CHECK(s.code() == StatusCode::kUnimplemented);

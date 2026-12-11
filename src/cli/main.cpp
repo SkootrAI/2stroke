@@ -10,6 +10,9 @@
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -671,9 +674,10 @@ bool pull_from_hf(const std::string& raw_ref, const std::string& models_dir, boo
         const bool is_qwen3 = (mtype == "qwen3");
         const bool is_qwen35 = (mtype == "qwen3_5" || mtype == "qwen3_5_text" || mtype == "qwen3_8" || mtype == "qwen3_8_text");
         const bool is_inkling = (mtype == "inkling2" || mtype == "inkling2_mini" || cfg_j->find("local_layer_ids") != nullptr);
-        if (!is_qwen3 && !is_qwen35 && !is_inkling) {
+        const bool is_minicpm5 = (mtype == "minicpm5_moe");
+        if (!is_qwen3 && !is_qwen35 && !is_inkling && !is_minicpm5) {
           term.error("unsupported model architecture '" + (mtype.empty() ? "unknown" : mtype) +
-                     "' (supported families: Qwen3, Qwen3.5/3.8, Inkling 2 Mini).");
+                     "' (supported families: Qwen3, Qwen3.5/3.8, Inkling 2 Mini, MiniCPM5 MoE).");
           if (assume_yes || !term.interactive()) return false;
           if (!term.yes("This model is not supported and will likely fail. Attempt anyway?")) {
             term.print("cancelled (nothing downloaded)");
@@ -682,6 +686,7 @@ bool pull_from_hf(const std::string& raw_ref, const std::string& models_dir, boo
         } else {
           const bool tested =
               is_inkling ||
+              (is_minicpm5 && layers == 28 && hidden == 2048) ||
               (is_qwen3 && ((layers == 36 && hidden == 4096) || (layers == 28 && hidden == 1024))) ||
               (is_qwen35 && layers == 64 && hidden == 5120);
           if (!tested && !assume_yes && term.interactive()) {
@@ -1060,10 +1065,28 @@ bool stream_chat_turn(int port, const std::string& model_id, const ts::json::Val
   return true;
 }
 
+std::string self_executable_path() {
+#ifdef __APPLE__
+  uint32_t sz = 0;
+  _NSGetExecutablePath(nullptr, &sz);
+  if (sz > 0) {
+    std::string buf(sz, '\0');
+    if (_NSGetExecutablePath(buf.data(), &sz) == 0) {
+      buf.resize(std::strlen(buf.c_str()));
+      return buf;
+    }
+  }
+  return "2stroke";
+#else
+  return "/proc/self/exe";
+#endif
+}
+
 int run_chat_session(const std::string& path_2sw, const std::vector<std::string>& extra_flags, RealTerminal& term) {
   const int port = pick_free_port();
   const std::string log_path = "/tmp/2stroke-chat-" + std::to_string(::getpid()) + ".log";
   const std::string disp_name = sanitize_model_name(path_2sw) + ".2sw";
+  const std::string self_exe = self_executable_path();
 
   pid_t child = ::fork();
   if (child < 0) {
@@ -1086,7 +1109,7 @@ int run_chat_session(const std::string& path_2sw, const std::vector<std::string>
     argv.reserve(args.size() + 1);
     for (auto& a : args) argv.push_back(a.data());
     argv.push_back(nullptr);
-    ::execv("/proc/self/exe", argv.data());
+    ::execv(self_exe.c_str(), argv.data());
     _exit(127);
   }
 

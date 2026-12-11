@@ -154,6 +154,8 @@ class Sw2File final : public ModelSource {
   const std::string& quant_text() const override { return quant_; }
   const std::string& generation_text() const override { return generation_; }
   Result<std::string> text(const std::string& name) const override;
+  const uint8_t* file_mmap_base() const override { return map_ ? base_ : nullptr; }
+  void drop_page_cache() const override;
 
   const Sw2Manifest& manifest() const { return manifest_; }
   uint32_t layout() const { return layout_; }

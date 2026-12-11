@@ -6,7 +6,7 @@ set(TS_BLOCKS_SRC ${PROJECT_SOURCE_DIR}/src/blocks)
 set(TS_BLOCKS_TEST ${PROJECT_SOURCE_DIR}/tests/blocks)
 
 foreach(h blocks/matrix.h blocks/rows.h blocks/embed.h blocks/norm.h blocks/linear.h blocks/mlp.h blocks/head.h
-          blocks/gemm_bf16.h blocks/step_end.h blocks/decode_copies.h blocks/decode_split.h blocks/nvfp4.h blocks/nvfp4_table.h blocks/nvfp4_format.h blocks/fp8.h blocks/gdn.h)
+          blocks/gemm_bf16.h blocks/step_end.h blocks/decode_copies.h blocks/decode_split.h blocks/nvfp4.h blocks/nvfp4_table.h blocks/nvfp4_format.h blocks/fp8.h blocks/gdn.h blocks/moe_ops.h blocks/dspark_ops.h)
   string(REPLACE "/" "_" stem ${h})
   set(tu ${CMAKE_BINARY_DIR}/header_check/${stem}.cpp)
   file(WRITE ${tu}.in "#include \"${h}\"\n#include \"${h}\"  // include guard check\n")
@@ -58,7 +58,7 @@ if(TWOSTROKE_ENABLE_GPU)
     ${TS_BLOCKS_SRC}/embed.hip ${TS_BLOCKS_SRC}/norm.hip ${TS_BLOCKS_SRC}/gemm_bf16.hip ${TS_BLOCKS_SRC}/step_end.hip
     ${TS_BLOCKS_SRC}/decode_copies.hip ${TS_BLOCKS_SRC}/decode_copies_split.hip ${TS_BLOCKS_SRC}/fp8.hip ${TS_BLOCKS_SRC}/gdn.hip
     ${TS_BLOCKS_SRC}/qwen_vision.hip ${TS_BLOCKS_SRC}/gemma4_ops.hip ${TS_BLOCKS_SRC}/gemma4_vision.hip ${TS_BLOCKS_SRC}/mhc.hip
-    ${TS_BLOCKS_SRC}/qwen4_ops.hip
+    ${TS_BLOCKS_SRC}/moe_ops.hip ${TS_BLOCKS_SRC}/dspark_ops.hip ${TS_BLOCKS_SRC}/qwen4_ops.hip
     ${TS_BLOCKS_SRC}/nvfp4_gemv.hip ${TS_BLOCKS_SRC}/nvfp4_gemv_copies.hip ${TS_BLOCKS_SRC}/nvfp4_gemm.hip ${TS_BLOCKS_SRC}/nvfp4_gemm_table.hip
     ${TS_BLOCKS_SRC}/linear.cpp ${TS_BLOCKS_SRC}/mlp.cpp ${TS_BLOCKS_SRC}/head.cpp)
   target_include_directories(twostroke_blocks_linear PRIVATE ${CMAKE_BINARY_DIR}/blocks_gen)
@@ -97,6 +97,8 @@ elseif(TWOSTROKE_ENABLE_METAL)
   add_library(twostroke_blocks_linear STATIC
     ${TS_BLOCKS_SRC}/metal/metal_basic.cpp
     ${TS_BLOCKS_SRC}/metal/metal_linear.cpp
+    ${TS_BLOCKS_SRC}/metal/metal_moe.cpp
+    ${TS_BLOCKS_SRC}/metal/metal_dspark.cpp
     ${TS_BLOCKS_SRC}/metal/metal_qwen4.cpp
     ${TS_BLOCKS_SRC}/linear.cpp
     ${TS_BLOCKS_SRC}/mlp.cpp

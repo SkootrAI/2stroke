@@ -193,6 +193,12 @@ Result<Sw2Manifest> sw2_parse_manifest(std::string_view text) {
 
 Sw2File::~Sw2File() { close(); }
 
+void Sw2File::drop_page_cache() const {
+  if (map_ && size_ > 0) {
+    ::madvise(map_, static_cast<size_t>(size_), MADV_DONTNEED);
+  }
+}
+
 void Sw2File::close() {
   if (map_) ::munmap(map_, static_cast<size_t>(size_));
   map_ = nullptr;

@@ -1,8 +1,8 @@
 // Clean-room GPU kernels for Qwen4 MoE (Qwen4MoeForConditionalGeneration / Qwen4-35B-A3B):
 // - 4-stream Gated Residual (Hyper-Connections): expand, grouped RMSNorm, SiLU/scale, stream mix, stream inject
 // - Per-Layer N-gram Embedding (PLE): dot-product sqrt-sign sigmoid gate + dilated causal depthwise conv1d
-// - 256-expert Sparse MoE (stacked 3D weights in BF16, NVFP4, or FP8): softmax top-K router,
-//   fused gate+up+SiLU expert GEMV/GEMM, and fused down+combine+shared_expert_gate.
+// - Qwen4 router + shared_expert_gate fused BF16 GEMV
+// (Shared Sparse MoE expert kernels live in blocks/moe_ops.h.)
 #pragma once
 
 #include <cstddef>
@@ -15,22 +15,6 @@
 
 namespace ts {
 namespace blocks {
-
-enum class Qwen4ExpertFormat : int {
-  kBF16 = 0,
-  kNVFP4 = 1,  // per-expert T16 packed codes + T16 E4M3 scales + per-expert F32 global scale S[num_experts]
-  kFP8Block128 = 2,  // per-expert F8_E4M3 [E, N, K] + F32 block scales [E, N/128, K/128]
-};
-
-struct Qwen4ExpertsDesc {
-  Qwen4ExpertFormat format = Qwen4ExpertFormat::kBF16;
-  int num_experts = 0;
-  int n = 0;  // output rows per expert (2*moe_ffn for gate_up, width for down)
-  int k = 0;  // input cols per expert (width for gate_up, moe_ffn for down)
-  const void* data = nullptr;           // [E, ...] device pointer
-  const void* scales = nullptr;         // NVFP4: T16 E4M3 [E, ...]; FP8Block128: F32 [E, N/128, K/128]
-  const float* global_scales = nullptr; // NVFP4: F32 [E]
-};
 
 // Expand single-stream x[T][ldx] BF16 -> C-stream hyper[T][C*width] BF16 (replicated C times).
 Status qwen4_hc_expand(backend::Stream& stream, const uint16_t* x, int ldx, uint16_t* hyper, int tokens, int hc_count,
@@ -110,33 +94,6 @@ Status qwen4_ple_dilated_conv_add(backend::Stream& stream, const uint16_t* gv_no
 // 1 CTA per output row (e.g. 257 CTAs for 256 experts + 1 shared gate), 128 threads splitting K.
 Status qwen4_router_sgate_bf16(backend::Stream& stream, const uint16_t* w, const uint16_t* x, int ldx, uint16_t* y,
                                int ldy, int tokens, int n, int k);
-
-// MoE router: FP32 softmax over num_experts, select top_k (deterministic tie-break: lower id), optional normalize,
-// round weights to BF16->FP32 to match reference router_top_value.to(router_logits.dtype).
-Status qwen4_moe_topk(backend::Stream& stream, const uint16_t* router_logits, int ld_logits, int32_t* topk_ids,
-                      float* topk_weights, int tokens, int num_experts, int top_k, bool norm_topk_prob);
-
-struct Qwen4MoeScratch {
-  int32_t* expert_offsets = nullptr;  // [num_experts + 1]
-  int32_t* expert_tks = nullptr;      // [max_tokens * top_k]
-  float* down_accum = nullptr;        // [max_tokens * width]
-  mutable bool smallb_packed = false;
-};
-
-// Fused MoE gate_up + SiLU:
-// For each (t, slot in 0..top_k-1): e = topk_ids[t*top_k + slot]
-// act[t*top_k + slot, m] = silu(W_gu[e, m, :] . x[t]) * (W_gu[e, moe_ffn + m, :] . x[t]).
-Status qwen4_moe_gate_up_silu(backend::Stream& stream, const uint16_t* x, int ldx, const Qwen4ExpertsDesc& w_gate_up,
-                              const int32_t* topk_ids, uint16_t* act, int tokens, int top_k,
-                              const Qwen4MoeScratch* scratch = nullptr);
-
-// Fused MoE down_proj + top_k weighted combine + sigmoid(shared_gate) * shared_out:
-// out[t, d] = sum_{slot} topk_weights[t*top_k + slot] * (W_down[e, d, :] . act[t*top_k + slot])
-//           + sigmoid(shared_gate[t]) * shared_out[t, d].
-Status qwen4_moe_down_combine(backend::Stream& stream, const uint16_t* act, const Qwen4ExpertsDesc& w_down,
-                              const int32_t* topk_ids, const float* topk_weights, const uint16_t* shared_out,
-                              int ld_shared, const uint16_t* shared_gate_logit, int ld_sgate, uint16_t* out,
-                              int ld_out, int tokens, int top_k, const Qwen4MoeScratch* scratch = nullptr);
 
 // GPU-resident n-gram table gather (--ngram-offload=gpu):
 // table_dtype: 0=BF16, 1=INT8 (per-row F32 scale), 2=FP8_E4M3 (per-row F32 scale).

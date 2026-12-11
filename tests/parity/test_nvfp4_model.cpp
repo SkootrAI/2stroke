@@ -234,7 +234,7 @@ TEST(nvfp4_model_descriptions) {
   }
   CHECK_EQ(scales.size(), 21u);  // every matrix its own
   CHECK(d->head.format == blocks::MatrixFormat::kBF16);
-  // A BF16 model: the plan is the folder's.
+  // A BF16 model: qwen3_device_plan keeps every tensor without repacking, grouped in device order.
   SmallFolder b;
   auto m2 = family::open_model(b.path, b.create());
   REQUIRE_OK(m2);
@@ -242,10 +242,12 @@ TEST(nvfp4_model_descriptions) {
   REQUIRE_OK(r2);
   auto same = family::qwen3_device_plan(*r2, (*m2)->model.plan);
   REQUIRE_OK(same);
-  CHECK_EQ(same->total_bytes, (*m2)->model.plan.total_bytes);
   CHECK_EQ(same->items.size(), (*m2)->model.plan.items.size());
   for (size_t i = 0; i < same->items.size(); ++i) {
-    CHECK_EQ(same->items[i].offset, (*m2)->model.plan.items[i].offset);
+    const weights::PlanItem* orig = (*m2)->model.plan.find(same->items[i].role, same->items[i].layer, same->items[i].part);
+    REQUIRE(orig != nullptr);
+    CHECK(same->items[i].src == orig->src);
+    CHECK_EQ(same->items[i].nbytes, orig->nbytes);
     CHECK(family::qwen3_layout(*r2)(same->items[i]).rows == 0);
   }
 }

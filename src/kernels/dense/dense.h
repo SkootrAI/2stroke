@@ -21,9 +21,9 @@ struct DenseWeights {
   WeightType type = WeightType::kQ8;
   int n = 0;                      // output rows
   int k = 0;                      // input elements
-  int group = kDefaultGroup;      // kQ8: group size (0 = per row); ignored otherwise
-  const void* data = nullptr;            // [n][k] elements of `type` (or T16 NVFP4 codes), 16-byte aligned
-  const float* scales = nullptr;         // kQ8: [n][groups_per_row(k, group)]
+  int group = kDefaultGroup;      // kQ8: group size (0 = per row); kQ6: 128; ignored otherwise
+  const void* data = nullptr;            // [n][k] elements of `type` (or Q6/NVFP4 packed bytes), 16-byte aligned
+  const float* scales = nullptr;         // kQ8 / kQ6: [n][groups_per_row(k, group)]
   const uint8_t* nvfp4_scales = nullptr; // kNvfp4: T16 E4M3 block scales [n][k/16]
   float nvfp4_gscale = 1.0f;             // kNvfp4: global FP32 scale (when nvfp4_num_segments == 0)
   int nvfp4_num_segments = 0;            // kNvfp4: optional stacked row segments (e.g. packed QKV)
@@ -38,6 +38,7 @@ struct DenseWeights {
       case WeightType::kBF16: return elems * 2;
       case WeightType::kF32: return elems * 4;
       case WeightType::kNvfp4: return elems / 2 + elems / 16;
+      case WeightType::kQ6: return (elems * 3) / 4 + static_cast<size_t>(n) * groups_per_row(k, group) * sizeof(float);
     }
     return 0;
   }
@@ -90,8 +91,9 @@ Status gemv(backend::Stream& stream, const GemvArgs& args, const GemvConfig& con
 // 64 and the group 0 or >= 64; any M and N. GLU epilogues are not supported here (run gate and up
 // as two GEMMs, or one GEMM over the stacked weight).
 struct GemmArgs {
-  DenseWeights w;            // kQ8
-  const void* x = nullptr;   // [m][ldx] FP16, 16-byte aligned rows (ldx a multiple of 8)
+  DenseWeights w;            // kQ8 or kQ6
+  const void* x = nullptr;   // [m][ldx] FP16 or BF16, 16-byte aligned rows (ldx a multiple of 8)
+  DType x_type = DType::kF16;
   int ldx = 0;
   int m = 0;
   void* y = nullptr;         // [m][ldy] of y_type
@@ -102,7 +104,7 @@ struct GemmArgs {
 
 Status gemm_prefill(backend::Stream& stream, const GemmArgs& args);
 
-// Dequantizes a Q8G weight on the device into an FP16 [n][k] matrix, w = fp16(float(q * scale))
+// Dequantizes a Q8G or Q6 weight on the device into an FP16 [n][k] matrix, w = fp16(float(q * scale))
 // (the product is rounded to float, then to half), e.g. for a vendor FP16 GEMM on a dequantized
 // copy. dst must hold n * k halves.
 Status dequantize_to_f16(backend::Stream& stream, const DenseWeights& w, void* dst);

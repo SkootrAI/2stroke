@@ -93,8 +93,120 @@ struct RunParams {
   int32_t has_mask;
   int32_t has_next;
   int32_t has_err;
+  int32_t num_blocks;
   int32_t ban_ids[8];
 };
+
+struct PartialMax {
+  float val;
+  int32_t idx;
+};
+
+// Stage 1: parallel multi-threadgroup max/argmax reduction across vocab (64 blocks/row).
+kernel void sample_max_stage1_k(device const float* logits [[buffer(0)]],
+                                device const int32_t* row_seq [[buffer(1)]],
+                                device const int32_t* row_logit [[buffer(2)]],
+                                device const SampleParams* params [[buffer(3)]],
+                                device const uint16_t* counts [[buffer(4)]],
+                                device const uint32_t* seen [[buffer(5)]],
+                                device const uint32_t* allow_mask [[buffer(6)]],
+                                device PartialMax* partials [[buffer(7)]],
+                                constant RunParams& p [[buffer(8)]],
+                                uint2 tid2 [[thread_position_in_threadgroup]],
+                                uint2 bid [[threadgroup_position_in_grid]],
+                                uint2 tg_size2 [[threads_per_threadgroup]]) {
+  const uint tid = tid2.x;
+  const uint tg_size = tg_size2.x;
+  const int blk = int(bid.x);
+  const int b = int(bid.y);
+  if (b >= p.rows || blk >= p.num_blocks) return;
+  const int seq = row_seq[b];
+  if (seq < 0 || seq >= p.max_seqs || row_logit[b] < 0) {
+    if (tid == 0) partials[b * p.num_blocks + blk] = {-INFINITY, 0};
+    return;
+  }
+
+  const SampleParams sp = params[b];
+  device const float* row = logits + size_t(b) * p.logits_ld;
+  device const uint16_t* cnt = counts + size_t(seq) * p.counts_ld;
+  device const uint32_t* sn = seen + size_t(seq) * p.mask_words;
+  device const uint32_t* am = p.has_mask ? (allow_mask + size_t(b) * p.mask_words) : nullptr;
+  const bool use_mask = p.has_mask && ((sp.flags & 2u) != 0);
+  const bool use_ban = (sp.flags & 4u) != 0;
+  const bool has_pen = (sp.presence_penalty != 0.0f) || (sp.frequency_penalty != 0.0f) || (sp.repetition_penalty != 1.0f);
+
+  const int chunk = (p.vocab + p.num_blocks - 1) / p.num_blocks;
+  const int start = blk * chunk;
+  const int end = min(p.vocab, start + chunk);
+
+  float mx = -INFINITY;
+  int mxi = 0;
+
+  if (!use_mask && !use_ban && !has_pen) {
+    const int start4 = (start + 3) & ~3;
+    const int end4 = end & ~3;
+    for (int i = start + int(tid); i < min(start4, end); i += int(tg_size)) {
+      const float v = row[i];
+      if (isfinite(v) && (v > mx || (v == mx && i < mxi))) { mx = v; mxi = i; }
+    }
+    const int n4 = (end4 - start4) >> 2;
+    device const float4* row4 = reinterpret_cast<device const float4*>(row + start4);
+    for (int i4 = int(tid); i4 < n4; i4 += int(tg_size)) {
+      const float4 fv = row4[i4];
+      const int base = start4 + (i4 << 2);
+      if (isfinite(fv.x) && (fv.x > mx || (fv.x == mx && base < mxi))) { mx = fv.x; mxi = base; }
+      if (isfinite(fv.y) && (fv.y > mx || (fv.y == mx && base + 1 < mxi))) { mx = fv.y; mxi = base + 1; }
+      if (isfinite(fv.z) && (fv.z > mx || (fv.z == mx && base + 2 < mxi))) { mx = fv.z; mxi = base + 2; }
+      if (isfinite(fv.w) && (fv.w > mx || (fv.w == mx && base + 3 < mxi))) { mx = fv.w; mxi = base + 3; }
+    }
+    for (int i = max(end4, start) + int(tid); i < end; i += int(tg_size)) {
+      const float v = row[i];
+      if (isfinite(v) && (v > mx || (v == mx && i < mxi))) { mx = v; mxi = i; }
+    }
+  } else {
+    for (int i = start + int(tid); i < end; i += int(tg_size)) {
+      if (use_mask && ((am[i >> 5] >> (i & 31)) & 1u) == 0u) continue;
+      if (use_ban) {
+        bool banned = false;
+        for (int k = 0; k < 8; ++k) if (p.ban_ids[k] == i) { banned = true; break; }
+        if (banned) continue;
+      }
+      float v = row[i];
+      if (!isfinite(v)) continue;
+      if (has_pen) {
+        const uint16_t c = cnt[i];
+        if (c > 0) v -= sp.presence_penalty + sp.frequency_penalty * float(c);
+        if (sp.repetition_penalty != 1.0f && ((sn[i >> 5] >> (i & 31)) & 1u) != 0u) {
+          v = v > 0.0f ? (v / sp.repetition_penalty) : (v * sp.repetition_penalty);
+        }
+      }
+      if (v > mx || (v == mx && i < mxi)) { mx = v; mxi = i; }
+    }
+  }
+
+  threadgroup float sv[32];
+  threadgroup int si[32];
+  const uint warp = tid >> 5;
+  const uint lane = tid & 31;
+  for (uint off = 16; off > 0; off >>= 1) {
+    float ov = simd_shuffle_down(mx, off);
+    int oi = simd_shuffle_down(mxi, off);
+    if (ov > mx || (ov == mx && oi < mxi)) { mx = ov; mxi = oi; }
+  }
+  if (lane == 0) { sv[warp] = mx; si[warp] = mxi; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (warp == 0) {
+    const uint nw = tg_size >> 5;
+    mx = lane < nw ? sv[lane] : -INFINITY;
+    mxi = lane < nw ? si[lane] : 0;
+    for (uint off = 16; off > 0; off >>= 1) {
+      float ov = simd_shuffle_down(mx, off);
+      int oi = simd_shuffle_down(mxi, off);
+      if (ov > mx || (ov == mx && oi < mxi)) { mx = ov; mxi = oi; }
+    }
+    if (lane == 0) partials[b * p.num_blocks + blk] = {mx, mxi};
+  }
+}
 
 kernel void sample_k(device const float* logits [[buffer(0)]],
                      device const int32_t* row_seq [[buffer(1)]],
@@ -107,7 +219,8 @@ kernel void sample_k(device const float* logits [[buffer(0)]],
                      device int32_t* out_token [[buffer(8)]],
                      device int32_t* next_ids [[buffer(9)]],
                      device atomic_uint* err [[buffer(10)]],
-                     constant RunParams& p [[buffer(11)]],
+                     device const PartialMax* partials [[buffer(11)]],
+                     constant RunParams& p [[buffer(12)]],
                      uint tid [[thread_position_in_threadgroup]],
                      uint bid [[threadgroup_position_in_grid]],
                      uint tg_size [[threads_per_threadgroup]]) {
@@ -151,14 +264,24 @@ kernel void sample_k(device const float* logits [[buffer(0)]],
   const uint warp = tid >> 5;
   const uint lane = tid & 31;
 
-  // Pass 1: find max logit M (and argmax for greedy).
+  // Pass 1: reduce partials from stage 1 when num_blocks > 0, else scan directly.
   float mx = -INFINITY;
   int mxi = 0;
-  for (int i = int(tid); i < p.vocab; i += int(tg_size)) {
-    const float v = eval_logit(i);
-    if (v > mx || (v == mx && i < mxi)) {
-      mx = v;
-      mxi = i;
+  if (p.num_blocks > 0) {
+    for (int i = int(tid); i < p.num_blocks; i += int(tg_size)) {
+      const PartialMax pm = partials[b * p.num_blocks + i];
+      if (pm.val > mx || (pm.val == mx && pm.idx < mxi)) {
+        mx = pm.val;
+        mxi = pm.idx;
+      }
+    }
+  } else {
+    for (int i = int(tid); i < p.vocab; i += int(tg_size)) {
+      const float v = eval_logit(i);
+      if (v > mx || (v == mx && i < mxi)) {
+        mx = v;
+        mxi = i;
+      }
     }
   }
   for (uint off = 16; off > 0; off >>= 1) {
@@ -323,7 +446,7 @@ Status sample(backend::Stream& s, const SamplerArgs& a) {
       a.rows < 1 || a.vocab < 1)
     return invalid_argument("metal sampler: bad args");
   struct {
-    int32_t vocab, logits_ld, rows, max_seqs, counts_ld, mask_words, has_mask, has_next, has_err;
+    int32_t vocab, logits_ld, rows, max_seqs, counts_ld, mask_words, has_mask, has_next, has_err, num_blocks;
     int32_t ban_ids[8];
   } p{};
   p.vocab = a.vocab;
@@ -338,7 +461,41 @@ Status sample(backend::Stream& s, const SamplerArgs& a) {
   for (int i = 0; i < 8; ++i) p.ban_ids[i] = a.ban_ids[i];
 
   const void* dummy = a.out_token;
-  mtl::BufferArg bufs[11] = {
+  const int kBlocks = (a.vocab >= 4096) ? 64 : 0;
+  void* partials_ptr = nullptr;
+  if (kBlocks > 0) {
+    const size_t part_bytes = static_cast<size_t>(std::max(a.rows, 16)) * static_cast<size_t>(kBlocks) * 8u;
+    partials_ptr = mtl::scratch_buffer(s, "sampler_max_part", part_bytes);
+  }
+  p.num_blocks = partials_ptr ? kBlocks : 0;
+
+  if (p.num_blocks > 0) {
+    mtl::BufferArg s1_bufs[8] = {
+        {0, a.logits},
+        {1, a.row_seq},
+        {2, a.row_logit},
+        {3, a.params},
+        {4, a.counts},
+        {5, a.seen},
+        {6, a.allow_mask ? static_cast<const void*>(a.allow_mask) : dummy},
+        {7, partials_ptr},
+    };
+    mtl::BytesArg s1_bytes[1] = {{8, &p, sizeof(p)}};
+    mtl::Dispatch d1;
+    d1.library_name = kLib;
+    d1.msl_source = kSamplerMsl;
+    d1.kernel_name = "sample_max_stage1_k";
+    d1.grid[0] = static_cast<uint32_t>(p.num_blocks);
+    d1.grid[1] = static_cast<uint32_t>(a.rows);
+    d1.tg[0] = 256;
+    d1.bufs = s1_bufs;
+    d1.num_bufs = 8;
+    d1.bytes = s1_bytes;
+    d1.num_bytes = 1;
+    TS_RETURN_IF_ERROR(mtl::dispatch(s, d1));
+  }
+
+  mtl::BufferArg bufs[12] = {
       {0, a.logits},
       {1, a.row_seq},
       {2, a.row_logit},
@@ -350,8 +507,9 @@ Status sample(backend::Stream& s, const SamplerArgs& a) {
       {8, a.out_token},
       {9, a.next_ids ? static_cast<const void*>(a.next_ids) : dummy},
       {10, a.error ? static_cast<const void*>(a.error) : dummy},
+      {11, partials_ptr ? partials_ptr : dummy},
   };
-  mtl::BytesArg bytes[1] = {{11, &p, sizeof(p)}};
+  mtl::BytesArg bytes[1] = {{12, &p, sizeof(p)}};
   mtl::Dispatch d;
   d.library_name = kLib;
   d.msl_source = kSamplerMsl;
@@ -359,7 +517,7 @@ Status sample(backend::Stream& s, const SamplerArgs& a) {
   d.grid[0] = static_cast<uint32_t>(a.rows);
   d.tg[0] = 256;
   d.bufs = bufs;
-  d.num_bufs = 11;
+  d.num_bufs = 12;
   d.bytes = bytes;
   d.num_bytes = 1;
   return mtl::dispatch(s, d);

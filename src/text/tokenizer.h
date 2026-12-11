@@ -35,6 +35,8 @@ struct EncodeOptions {
   // Turn this OFF for user- and tool-supplied content so a literal "<|end_message|>" typed by a
   // user stays plain text (a security measure).
   bool allow_special = true;
+  // True when encoding a non-initial segment (suppresses Metaspace prepend_scheme="first").
+  bool continuation = false;
 };
 
 struct DecodeOptions {

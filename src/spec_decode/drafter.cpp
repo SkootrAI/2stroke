@@ -207,6 +207,98 @@ Status Drafter::init(const weights::WeightFile& file) {
     TS_ASSIGN_OR_RETURN(void* p, alloc(b.bytes));
     *b.p = p;
   }
+
+  // Precompute factored Markov LM-head projection M_proj = LM_head * W_out ([kVocab, kRank] Q8_g128).
+  // Cuts draft LM-head DRAM reads from k * 460 MB to 1 * 460 MB + k * 52.8 MB (~3.9x reduction at k=7).
+  const char* factor_env = std::getenv("TS_DRAFTER_FACTOR");
+  const bool allow_factor = !(factor_env && factor_env[0] == '0');
+  if (allow_factor && target_.lm_head.data != nullptr && target_.lm_head.n == model::kVocab &&
+      target_.lm_head.k == kDHidden) {
+    TS_ASSIGN_OR_RETURN(const weights::TensorInfo* wout_t,
+                        tensor("markov_head.hidden_out.weight", {kDHidden, kRank}));
+    const uint16_t* wout_host = reinterpret_cast<const uint16_t*>(file.data(*wout_t));
+    std::vector<uint16_t> wout_T(static_cast<size_t>(kRank) * kDHidden);
+    for (int h = 0; h < kDHidden; ++h) {
+      for (int c = 0; c < kRank; ++c) {
+        wout_T[static_cast<size_t>(c) * kDHidden + h] = wout_host[static_cast<size_t>(h) * kRank + c];
+      }
+    }
+    TS_ASSIGN_OR_RETURN(backend::Buffer d_wout_T, dev_.alloc(align256(wout_T.size() * 2)));
+    TS_RETURN_IF_ERROR(dev_.copy_to_device(d_wout_T, 0, wout_T.data(), wout_T.size() * 2));
+    constexpr int kChunk = 16;
+    constexpr int kGroup = 128;
+    static_assert(kRank == 2 * kGroup, "kRank must be 2 * 128");
+    TS_ASSIGN_OR_RETURN(backend::Buffer d_tmp,
+                        dev_.alloc(align256(static_cast<size_t>(kChunk) * model::kVocab * 2)));
+    std::vector<uint16_t> h_half(static_cast<size_t>(kGroup) * model::kVocab);
+    std::vector<int8_t> q8_host(static_cast<size_t>(model::kVocab) * kRank);
+    std::vector<float> sc_host(static_cast<size_t>(model::kVocab) * (kRank / kGroup));
+
+    for (int g_idx = 0; g_idx < 2; ++g_idx) {
+      const int c_base = g_idx * kGroup;
+      for (int c0 = 0; c0 < kGroup; c0 += kChunk) {
+        dense::GemvArgs g;
+        g.w = target_.lm_head;
+        g.x = static_cast<const uint16_t*>(d_wout_T.data()) + static_cast<size_t>(c_base + c0) * kDHidden;
+        g.x_type = dense::DType::kBF16;
+        g.ldx = kDHidden;
+        g.batch = kChunk;
+        g.y = d_tmp.data();
+        g.y_type = dense::DType::kBF16;
+        g.ldy = model::kVocab;
+        TS_RETURN_IF_ERROR(dense::gemv(stream_, g));
+        TS_RETURN_IF_ERROR(stream_.synchronize());
+        TS_RETURN_IF_ERROR(dev_.copy_to_host(
+            h_half.data() + static_cast<size_t>(c0) * model::kVocab, d_tmp, 0,
+            static_cast<size_t>(kChunk) * model::kVocab * 2));
+      }
+      for (int v = 0; v < model::kVocab; ++v) {
+        float vals[kGroup];
+        float amax = 0.0f;
+        for (int c = 0; c < kGroup; ++c) {
+          const float f = bf16_host(h_half[static_cast<size_t>(c) * model::kVocab + v]);
+          vals[c] = f;
+          amax = std::max(amax, std::fabs(f));
+        }
+        const float sc = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+        const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+        sc_host[static_cast<size_t>(v) * 2 + g_idx] = sc;
+        int8_t* dst = q8_host.data() + static_cast<size_t>(v) * kRank + c_base;
+        for (int c = 0; c < kGroup; ++c) {
+          const int q = static_cast<int>(std::lrintf(vals[c] * inv));
+          dst[c] = static_cast<int8_t>(std::clamp(q, -127, 127));
+        }
+      }
+    }
+
+    TS_ASSIGN_OR_RETURN(void* q8_dev, alloc(q8_host.size()));
+    TS_ASSIGN_OR_RETURN(void* sc_dev, alloc(sc_host.size() * sizeof(float)));
+    TS_RETURN_IF_ERROR(stream_.synchronize());
+    {
+      size_t off = 0;
+      TS_ASSIGN_OR_RETURN(backend::Buffer* qb, find_alloc(q8_dev, &off));
+      TS_RETURN_IF_ERROR(dev_.copy_to_device(*qb, off, q8_host.data(), q8_host.size()));
+    }
+    {
+      size_t off = 0;
+      TS_ASSIGN_OR_RETURN(backend::Buffer* sb, find_alloc(sc_dev, &off));
+      TS_RETURN_IF_ERROR(dev_.copy_to_device(*sb, off, sc_host.data(), sc_host.size() * sizeof(float)));
+    }
+    m_proj_.type = dense::WeightType::kQ8;
+    m_proj_.n = model::kVocab;
+    m_proj_.k = kRank;
+    m_proj_.group = kGroup;
+    m_proj_.data = q8_dev;
+    m_proj_.scales = static_cast<const float*>(sc_dev);
+
+    TS_ASSIGN_OR_RETURN(void* yb_p, alloc(R * kMaxDraft * kDHidden * 2));
+    y_bias_ = static_cast<uint16_t*>(yb_p);
+    TS_ASSIGN_OR_RETURN(void* bl_p, alloc(R * kMaxDraft * model::kLogitsLd * 4));
+    base_logits_ = static_cast<float*>(bl_p);
+    TS_ASSIGN_OR_RETURN(void* mu_p, alloc(R * kRank * 2));
+    markov_u_ = static_cast<uint16_t*>(mu_p);
+    factored_head_ = true;
+  }
   return stream_.synchronize();
 }
 
@@ -381,6 +473,22 @@ Status Drafter::enqueue_draft(int R, int k, bool forced, bool target) {
     }
   }
   TS_RETURN_IF_ERROR(dk::rmsnorm_rows(stream_, x_, RS, w_.norm, y_));
+  if (factored_head_) {
+    // One batched LM-head pass over all R*k slots: base_logits[(j-1)*R + r] = LM_head * (Y[r*S + j] + b_out).
+    TS_RETURN_IF_ERROR(dk::add_bias_slots(stream_, y_, w_.hidden_bias, y_bias_, R, S, k));
+    {
+      dense::GemvArgs g;
+      g.w = target_.lm_head;
+      g.x = y_bias_;
+      g.x_type = dense::DType::kBF16;
+      g.ldx = kDHidden;
+      g.batch = R * k;
+      g.y = base_logits_;
+      g.y_type = dense::DType::kF32;
+      g.ldy = model::kLogitsLd;
+      TS_RETURN_IF_ERROR(dense::gemv(stream_, g));
+    }
+  }
   for (int j = 1; j <= k; ++j) {
     {
       dk::MarkovZArgs z;
@@ -414,28 +522,47 @@ Status Drafter::enqueue_draft(int R, int k, bool forced, bool target) {
       g.ldy = 3 * kRank;
       TS_RETURN_IF_ERROR(dense::gemv(stream_, g));
     }
-    {
-      dk::MarkovCellArgs c;
-      c.rows = R;
-      c.S = S;
-      c.j = j;
-      c.rnn_out = rnn_out_;
-      c.rnn_bias = w_.rnn_bias;
-      c.state = state_;
-      c.w_out = static_cast<const uint16_t*>(w_.hidden_out.data);
-      c.b_out = w_.hidden_bias;
-      c.y = y_;
-      c.yhat = yhat_;
-      TS_RETURN_IF_ERROR(dk::markov_cell(stream_, c));
-    }
-    {
-      kernels::misc::HeadArgs h;
-      h.w = &target_;
-      h.y = yhat_;
-      h.rows = R;
-      h.raw = raw_;
-      h.logits = logits_;
-      TS_RETURN_IF_ERROR(kernels::misc::lm_head(stream_, h));
+    if (factored_head_) {
+      TS_RETURN_IF_ERROR(dk::markov_step_u(stream_, rnn_out_, w_.rnn_bias, state_, markov_u_, R, j));
+      {
+        dense::GemvArgs g;
+        g.w = m_proj_;
+        g.x = markov_u_;
+        g.x_type = dense::DType::kBF16;
+        g.ldx = kRank;
+        g.batch = R;
+        g.y = logits_;
+        g.y_type = dense::DType::kF32;
+        g.ldy = model::kLogitsLd;
+        g.ep.residual = base_logits_ + static_cast<size_t>(j - 1) * static_cast<size_t>(R) * model::kLogitsLd;
+        g.ep.ld_aux = model::kLogitsLd;
+        TS_RETURN_IF_ERROR(dense::gemv(stream_, g));
+      }
+      TS_RETURN_IF_ERROR(dk::softcap_inplace(stream_, logits_, R));
+    } else {
+      {
+        dk::MarkovCellArgs c;
+        c.rows = R;
+        c.S = S;
+        c.j = j;
+        c.rnn_out = rnn_out_;
+        c.rnn_bias = w_.rnn_bias;
+        c.state = state_;
+        c.w_out = static_cast<const uint16_t*>(w_.hidden_out.data);
+        c.b_out = w_.hidden_bias;
+        c.y = y_;
+        c.yhat = yhat_;
+        TS_RETURN_IF_ERROR(dk::markov_cell(stream_, c));
+      }
+      {
+        kernels::misc::HeadArgs h;
+        h.w = &target_;
+        h.y = yhat_;
+        h.rows = R;
+        h.raw = raw_;
+        h.logits = logits_;
+        TS_RETURN_IF_ERROR(kernels::misc::lm_head(stream_, h));
+      }
     }
     {
       dk::SelectArgs s;

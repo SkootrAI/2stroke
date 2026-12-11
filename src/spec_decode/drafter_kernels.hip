@@ -358,6 +358,42 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) markov_cell_kernel(MarkovCellArgs a) {
   }
 }
 
+TS_GLOBAL void TS_LAUNCH_BOUNDS(256) add_bias_slots_kernel(const uint16_t* y, const float* b_out, uint16_t* y_bias,
+                                                           int rows, int S, int k) {
+  const int slot = static_cast<int>(ts_block_x());  // 0 .. rows*k - 1
+  if (slot >= rows * k) return;
+  const int j = slot / rows + 1;  // 1..k
+  const int r = slot % rows;
+  const uint16_t* src = y + (static_cast<size_t>(r) * S + j) * H;
+  uint16_t* dst = y_bias + static_cast<size_t>(slot) * H;
+  for (int h = static_cast<int>(ts_thread_x()); h < H; h += 256) {
+    dst[h] = tobf(bf(src[h]) + b_out[h]);
+  }
+}
+
+TS_GLOBAL void TS_LAUNCH_BOUNDS(256) markov_step_u_kernel(const float* rnn_out, const float* rnn_bias, float* state,
+                                                          uint16_t* u_out, int rows, int j) {
+  const int r = static_cast<int>(ts_block_x());
+  const int tid = static_cast<int>(ts_thread_x());
+  if (r >= rows || tid >= kRank) return;
+  const float* ro = rnn_out + static_cast<size_t>(r) * 3 * kRank;
+  const float g = rbf(ro[tid] + rnn_bias[tid]);
+  const float c = rbf(ro[kRank + tid] + rnn_bias[kRank + tid]);
+  const float o = rbf(ro[2 * kRank + tid] + rnn_bias[2 * kRank + tid]);
+  const float sg = 1.0f / (1.0f + expf(-g));
+  const float sold = j == 1 ? 0.0f : state[static_cast<size_t>(r) * kRank + tid];
+  state[static_cast<size_t>(r) * kRank + tid] = sg * sold + (1.0f - sg) * tanhf(c);
+  u_out[static_cast<size_t>(r) * kRank + tid] = tobf(tanhf(o));
+}
+
+TS_GLOBAL void TS_LAUNCH_BOUNDS(256) softcap_inplace_kernel(float* logits) {
+  const size_t row = ts_block_y();
+  for (int i = static_cast<int>(ts_global_x()); i < model::kVocab; i += static_cast<int>(ts_grid_stride_x())) {
+    const float v = logits[row * model::kLogitsLd + i];
+    logits[row * model::kLogitsLd + i] = model::kLogitCap * tanhf(v / model::kLogitCap);
+  }
+}
+
 // ---- select ----
 TS_GLOBAL void TS_LAUNCH_BOUNDS(1024) select_kernel(SelectArgs a) {
   TS_SHARED float rv[32];
@@ -472,6 +508,26 @@ Status markov_cell(backend::Stream& s, const MarkovCellArgs& a) {
   if (a.rows <= 0 || !a.rnn_out || !a.rnn_bias || !a.state || !a.w_out || !a.b_out || !a.y || !a.yhat)
     return invalid_argument("dk::markov_cell: bad arguments");
   return TS_LAUNCH(markov_cell_kernel, dim3((H + kCellRows - 1) / kCellRows, a.rows), dim3(256), 0, s, a);
+}
+
+Status add_bias_slots(backend::Stream& s, const uint16_t* y, const float* b_out, uint16_t* y_bias,
+                      int rows, int S, int k) {
+  if (rows <= 0 || S <= 0 || k <= 0 || !y || !b_out || !y_bias)
+    return invalid_argument("dk::add_bias_slots: bad arguments");
+  return TS_LAUNCH(add_bias_slots_kernel, dim3(rows * k), dim3(256), 0, s, y, b_out, y_bias, rows, S, k);
+}
+
+Status markov_step_u(backend::Stream& s, const float* rnn_out, const float* rnn_bias, float* state,
+                     uint16_t* u_out, int rows, int j) {
+  if (rows <= 0 || j < 1 || !rnn_out || !rnn_bias || !state || !u_out)
+    return invalid_argument("dk::markov_step_u: bad arguments");
+  return TS_LAUNCH(markov_step_u_kernel, dim3(rows), dim3(kRank), 0, s, rnn_out, rnn_bias, state, u_out, rows, j);
+}
+
+Status softcap_inplace(backend::Stream& s, float* logits, int rows) {
+  if (rows <= 0 || !logits) return invalid_argument("dk::softcap_inplace: bad arguments");
+  const int blocks = static_cast<int>(backend::div_up(model::kVocab, 256 * 8));
+  return TS_LAUNCH(softcap_inplace_kernel, dim3(blocks, rows), dim3(256), 0, s, logits);
 }
 
 TS_GLOBAL void fill_verify_meta_kernel(int rows, int T, const int32_t* d_row_seq, const int32_t* d_tok_pos,

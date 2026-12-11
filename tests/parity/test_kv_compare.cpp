@@ -343,7 +343,10 @@ TEST(kv_compare_bars_and_refusals) {
   CHECK_EQ(bar_of("fp16+int8").median_kl, 2e-3);
   CHECK_EQ(bar_of("fp16+int4s").top1, 0.96);
   CHECK_EQ(bar_of("fp16+nvfp4s").median_kl, 1e-2);
-  CHECK(!kv_bar("int4").is_ok());
+  CHECK_EQ(bar_of("int4").top1, 0.96);
+  CHECK_EQ(bar_of("nvfp4").median_kl, 1e-2);
+  CHECK_EQ(bar_of("turboquant").top1, 0.96);
+  CHECK(!kv_bar("int8").is_ok());
   for (KvType t : kTypes) (void)bar_of(lm::kv_type_name(t));
   KvCompareResult r;
   r.natural.positions = 600;

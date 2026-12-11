@@ -165,8 +165,11 @@ TEST(framing_inline_tool_calls) {
     CHECK(p.ids({kToolEnd}));
     CHECK(p.allow() == (std::vector<TokenId>{'\n', kEnd, kEnd2}));
     CHECK(p.ids({'\n'}));
-    CHECK(p.allow() == (std::vector<TokenId>{kTool}));
+    CHECK(p.allow() == (std::vector<TokenId>{kTool, kEnd, kEnd2}));
   }
+  // A trailing newline after a completed call may also end the turn cleanly.
+  CHECK(p.ids({kEnd}));
+  CHECK(p.m.done());
   // A forced name, and a missing id.
   Run forced(Constraint::tool_call(kTools, "fo", inline_options()).value());
   CHECK(forced.ids({kTool}) && forced.text("\n{\"name\": \"fo"));

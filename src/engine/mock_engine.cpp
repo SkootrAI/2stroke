@@ -5,10 +5,12 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <exception>
 #include <map>
 #include <mutex>
 #include <thread>
 
+#include "core/log.h"
 #include "core/timer.h"
 #include "engine/reasoning_tracker.h"
 
@@ -130,6 +132,8 @@ struct MockEngine::Impl {
   std::map<RequestId, Live> live;  // ordered by id = submit order (FIFO admission)
   RequestId next_id = 1;
   bool stopping = false;
+  bool faulted = false;
+  std::string fault_message;
   std::mutex join_mutex;  // serializes concurrent shutdown() calls
   std::thread worker;
 
@@ -205,6 +209,7 @@ struct MockEngine::Impl {
     RequestHandle handle;
     std::lock_guard<std::mutex> lock(mutex);
     if (stopping) return unavailable("engine is shutting down");
+    if (faulted) return internal_error("mock engine faulted: %s", fault_message.c_str());
     size_t queued = 0;
     for (const auto& kv : live)
       if (!kv.second.admitted) ++queued;
@@ -432,18 +437,52 @@ struct MockEngine::Impl {
   }
 
   void run() {
-    std::unique_lock<std::mutex> lock(mutex);
-    for (;;) {
-      const int64_t next = step(lock);
-      if (stopping && live.empty()) return;
-      if (next == 0) {
-        cv.wait(lock);
-      } else if (options.virtual_time) {
-        virtual_now = std::max(virtual_now, next);
-      } else {
-        const int64_t wait = next - now_ns();
-        if (wait > 0) cv.wait_for(lock, std::chrono::nanoseconds(wait));
+    auto handle_fatal = [&](const char* msg) {
+      TS_LOG_ERROR("mock_engine: uncaught exception in worker: %s", msg);
+      std::vector<Live> failed;
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        faulted = true;
+        try {
+          fault_message = msg;
+        } catch (...) {
+        }
+        for (auto& kv : live) failed.push_back(std::move(kv.second));
+        live.clear();
+        for (auto& r : finished) failed.push_back(std::move(r));
+        finished.clear();
       }
+      const Status err = internal_error("mock engine exception: %s", msg);
+      for (const Live& r : failed) {
+        try {
+          Event e;
+          e.type = Event::Type::kError;
+          e.request = r.id;
+          e.error = err;
+          deliver(r, std::move(e));
+        } catch (...) {
+        }
+      }
+    };
+
+    try {
+      std::unique_lock<std::mutex> lock(mutex);
+      for (;;) {
+        const int64_t next = step(lock);
+        if (stopping && live.empty()) return;
+        if (next == 0) {
+          cv.wait(lock);
+        } else if (options.virtual_time) {
+          virtual_now = std::max(virtual_now, next);
+        } else {
+          const int64_t wait = next - now_ns();
+          if (wait > 0) cv.wait_for(lock, std::chrono::nanoseconds(wait));
+        }
+      }
+    } catch (const std::exception& e) {
+      handle_fatal(e.what());
+    } catch (...) {
+      handle_fatal("unknown exception");
     }
   }
 

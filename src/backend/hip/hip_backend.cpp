@@ -28,13 +28,21 @@ Status hip_status(hipError_t err, const char* what) {
 
 #define TS_HIP_RETURN_IF_ERROR(call) TS_RETURN_IF_ERROR(hip_status((call), #call))
 
-// The runtime loads a kernel's code at its first launch, unless this variable says otherwise, and it reads the variable before
-// main(). The R9700 locked up inside such first launches while other work was queued: 3 times in about 11 runs of one test,
-// and in none of 35 with everything loaded at the start. So a program that uses the backend restarts itself once with the
-// variable set (same process id, same arguments). An operator's own value is respected: set it to 1 for the runtime's default.
+// The runtime reads both variables before main().
+// 1. HIP_ENABLE_DEFERRED_LOADING=0 avoids R9700 lockups during first kernel launches while other work is queued.
+// 2. HSA_ENABLE_SDMA=0 routes H2D/D2H copies through compute blit shaders instead of hardware SDMA, avoiding silent
+//    libhsa-runtime64 sched_yield hangs on RDNA4 / USB4-attached GPUs under sustained multi-turn prefill.
+// Operators' own values are always respected (e.g. set either to 1 for the runtime default).
 __attribute__((constructor)) void load_kernel_code_at_start(int, char** argv, char**) {
-  if (std::getenv("HIP_ENABLE_DEFERRED_LOADING") || !argv || !argv[0]) return;
-  if (setenv("HIP_ENABLE_DEFERRED_LOADING", "0", 1) != 0) return;
+  if (!argv || !argv[0]) return;
+  bool changed = false;
+  if (!std::getenv("HIP_ENABLE_DEFERRED_LOADING")) {
+    if (setenv("HIP_ENABLE_DEFERRED_LOADING", "0", 1) == 0) changed = true;
+  }
+  if (!std::getenv("HSA_ENABLE_SDMA")) {
+    if (setenv("HSA_ENABLE_SDMA", "0", 1) == 0) changed = true;
+  }
+  if (!changed) return;
   (void)execv("/proc/self/exe", argv);  // returns only on failure; the program then runs as it is
 }
 

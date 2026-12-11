@@ -182,6 +182,12 @@ class Drafter {
   int32_t* drafts_ = nullptr;        // [rows][kMaxDraft]
   float* logp_ = nullptr;            // [rows][kMaxDraft]
   float* pmax_ = nullptr;            // [rows][kMaxDraft]
+  // Factored draft LM head: LM_head * (y + b_out) batched once + precomputed (LM_head * W_out) * tanh(o).
+  bool factored_head_ = false;
+  DenseWeights m_proj_;              // Q8_g128 [kVocab][kRank]
+  uint16_t* y_bias_ = nullptr;       // bf16 [rows * kMaxDraft][kDHidden]
+  float* base_logits_ = nullptr;     // f32 [kMaxDraft * rows][kLogitsLd]
+  uint16_t* markov_u_ = nullptr;     // bf16 [rows][kRank]
   // the step's pointer arguments (graph replays need them fixed): copied into these device slots
   const int32_t* cur_anchor_ids_ = nullptr;
   const int32_t* cur_last_tok_ = nullptr;

@@ -64,6 +64,27 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kBlock) dequant_f16_kernel(const int8_t* q, cons
   }
 }
 
+TS_GLOBAL void TS_LAUNCH_BOUNDS(kBlock) dequant_q6_f16_kernel(const uint8_t* q, const float* scales, int k, int ngroups,
+                                                              uint64_t count, uint16_t* dst) {
+  for (uint64_t i = ts_global_x(); i < count; i += ts_grid_stride_x()) {
+    const uint64_t row = i / k;
+    const int col = static_cast<int>(i - row * k);
+    const int g = col / kQ6Group;
+    const int idx = col - g * kQ6Group;
+    const uint8_t* grp = q + (row * ngroups + g) * kQ6BytesPerGroup;
+    const uint8_t lo = (idx & 1) ? ((grp[idx >> 1] >> 4) & 0xFu) : (grp[idx >> 1] & 0xFu);
+    const uint8_t hi = (grp[64 + (idx >> 2)] >> ((idx & 3) * 2)) & 0x3u;
+    const int val = static_cast<int>(lo | (hi << 4)) - 32;
+    float w = static_cast<float>(val) * scales[row * ngroups + g];
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("" : "+v"(w));
+#elif defined(__CUDA_ARCH__)
+    asm volatile("" : "+f"(w));
+#endif
+    dst[i] = static_cast<uint16_t>(dev::float_to_half(w));
+  }
+}
+
 int log2i(int v) {
   int s = 0;
   while ((1 << s) < v) ++s;
@@ -95,14 +116,23 @@ Status fill_random_q8(backend::Stream& stream, const DenseWeights& w, uint64_t s
 }
 
 Status dequantize_to_f16(backend::Stream& stream, const DenseWeights& w, void* dst) {
-  if (w.type != WeightType::kQ8 || !w.data || !w.scales || !dst)
-    return invalid_argument("dequantize_to_f16: needs a q8 weight and a destination");
-  TS_RETURN_IF_ERROR(check_q8_shape(w.n, w.k, w.group));
+  if (!w.data || !w.scales || !dst)
+    return invalid_argument("dequantize_to_f16: needs weight data, scales and a destination");
   const size_t count = static_cast<size_t>(w.n) * w.k;
-  const int gshift = w.group == 0 ? 30 : log2i(w.group);
-  return TS_LAUNCH(dequant_f16_kernel, dim3(grid_for(count)), dim3(kBlock), 0, stream,
-                   static_cast<const int8_t*>(w.data), w.scales, w.k, groups_per_row(w.k, w.group), gshift,
-                   static_cast<uint64_t>(count), static_cast<uint16_t*>(dst));
+  if (w.type == WeightType::kQ8) {
+    TS_RETURN_IF_ERROR(check_q8_shape(w.n, w.k, w.group));
+    const int gshift = w.group == 0 ? 30 : log2i(w.group);
+    return TS_LAUNCH(dequant_f16_kernel, dim3(grid_for(count)), dim3(kBlock), 0, stream,
+                     static_cast<const int8_t*>(w.data), w.scales, w.k, groups_per_row(w.k, w.group), gshift,
+                     static_cast<uint64_t>(count), static_cast<uint16_t*>(dst));
+  }
+  if (w.type == WeightType::kQ6) {
+    TS_RETURN_IF_ERROR(check_q6_shape(w.n, w.k, w.group));
+    return TS_LAUNCH(dequant_q6_f16_kernel, dim3(grid_for(count)), dim3(kBlock), 0, stream,
+                     static_cast<const uint8_t*>(w.data), w.scales, w.k, w.k / kQ6Group,
+                     static_cast<uint64_t>(count), static_cast<uint16_t*>(dst));
+  }
+  return invalid_argument("dequantize_to_f16: needs a q8 or q6 weight");
 }
 
 }  // namespace dense

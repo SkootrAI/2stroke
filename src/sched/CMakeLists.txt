@@ -30,7 +30,3 @@ target_link_libraries(twostroke_tests_engine PRIVATE twostroke_sched)
 add_dependencies(tests twostroke_tests_engine)
 add_test(NAME engine COMMAND twostroke_tests_engine)
 set_tests_properties(engine PROPERTIES LABELS host)
-
-if(TWOSTROKE_ENABLE_GPU AND TARGET twostroke_model)
-  # GPU engine tests link twostroke_family_builtin (defined in src/family, added after src/sched) via src/serve/CMakeLists.txt.
-endif()

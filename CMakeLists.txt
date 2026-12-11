@@ -12,10 +12,6 @@ endif()
 project(twostroke LANGUAGES CXX)
 
 set(TWOSTROKE_TEST_GPU 0 CACHE STRING "GPU device index for ctest GPU tests")
-set(TWOSTROKE_GPU_TEST_PREFIX "")
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/gpu-guard.sh")
-  set(TWOSTROKE_GPU_TEST_PREFIX "${CMAKE_CURRENT_SOURCE_DIR}/tools/gpu-guard.sh" "${TWOSTROKE_TEST_GPU}" 1800)
-endif()
 option(TWOSTROKE_ENABLE_HIP "Build the HIP backend, kernels and GPU tools" ON)
 option(TWOSTROKE_ENABLE_CUDA "Build the CUDA backend, kernels and GPU tools" OFF)
 option(TWOSTROKE_ENABLE_METAL "Build the Apple Metal backend and MSL kernels" OFF)
@@ -24,6 +20,11 @@ option(TWOSTROKE_ASAN "Build host-only code with AddressSanitizer (turns GPU off
 option(TWOSTROKE_UBSAN "Build host-only code with UndefinedBehaviorSanitizer (turns GPU off)" OFF)
 option(TWOSTROKE_TSAN "Build host-only code with ThreadSanitizer (turns GPU off; not with ASan)" OFF)
 option(TWOSTROKE_WERROR "Treat warnings as errors" OFF)
+
+set(TWOSTROKE_GPU_TEST_PREFIX "")
+if(NOT TWOSTROKE_ENABLE_METAL AND NOT APPLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/gpu-guard.sh")
+  set(TWOSTROKE_GPU_TEST_PREFIX "${CMAKE_CURRENT_SOURCE_DIR}/tools/gpu-guard.sh" "${TWOSTROKE_TEST_GPU}" 1800)
+endif()
 
 if(TWOSTROKE_ENABLE_METAL)
   set(TWOSTROKE_ENABLE_HIP OFF CACHE BOOL "Build the HIP backend, kernels and GPU tools" FORCE)
@@ -187,6 +188,8 @@ if(ICU_FOUND)
     src/text/stop_strings.cpp
     src/text/qwen3_chat.cpp
     src/text/qwen4_chat.cpp
+    src/text/minicpm5_chat.cpp
+    src/text/nanbeige_chat.cpp
     src/text/gemma4_chat.cpp)
   target_link_libraries(twostroke_text PUBLIC twostroke_core ICU::uc ICU::i18n)
 
@@ -351,6 +354,20 @@ add_subdirectory(src/vision)
 
 # The linear blocks of the block-built models.
 include(src/blocks/linear.cmake)
+
+if(TWOSTROKE_ENABLE_GPU OR TWOSTROKE_ENABLE_METAL)
+  add_executable(twostroke_tests_metal_ops_gpu
+    tests/test_main.cpp
+    tests/blocks/test_metal_ops_gpu.cpp)
+  target_link_libraries(twostroke_tests_metal_ops_gpu PRIVATE twostroke_blocks_linear twostroke_dense)
+  add_dependencies(tests twostroke_tests_metal_ops_gpu)
+  add_test(NAME metal_ops_gpu COMMAND ${TWOSTROKE_GPU_TEST_PREFIX} $<TARGET_FILE:twostroke_tests_metal_ops_gpu>)
+  if(TWOSTROKE_ENABLE_METAL)
+    set_tests_properties(metal_ops_gpu PROPERTIES LABELS "gpu;metal")
+  else()
+    set_tests_properties(metal_ops_gpu PROPERTIES LABELS gpu)
+  endif()
+endif()
 
 # OpenAI-compatible HTTP server, its tests, fuzz targets and the mock server.
 add_subdirectory(src/server)

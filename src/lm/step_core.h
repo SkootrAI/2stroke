@@ -17,6 +17,7 @@
 // One thread drives it. The device must outlive it.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -105,9 +106,9 @@ class StepCore {
   // entry per row.
   Status decode(const std::vector<int>& seqs, const std::vector<bool>& want_logits, StepTokens* out);
 
-  // Native MTP speculative decoding (single sequence).
-  static constexpr int kMaxMtpDraft = 5;
-  int max_draft() const { return model_.forward && model_.forward->has_mtp() ? kMaxMtpDraft : 0; }
+  // Native MTP / block-draft speculative decoding.
+  static constexpr int kMaxMtpDraft = 8;
+  int max_draft() const { return model_.forward ? std::min(model_.forward->max_draft(), kMaxMtpDraft) : 0; }
   Status speculate(int seq, int k, const std::vector<int32_t>& stop_ids, std::vector<int32_t>* out_ids, uint32_t* out_err);
   Status speculate_batch(const std::vector<int>& seqs, int k, const std::vector<int32_t>& stop_ids,
                          std::vector<std::vector<int32_t>>* out_ids, std::vector<uint32_t>* out_errs);
@@ -164,6 +165,8 @@ class StepCore {
     uint64_t lookup_hits = 0;
     uint64_t lookup_drafted = 0;
     uint64_t lookup_accepted = 0;
+    uint64_t spec_rounds = 0;
+    uint64_t spec_committed = 0;
     int lookup_w3_cooldown = 0;
   };
   struct Batch {

@@ -205,3 +205,130 @@ TEST(dense_reference_gemv) {
       CHECK_NEAR(asum[b * n + r], a, 1e-9);
     }
 }
+
+TEST(dense_q6_shape_and_enum_contract) {
+  CHECK_EQ(static_cast<int>(WeightType::kQ6), 4);
+  CHECK_EQ(std::string(weight_type_name(WeightType::kQ6)), "Q6");
+  CHECK_OK(check_q6_shape(1, 128, 128));
+  CHECK_OK(check_q6_shape(37, 3072, 128));
+  CHECK(!check_q6_shape(0, 128, 128).is_ok());
+  CHECK(!check_q6_shape(8, 0, 128).is_ok());
+  CHECK(!check_q6_shape(8, 64, 128).is_ok());
+  CHECK(!check_q6_shape(8, 200, 128).is_ok());
+  CHECK(!check_q6_shape(8, 128, 0).is_ok());
+  CHECK(!check_q6_shape(8, 128, 64).is_ok());
+  CHECK(!check_q6_shape(8, 128, 256).is_ok());
+}
+
+TEST(dense_q6_pack_unpack_exact_bit_layout) {
+  // Verify every value in [-31, 31] across all 128 positions and check exact byte-level layout.
+  for (int shift = 0; shift < 63; ++shift) {
+    int8_t q_in[kQ6Group];
+    uint8_t u_exp[kQ6Group];
+    for (int i = 0; i < kQ6Group; ++i) {
+      const int v = ((i + shift) % 63) - 31;  // [-31, 31]
+      q_in[i] = static_cast<int8_t>(v);
+      u_exp[i] = static_cast<uint8_t>(v + 32);
+    }
+    uint8_t packed[kQ6BytesPerGroup];
+    std::memset(packed, 0xaa, sizeof(packed));
+    pack_q6_g128(q_in, packed);
+
+    // Check ql[0..63] and qh[0..31] bit-for-bit against the binary contract.
+    for (int j = 0; j < 64; ++j) {
+      const uint8_t want_ql = static_cast<uint8_t>((u_exp[2 * j] & 0xFu) | ((u_exp[2 * j + 1] & 0xFu) << 4));
+      CHECK_EQ(packed[j], want_ql);
+    }
+    for (int j = 0; j < 32; ++j) {
+      const uint8_t want_qh = static_cast<uint8_t>(
+          ((u_exp[4 * j] >> 4) & 3u) | (((u_exp[4 * j + 1] >> 4) & 3u) << 2) |
+          (((u_exp[4 * j + 2] >> 4) & 3u) << 4) | (((u_exp[4 * j + 3] >> 4) & 3u) << 6));
+      CHECK_EQ(packed[64 + j], want_qh);
+    }
+
+    int8_t q_out[kQ6Group];
+    unpack_q6_g128(packed, q_out);
+    for (int i = 0; i < kQ6Group; ++i) CHECK_EQ(static_cast<int>(q_out[i]), static_cast<int>(q_in[i]));
+
+    const float scale = 0.0125f * static_cast<float>(shift + 1);
+    float dq[kQ6Group];
+    dequantize_q6_g128(packed, scale, dq);
+    for (int i = 0; i < kQ6Group; ++i) {
+      CHECK_EQ(dq[i], static_cast<float>(static_cast<int>(u_exp[i]) - 32) * scale);
+    }
+  }
+
+  // Out-of-range inputs clamp to [-31, 31].
+  int8_t q_clamp[kQ6Group];
+  for (int i = 0; i < kQ6Group; ++i) q_clamp[i] = (i & 1) ? static_cast<int8_t>(100) : static_cast<int8_t>(-100);
+  uint8_t packed[kQ6BytesPerGroup];
+  int8_t q_out[kQ6Group];
+  pack_q6_g128(q_clamp, packed);
+  unpack_q6_g128(packed, q_out);
+  for (int i = 0; i < kQ6Group; ++i) CHECK_EQ(static_cast<int>(q_out[i]), (i & 1) ? 31 : -31);
+}
+
+TEST(dense_q6_quantize_absmax_minmse_and_edge_cases) {
+  const int n = 37, k = 1024;
+  for (bool heavy : {false, true}) {
+    const auto w = random_matrix(n, k, heavy ? 41 : 40, heavy);
+    auto qa = quantize_q6(w.data(), n, k, QuantMethod::kAbsMax, 2);
+    auto qm = quantize_q6(w.data(), n, k, QuantMethod::kMinMse, 2);
+    REQUIRE_OK(qa);
+    REQUIRE_OK(qm);
+    CHECK_EQ(qa->data.size(), static_cast<size_t>(n) * (k / 128) * 96);
+    CHECK_EQ(qa->scales.size(), static_cast<size_t>(n) * (k / 128));
+    const auto dqa = qa->dequantize();
+    int bad = 0;
+    for (int r = 0; r < n; ++r) {
+      for (int c = 0; c < k; ++c) {
+        const int qi = qa->q_at(r, c);
+        if (qi < -31 || qi > 31) ++bad;
+        if (dqa[static_cast<size_t>(r) * k + c] != qa->dequant(r, c)) ++bad;
+        const float s = qa->scale(r, c);
+        if (std::fabs(w[static_cast<size_t>(r) * k + c] - qa->dequant(r, c)) > 0.5f * s * (1.0f + 1e-4f)) ++bad;
+      }
+      for (int g = 0; g < qa->groups(); ++g) {
+        int qmax = 0;
+        for (int c = g * 128; c < (g + 1) * 128; ++c) qmax = std::max(qmax, std::abs(static_cast<int>(qa->q_at(r, c))));
+        CHECK_EQ(qmax, 31);
+      }
+    }
+    CHECK_EQ(bad, 0);
+
+    const QuantError ea = quant_error(w.data(), *qa);
+    const QuantError em = quant_error(w.data(), *qm);
+    CHECK_LE(em.rel_rms, ea.rel_rms * (1.0 + 1e-9));
+    CHECK_GT(em.rel_rms, 0.0);
+    if (!heavy) CHECK_LT(em.rel_rms, 0.04);
+  }
+
+  // Zero rows, tiny subnormal scale, non-finite rejection, and BF16 parity.
+  std::vector<float> z(2 * 128, 0.0f);
+  z[128 + 17] = 1e-39f;
+  auto qz = quantize_q6(z.data(), 2, 128, QuantMethod::kAbsMax, 1);
+  REQUIRE_OK(qz);
+  CHECK_EQ(qz->scales[0], 0.0f);
+  for (int i = 0; i < 128; ++i) {
+    CHECK_EQ(qz->dequant(0, i), 0.0f);
+    CHECK_EQ(static_cast<int>(qz->q_at(1, i)), i == 17 ? 31 : 0);
+  }
+
+  z[5] = NAN;
+  CHECK(!quantize_q6(z.data(), 2, 128, QuantMethod::kAbsMax, 1).is_ok());
+  z[5] = INFINITY;
+  CHECK(!quantize_q6(z.data(), 2, 128, QuantMethod::kMinMse, 1).is_ok());
+
+  auto wb_f = random_matrix(16, 256, 42, false);
+  std::vector<uint16_t> wb(wb_f.size());
+  for (size_t i = 0; i < wb_f.size(); ++i) {
+    wb[i] = float_to_bf16_bits(wb_f[i]);
+    wb_f[i] = bf16_bits_to_float(wb[i]);
+  }
+  auto qf = quantize_q6(wb_f.data(), 16, 256, QuantMethod::kMinMse, 1);
+  auto qb = quantize_q6_bf16(wb.data(), 16, 256, QuantMethod::kMinMse, 1);
+  REQUIRE_OK(qf);
+  REQUIRE_OK(qb);
+  CHECK(qf->data == qb->data);
+  CHECK(qf->scales == qb->scales);
+}

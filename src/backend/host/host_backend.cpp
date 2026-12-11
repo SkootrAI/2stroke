@@ -6,9 +6,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <map>
 #include <mutex>
 #include <thread>
+
+#include "core/log.h"
 
 namespace ts {
 namespace backend {
@@ -232,18 +235,44 @@ class HostStream final : public Stream {
     return error_;  // sticky, like a lost device
   }
   void run_worker() {
-    std::unique_lock<std::mutex> l(mu_);
-    for (;;) {
-      cv_.wait(l, [&] { return stop_ || !queue_.empty(); });
-      if (queue_.empty()) return;
-      Work w = std::move(queue_.front());
-      queue_.pop_front();
-      busy_ = true;
-      l.unlock();
-      execute(w);
-      w = nullptr;
-      l.lock();
+    try {
+      std::unique_lock<std::mutex> l(mu_);
+      for (;;) {
+        cv_.wait(l, [&] { return stop_ || !queue_.empty(); });
+        if (queue_.empty()) return;
+        Work w = std::move(queue_.front());
+        queue_.pop_front();
+        busy_ = true;
+        l.unlock();
+        try {
+          execute(w);
+        } catch (const std::exception& e) {
+          TS_LOG_ERROR("host_backend: uncaught exception in worker: %s", e.what());
+          std::lock_guard<std::mutex> el(mu_);
+          if (error_.is_ok()) error_ = internal_error("host worker exception: %s", e.what());
+        } catch (...) {
+          TS_LOG_ERROR("host_backend: unknown uncaught exception in worker");
+          std::lock_guard<std::mutex> el(mu_);
+          if (error_.is_ok()) error_ = internal_error("host worker unknown exception");
+        }
+        w = nullptr;
+        l.lock();
+        busy_ = false;
+        cv_.notify_all();
+      }
+    } catch (const std::exception& e) {
+      TS_LOG_ERROR("host_backend: fatal uncaught exception in worker loop: %s", e.what());
+      std::lock_guard<std::mutex> l(mu_);
+      if (error_.is_ok()) error_ = internal_error("host worker fatal exception: %s", e.what());
       busy_ = false;
+      queue_.clear();
+      cv_.notify_all();
+    } catch (...) {
+      TS_LOG_ERROR("host_backend: fatal unknown uncaught exception in worker loop");
+      std::lock_guard<std::mutex> l(mu_);
+      if (error_.is_ok()) error_ = internal_error("host worker fatal unknown exception");
+      busy_ = false;
+      queue_.clear();
       cv_.notify_all();
     }
   }

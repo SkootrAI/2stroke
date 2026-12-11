@@ -1,6 +1,9 @@
 #include "core/thread_pool.h"
 
 #include <atomic>
+#include <exception>
+
+#include "core/log.h"
 
 namespace ts {
 
@@ -29,22 +32,34 @@ void ThreadPool::enqueue(std::function<void()> task) {
 }
 
 void ThreadPool::worker_loop() {
-  for (;;) {
-    std::function<void()> task;
-    {
-      std::unique_lock<std::mutex> lock(mutex_);
-      work_cv_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
-      if (queue_.empty()) return;  // stopping and drained
-      task = std::move(queue_.front());
-      queue_.pop_front();
-      ++running_;
+  try {
+    for (;;) {
+      std::function<void()> task;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        work_cv_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
+        if (queue_.empty()) return;  // stopping and drained
+        task = std::move(queue_.front());
+        queue_.pop_front();
+        ++running_;
+      }
+      try {
+        task();
+      } catch (const std::exception& e) {
+        TS_LOG_ERROR("thread_pool: uncaught exception in worker task: %s", e.what());
+      } catch (...) {
+        TS_LOG_ERROR("thread_pool: unknown uncaught exception in worker task");
+      }
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        --running_;
+        if (running_ == 0 && queue_.empty()) idle_cv_.notify_all();
+      }
     }
-    task();
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      --running_;
-      if (running_ == 0 && queue_.empty()) idle_cv_.notify_all();
-    }
+  } catch (const std::exception& e) {
+    TS_LOG_ERROR("thread_pool: fatal uncaught exception in worker loop: %s", e.what());
+  } catch (...) {
+    TS_LOG_ERROR("thread_pool: fatal unknown uncaught exception in worker loop");
   }
 }
 
@@ -63,6 +78,7 @@ void ThreadPool::parallel_for(size_t begin, size_t end, const std::function<void
   std::atomic<size_t> done{0};
   std::mutex m;
   std::condition_variable cv;
+  std::exception_ptr first_exc;
 
   auto run_chunks = [&]() {
     for (;;) {
@@ -70,7 +86,12 @@ void ThreadPool::parallel_for(size_t begin, size_t end, const std::function<void
       if (c >= chunks) return;
       const size_t lo = begin + c * grain;
       const size_t hi = lo + grain < end ? lo + grain : end;
-      for (size_t i = lo; i < hi; ++i) fn(i);
+      try {
+        for (size_t i = lo; i < hi; ++i) fn(i);
+      } catch (...) {
+        std::lock_guard<std::mutex> lock(m);
+        if (!first_exc) first_exc = std::current_exception();
+      }
       if (done.fetch_add(1) + 1 == chunks) {
         std::lock_guard<std::mutex> lock(m);
         cv.notify_all();
@@ -91,6 +112,7 @@ void ThreadPool::parallel_for(size_t begin, size_t end, const std::function<void
   run_chunks();
   std::unique_lock<std::mutex> lock(m);
   cv.wait(lock, [&] { return done.load() == chunks && helpers_exited.load() == helpers; });
+  if (first_exc) std::rethrow_exception(first_exc);
 }
 
 }  // namespace ts

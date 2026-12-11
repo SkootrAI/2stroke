@@ -21,6 +21,7 @@
 #include "blocks/mlp.h"
 #include "blocks/norm.h"
 #include "blocks/nvfp4_format.h"
+#include "blocks/moe_ops.h"
 #include "blocks/qwen4_ops.h"
 #include "blocks/qwen_vision.h"
 #include "core/log.h"
@@ -605,8 +606,8 @@ struct Qwen4Layer {
 
   // Sparse MoE + Shared Expert
   blocks::MatrixDesc router;          // [num_experts, width]
-  blocks::Qwen4ExpertsDesc gate_up;   // [num_experts, 2*moe_ffn, width]
-  blocks::Qwen4ExpertsDesc down;      // [num_experts, width, moe_ffn]
+  blocks::MoeExpertsDesc gate_up;   // [num_experts, 2*moe_ffn, width]
+  blocks::MoeExpertsDesc down;      // [num_experts, width, moe_ffn]
   blocks::MatrixDesc shared_gate;     // [shared_ffn, width]
   blocks::MatrixDesc shared_up;       // [shared_ffn, width]
   blocks::MatrixDesc shared_down;     // [width, shared_ffn]
@@ -934,15 +935,15 @@ class Qwen4ImageBuilder {
     return Status::ok();
   }
 
-  Result<blocks::Qwen4ExpertsDesc> add_experts(const std::string& name, int E, int n, int k) {
+  Result<blocks::MoeExpertsDesc> add_experts(const std::string& name, int E, int n, int k) {
     const StTensor* w = tl_.find(name);
     if (!w || !w->data) return not_found("qwen4: missing expert tensor '%s'", name.c_str());
-    blocks::Qwen4ExpertsDesc d;
+    blocks::MoeExpertsDesc d;
     d.num_experts = E;
     d.n = n;
     d.k = k;
     if (w->dtype == StDType::kBF16 || w->dtype == StDType::kF32) {
-      d.format = blocks::Qwen4ExpertFormat::kBF16;
+      d.format = blocks::MoeExpertFormat::kBF16;
       d.data = reinterpret_cast<const void*>(add_raw(w, true));
       return d;
     }
@@ -950,7 +951,7 @@ class Qwen4ImageBuilder {
       const StTensor* sc = tl_.find(name + "_scale");
       const StTensor* gs = tl_.find(name + "_scale_2");
       if (!sc || !gs) return invalid_argument("qwen4: NVFP4 experts '%s' missing _scale/_scale_2", name.c_str());
-      d.format = blocks::Qwen4ExpertFormat::kNVFP4;
+      d.format = blocks::MoeExpertFormat::kNVFP4;
       d.data = reinterpret_cast<const void*>(add_raw(w, false));
       d.scales = reinterpret_cast<const void*>(add_raw(sc, false));
       d.global_scales = reinterpret_cast<const float*>(add_raw(gs, false));
@@ -960,7 +961,7 @@ class Qwen4ImageBuilder {
       const StTensor* sc = tl_.find(name + "_scale_inv");
       if (!sc) sc = tl_.find(name + "_scale");
       if (!sc) return invalid_argument("qwen4: FP8 experts '%s' missing _scale_inv", name.c_str());
-      d.format = blocks::Qwen4ExpertFormat::kFP8Block128;
+      d.format = blocks::MoeExpertFormat::kFP8Block128;
       d.data = reinterpret_cast<const void*>(add_raw(w, false));
       d.scales = reinterpret_cast<const void*>(add_raw(sc, false));
       return d;
@@ -1102,7 +1103,7 @@ void rebase_hc(const uint8_t* base, HcWeights& hc) {
   rebase_matrix(base, hc.down_inject);
 }
 
-void rebase_experts(const uint8_t* base, blocks::Qwen4ExpertsDesc& e) {
+void rebase_experts(const uint8_t* base, blocks::MoeExpertsDesc& e) {
   if (e.data) e.data = base + reinterpret_cast<uintptr_t>(e.data);
   if (e.scales) e.scales = base + reinterpret_cast<uintptr_t>(e.scales);
   if (e.global_scales) e.global_scales = reinterpret_cast<const float*>(base + reinterpret_cast<uintptr_t>(e.global_scales));
@@ -1329,8 +1330,8 @@ class Qwen4MoeForward final : public lm::ForwardModel {
       TS_ASSIGN_OR_RETURN(mtp_e_proj_, dev.alloc(R * ld_ * 2));
     }
     qsa_enabled_ = false;
-    const bool is_cuda_or_hip = (dev.info().arch.rfind("sm_", 0) == 0 || dev.info().arch.rfind("gfx", 0) == 0);
-    if (is_cuda_or_hip && resolve_qsa_enabled() && m_.num_qsa_layers > 0 && m_.attention.head_dim == 256 &&
+    is_hip_ = (dev.info().arch.rfind("gfx", 0) == 0);
+    if (resolve_qsa_enabled() && m_.num_qsa_layers > 0 && m_.attention.head_dim == 256 &&
         m_.attention.rope_dims == 64 && l.max_context > m_.indexer_budget) {
       qsa_max_blocks_ = (l.max_context + m_.indexer_compress_ratio - 1) / m_.indexer_compress_ratio;
       qsa_layer_k_elems_ =
@@ -1339,18 +1340,23 @@ class Qwen4MoeForward final : public lm::ForwardModel {
       const size_t qk_bytes = T * static_cast<size_t>(ld_qsa_qk_) * 2u;
       const size_t cache_bytes = static_cast<size_t>(m_.num_qsa_layers) * qsa_layer_k_elems_ * 2u;
       const size_t ring_bytes = static_cast<size_t>(m_.num_qsa_layers) * qsa_layer_ring_elems_ * sizeof(float);
+      const size_t tile_scratch_ints = ((T + 7u) / 8u) * 129u;
+      const size_t tile_scratch_bytes = tile_scratch_ints * sizeof(int32_t);
       auto r_qk = dev.alloc(qk_bytes);
       auto r_kc = dev.alloc(cache_bytes);
       auto r_kr = dev.alloc(ring_bytes);
-      if (r_qk.is_ok() && r_kc.is_ok() && r_kr.is_ok()) {
+      auto r_ts = dev.alloc(tile_scratch_bytes);
+      if (r_qk.is_ok() && r_kc.is_ok() && r_kr.is_ok() && r_ts.is_ok()) {
         qsa_qk_ = std::move(*r_qk);
         qsa_k_cache_ = std::move(*r_kc);
         qsa_k_ring_ = std::move(*r_kr);
+        qsa_tile_scratch_ = std::move(*r_ts);
+        qsa_tile_scratch_ints_ = static_cast<int>(tile_scratch_ints);
         qsa_valid_pos_.assign(static_cast<size_t>(l.max_seqs), 0);
         qsa_enabled_ = true;
         TS_LOG_INFO("qwen4: QSA block-%d sparse prefill indexer active (%d layers, budget=%d, max_blocks=%d, %.1f MiB)",
                     m_.indexer_compress_ratio, m_.num_qsa_layers, m_.indexer_budget, qsa_max_blocks_,
-                    static_cast<double>(qk_bytes + cache_bytes + ring_bytes) / (1024.0 * 1024.0));
+                    static_cast<double>(qk_bytes + cache_bytes + ring_bytes + tile_scratch_bytes) / (1024.0 * 1024.0));
       } else {
         TS_LOG_WARN("qwen4: QSA cache allocation skipped (%.1f MiB); falling back to dense prefill",
                     static_cast<double>(qk_bytes + cache_bytes + ring_bytes) / (1024.0 * 1024.0));
@@ -1454,7 +1460,7 @@ class Qwen4MoeForward final : public lm::ForwardModel {
     bool qsa_step_active = false;
     bool qsa_step_update = false;
     int qsa_step_valid_blocks = -1;
-    if (qsa_enabled_ && !a.step.decode && a.host_row_seq) {
+    if (qsa_enabled_ && !a.step.decode && !a.save_steps && a.host_row_seq) {
       if (a.step.rows == 1 && a.host_row_npast && a.host_row_ntok) {
         const int seq = a.host_row_seq[0];
         const int npast = a.host_row_npast[0];
@@ -1587,6 +1593,8 @@ class Qwen4MoeForward final : public lm::ForwardModel {
           at.qsa.budget = m_.indexer_budget;
           at.qsa.valid_blocks = qsa_step_valid_blocks;
           at.qsa.update_cache = qsa_step_update;
+          at.qsa.tile_scratch = qsa_tile_scratch_.as<int32_t>();
+          at.qsa.tile_scratch_ints = qsa_tile_scratch_ints_;
         }
         TS_RETURN_IF_ERROR(attention_->run(s, at).with_context("qwen4 attn"));
         // Sigmoid output gate (apply_silu_gate applies y *= sigmoid(gate)).
@@ -1627,12 +1635,12 @@ class Qwen4MoeForward final : public lm::ForwardModel {
       }
 
       // Sparse MoE top-k + gate_up_silu + down_combine.
-      TS_RETURN_IF_ERROR(blocks::qwen4_moe_topk(s, router_logits_.as<uint16_t>(), ld_router_, topk_ids_.as<int32_t>(),
+      TS_RETURN_IF_ERROR(blocks::moe_topk(s, router_logits_.as<uint16_t>(), ld_router_, topk_ids_.as<int32_t>(),
                                                 topk_weights_.as<float>(), T, m_.num_experts, m_.top_k,
                                                 m_.norm_topk_prob));
-      TS_RETURN_IF_ERROR(blocks::qwen4_moe_gate_up_silu(s, h_.as<uint16_t>(), ld_, ly.gate_up, topk_ids_.as<int32_t>(),
+      TS_RETURN_IF_ERROR(blocks::moe_gate_up_silu(s, h_.as<uint16_t>(), ld_, ly.gate_up, topk_ids_.as<int32_t>(),
                                                         moe_act_.as<uint16_t>(), T, m_.top_k, &moe_scratch_));
-      TS_RETURN_IF_ERROR(blocks::qwen4_moe_down_combine(
+      TS_RETURN_IF_ERROR(blocks::moe_down_combine(
           s, moe_act_.as<uint16_t>(), ly.down, topk_ids_.as<int32_t>(), topk_weights_.as<float>(),
           shared_out_.as<uint16_t>(), ld_, sgate_ptr, sgate_ld, sub_out_.as<uint16_t>(), ld_, T, m_.top_k,
           &moe_scratch_));
@@ -1645,6 +1653,10 @@ class Qwen4MoeForward final : public lm::ForwardModel {
         next_norm = m_.final_mixer.hc_norm;
       }
       TS_RETURN_IF_ERROR(run_hc_inject(next_norm));
+      // Bound in-flight HSA AQL queue depth during long HIP prefills to avoid silent queue stalls on USB4/RDNA4.
+      if (is_hip_ && !a.step.decode && !a.save_steps && ((l + 1) % 4 == 0)) {
+        TS_RETURN_IF_ERROR(s.synchronize());
+      }
     }
 
     // 3. Final hyper_connection_mixer -> lm_head.
@@ -1991,12 +2003,12 @@ class Qwen4MoeForward final : public lm::ForwardModel {
                                    ld_sgate_, B));
       TS_RETURN_IF_ERROR(run_lin_n(ly.router, h_.as<uint16_t>(), ld_, router_logits_.data(), DType::kBF16, ld_router_, B));
     }
-    TS_RETURN_IF_ERROR(blocks::qwen4_moe_topk(s, router_logits_.as<uint16_t>(), ld_router_, topk_ids_.as<int32_t>(),
+    TS_RETURN_IF_ERROR(blocks::moe_topk(s, router_logits_.as<uint16_t>(), ld_router_, topk_ids_.as<int32_t>(),
                                               topk_weights_.as<float>(), B, m_.num_experts, m_.top_k,
                                               m_.norm_topk_prob));
-    TS_RETURN_IF_ERROR(blocks::qwen4_moe_gate_up_silu(s, h_.as<uint16_t>(), ld_, ly.gate_up, topk_ids_.as<int32_t>(),
+    TS_RETURN_IF_ERROR(blocks::moe_gate_up_silu(s, h_.as<uint16_t>(), ld_, ly.gate_up, topk_ids_.as<int32_t>(),
                                                       moe_act_.as<uint16_t>(), B, m_.top_k, &moe_scratch_));
-    TS_RETURN_IF_ERROR(blocks::qwen4_moe_down_combine(
+    TS_RETURN_IF_ERROR(blocks::moe_down_combine(
         s, moe_act_.as<uint16_t>(), ly.down, topk_ids_.as<int32_t>(), topk_weights_.as<float>(),
         shared_out_.as<uint16_t>(), ld_, sgate_ptr, sgate_ld, sub_out_.as<uint16_t>(), ld_, B, m_.top_k,
         &moe_scratch_));
@@ -2055,14 +2067,16 @@ class Qwen4MoeForward final : public lm::ForwardModel {
   int ld_router_ = 0, ld_shared_ffn_ = 0, ld_sgate_ = 0, ld_logits_ = 0, draft_head_rows_ = 0;
   backend::Buffer x_, hyper_, hc_norm_, hc_down_, hc_up_, hc_inj_, h_, sub_out_;
   backend::Buffer qkv_, att_, gdn_qkv_, gdn_z_, gdn_a_, gdn_b_;
-  backend::Buffer qsa_qk_, qsa_k_cache_, qsa_k_ring_;
+  backend::Buffer qsa_qk_, qsa_k_cache_, qsa_k_ring_, qsa_tile_scratch_;
   bool qsa_enabled_ = false;
+  bool is_hip_ = false;
   int qsa_max_blocks_ = 0;
+  int qsa_tile_scratch_ints_ = 0;
   size_t qsa_layer_k_elems_ = 0, qsa_layer_ring_elems_ = 0;
   std::vector<int> qsa_valid_pos_;
   backend::Buffer router_logits_, topk_ids_, topk_weights_, moe_act_, shared_mlp_, shared_out_, shared_gate_, head_h_;
   backend::Buffer moe_expert_offsets_, moe_expert_tks_, moe_down_accum_;
-  blocks::Qwen4MoeScratch moe_scratch_;
+  blocks::MoeScratch moe_scratch_;
   backend::Buffer ple_emb_, ple_key_, ple_qnorm_, ple_gv_, ple_gv_norm_, host_ple_emb_[2], dev_ple_row_ids_;
   backend::Buffer host_ple_ctx_, dev_ple_ctx_, dev_ple_meta_;
   bool zero_copy_ple_ = false;

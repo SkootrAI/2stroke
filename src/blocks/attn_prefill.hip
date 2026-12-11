@@ -15,6 +15,7 @@
 #include "blocks/attn_prefill.h"
 #include "blocks/wmma_f16.h"
 #include "core/device_error.h"
+#include "core/log.h"
 #include <atomic>
 #include <mutex>
 #if defined(TS_ATTN_KV)
@@ -70,6 +71,8 @@ struct Params {
   float* qsa_k_ring;
   int qsa_qk_ld, qsa_max_blocks, qsa_n_heads, qsa_head_dim, qsa_compress, qsa_budget, qsa_valid_blocks;
   bool qsa_update_cache;
+  int32_t* qsa_tile_scratch;
+  int qsa_tile_scratch_ints;
   int32_t* sparse_tiles;
   int32_t* sparse_counts;
   int sparse_max_tiles;
@@ -1713,7 +1716,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) qsa_select_tiles_kernel(Params p) {
   if (tid == 0) p.sparse_counts[tile] = kSel;
 }
 
-inline int32_t* qsa_acquire_tile_scratch(int need_ints) {
+inline int32_t* qsa_acquire_tile_scratch(backend::Stream& stream, int need_ints) {
   static constexpr int kMaxScratchInts = 1024 * 1024;  // 4 MiB (up to 8192 Q-tiles x 128 K-tiles)
   if (need_ints > kMaxScratchInts) return nullptr;
   static std::mutex mu;
@@ -1732,16 +1735,37 @@ inline int32_t* qsa_acquire_tile_scratch(int need_ints) {
     void* ptr = nullptr;
     const size_t bytes = static_cast<size_t>(kMaxScratchInts) * sizeof(int32_t);
 #if defined(TS_DEVICE_CUDA)
+    (void)stream;
     cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-    (void)cudaThreadExchangeStreamCaptureMode(&mode);
-    if (cudaMalloc(&ptr, bytes) == cudaSuccess) cur = static_cast<int32_t*>(ptr);
-    (void)cudaThreadExchangeStreamCaptureMode(&mode);
+    const cudaError_t ex_err = cudaThreadExchangeStreamCaptureMode(&mode);
+    if (ex_err != cudaSuccess) {
+      TS_LOG_WARN("qsa_acquire_tile_scratch: cudaThreadExchangeStreamCaptureMode enter failed: %s",
+                  cudaGetErrorString(ex_err));
+    }
+    const cudaError_t alloc_err = cudaMalloc(&ptr, bytes);
+    if (alloc_err == cudaSuccess) {
+      cur = static_cast<int32_t*>(ptr);
+    } else {
+      TS_LOG_WARN("qsa_acquire_tile_scratch: cudaMalloc(%zu) failed: %s", bytes, cudaGetErrorString(alloc_err));
+    }
+    if (ex_err == cudaSuccess) {
+      const cudaError_t res_err = cudaThreadExchangeStreamCaptureMode(&mode);
+      if (res_err != cudaSuccess) {
+        TS_LOG_WARN("qsa_acquire_tile_scratch: cudaThreadExchangeStreamCaptureMode restore failed: %s",
+                    cudaGetErrorString(res_err));
+      }
+    }
 #else
+    (void)stream.synchronize();
     if (hipMalloc(&ptr, bytes) == hipSuccess) cur = static_cast<int32_t*>(ptr);
 #endif
     if (cur) scratch[dev].store(cur, std::memory_order_release);
   }
   return cur;
+}
+inline int32_t* qsa_resolve_tile_scratch(backend::Stream& stream, const Params& p, int need_ints) {
+  if (p.qsa_tile_scratch && need_ints <= p.qsa_tile_scratch_ints) return p.qsa_tile_scratch;
+  return qsa_acquire_tile_scratch(stream, need_ints);
 }
 #endif  // !TS_PREFILL_FIXED_NS
 
@@ -1769,9 +1793,16 @@ Status launch_attend(backend::Stream& stream, const Params& p, unsigned tiles) {
         cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(static_cast<cudaStream_t>(stream.native_handle()), &cap) == cudaSuccess &&
             cap == cudaStreamCaptureStatusNone) {
-          (void)cudaFuncSetAttribute(attend_kernel<S, Codec, 6>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                     static_cast<int>(kQDyn6));
-          ok6 = 1;
+          const cudaError_t err = cudaFuncSetAttribute(attend_kernel<S, Codec, 6>,
+                                                       cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                       static_cast<int>(kQDyn6));
+          if (err == cudaSuccess) {
+            ok6 = 1;
+          } else {
+            TS_LOG_WARN("attn_prefill: cudaFuncSetAttribute(attend_kernel<6>, %zu) failed: %s",
+                        kQDyn6, cudaGetErrorString(err));
+            ok6 = 0;
+          }
         }
       }
       if (ok6 > 0) {
@@ -1793,8 +1824,13 @@ Status launch_attend(backend::Stream& stream, const Params& p, unsigned tiles) {
       cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
       if (cudaStreamIsCapturing(static_cast<cudaStream_t>(stream.native_handle()), &cap) == cudaSuccess &&
           cap == cudaStreamCaptureStatusNone) {
-        (void)cudaFuncSetAttribute(attend_kernel<S, Codec, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                   static_cast<int>(dyn_smem));
+        const cudaError_t err = cudaFuncSetAttribute(attend_kernel<S, Codec, 1>,
+                                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                     static_cast<int>(dyn_smem));
+        if (err != cudaSuccess) {
+          return device_error("attn_prefill: cudaFuncSetAttribute(attend_kernel<1>, %zu) failed: %s",
+                              dyn_smem, cudaGetErrorString(err));
+        }
         ok1 = 1;
       }
     }
@@ -1826,9 +1862,16 @@ Status launch(backend::Stream& stream, const Params& p) {
         cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(static_cast<cudaStream_t>(stream.native_handle()), &cap) == cudaSuccess &&
             cap == cudaStreamCaptureStatusNone) {
-          (void)cudaFuncSetAttribute(attend_fa2_d256_kernel<S, TS_ATTN_KV>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                     static_cast<int>(kFa2Smem));
-          ok_fa2 = 1;
+          const cudaError_t err = cudaFuncSetAttribute(attend_fa2_d256_kernel<S, TS_ATTN_KV>,
+                                                       cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                       static_cast<int>(kFa2Smem));
+          if (err == cudaSuccess) {
+            ok_fa2 = 1;
+          } else {
+            TS_LOG_WARN("attn_prefill: cudaFuncSetAttribute(attend_fa2_d256_kernel, %zu) failed: %s",
+                        kFa2Smem, cudaGetErrorString(err));
+            ok_fa2 = 0;
+          }
         }
       }
       if (ok_fa2 > 0) {
@@ -1839,7 +1882,7 @@ Status launch(backend::Stream& stream, const Params& p) {
             p.qsa_n_heads == 4) {
           constexpr int kSel = 64;
           const int need = static_cast<int>(tiles128) * (kSel + 1);
-          if (int32_t* sc = qsa_acquire_tile_scratch(need)) {
+          if (int32_t* sc = qsa_resolve_tile_scratch(stream, p, need)) {
             p_fa2.sparse_tiles = sc;
             p_fa2.sparse_counts = sc + static_cast<size_t>(tiles128) * kSel;
             p_fa2.sparse_max_tiles = kSel;
@@ -1862,7 +1905,7 @@ Status launch(backend::Stream& stream, const Params& p) {
           p.qsa_n_heads == 4) {
         constexpr int kSel = 128;
         const int need = static_cast<int>(tiles16) * (kSel + 1);
-        if (int32_t* sc = qsa_acquire_tile_scratch(need)) {
+        if (int32_t* sc = qsa_resolve_tile_scratch(stream, p, need)) {
           p_fa2.sparse_tiles = sc;
           p_fa2.sparse_counts = sc + static_cast<size_t>(tiles16) * kSel;
           p_fa2.sparse_max_tiles = kSel;
@@ -1894,7 +1937,7 @@ Status launch(backend::Stream& stream, const Params& p) {
           p.qsa_n_heads == 4) {
         constexpr int kSel = 128;
         const int need = static_cast<int>(tiles16) * (kSel + 1);
-        if (int32_t* sc = qsa_acquire_tile_scratch(need)) {
+        if (int32_t* sc = qsa_resolve_tile_scratch(stream, p, need)) {
           p_fa2.sparse_tiles = sc;
           p_fa2.sparse_counts = sc + static_cast<size_t>(tiles16) * kSel;
           p_fa2.sparse_max_tiles = kSel;
@@ -1995,7 +2038,7 @@ Status attn_prefill(backend::Stream& stream, const AttnShape& shape, const AttnO
   p.v_fp16 = nullptr;
   if (p.tokens >= 64 && d <= 256) {
     static std::mutex kv_mu;
-    static uint16_t* kv_scratch[16] = {};
+    static std::atomic<uint16_t*> kv_scratch[16];
     static constexpr size_t kKvScratchBytes = 128u * 1024u * 1024u;
     const size_t one_bytes = static_cast<size_t>(p.tokens) * static_cast<size_t>(p.G) * static_cast<size_t>(d) * 2u;
     if (one_bytes * 2u <= kKvScratchBytes) {
@@ -2006,23 +2049,42 @@ Status attn_prefill(backend::Stream& stream, const AttnShape& shape, const AttnO
       const bool dev_ok = (hipGetDevice(&dev) == hipSuccess);
 #endif
       if (dev_ok && dev >= 0 && dev < 16) {
-        if (!kv_scratch[dev]) {
+        uint16_t* cur = kv_scratch[dev].load(std::memory_order_acquire);
+        if (!cur) {
           std::lock_guard<std::mutex> lock(kv_mu);
-          if (!kv_scratch[dev]) {
+          cur = kv_scratch[dev].load(std::memory_order_relaxed);
+          if (!cur) {
             void* ptr = nullptr;
 #if defined(TS_DEVICE_CUDA)
             cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-            (void)cudaThreadExchangeStreamCaptureMode(&mode);
-            if (cudaMalloc(&ptr, kKvScratchBytes) == cudaSuccess) kv_scratch[dev] = static_cast<uint16_t*>(ptr);
-            (void)cudaThreadExchangeStreamCaptureMode(&mode);
+            const cudaError_t ex_err = cudaThreadExchangeStreamCaptureMode(&mode);
+            if (ex_err != cudaSuccess) {
+              TS_LOG_WARN("attn_prefill: cudaThreadExchangeStreamCaptureMode enter failed: %s",
+                          cudaGetErrorString(ex_err));
+            }
+            const cudaError_t alloc_err = cudaMalloc(&ptr, kKvScratchBytes);
+            if (alloc_err == cudaSuccess) {
+              cur = static_cast<uint16_t*>(ptr);
+            } else {
+              TS_LOG_WARN("attn_prefill: cudaMalloc(%zu) failed: %s", kKvScratchBytes, cudaGetErrorString(alloc_err));
+            }
+            if (ex_err == cudaSuccess) {
+              const cudaError_t res_err = cudaThreadExchangeStreamCaptureMode(&mode);
+              if (res_err != cudaSuccess) {
+                TS_LOG_WARN("attn_prefill: cudaThreadExchangeStreamCaptureMode restore failed: %s",
+                            cudaGetErrorString(res_err));
+              }
+            }
 #else
-            if (hipMalloc(&ptr, kKvScratchBytes) == hipSuccess) kv_scratch[dev] = static_cast<uint16_t*>(ptr);
+            (void)stream.synchronize();
+            if (hipMalloc(&ptr, kKvScratchBytes) == hipSuccess) cur = static_cast<uint16_t*>(ptr);
 #endif
+            if (cur) kv_scratch[dev].store(cur, std::memory_order_release);
           }
         }
-        if (kv_scratch[dev]) {
-          p.k_fp16 = kv_scratch[dev];
-          p.v_fp16 = kv_scratch[dev] + (one_bytes / 2u);
+        if (cur) {
+          p.k_fp16 = cur;
+          p.v_fp16 = cur + (one_bytes / 2u);
         }
       }
     }
@@ -2043,6 +2105,8 @@ Status attn_prefill(backend::Stream& stream, const AttnShape& shape, const AttnO
   p.qsa_budget = a.qsa.budget;
   p.qsa_valid_blocks = a.qsa.valid_blocks;
   p.qsa_update_cache = a.qsa.update_cache;
+  p.qsa_tile_scratch = a.qsa.tile_scratch;
+  p.qsa_tile_scratch_ints = a.qsa.tile_scratch_ints;
 #if defined(TS_PREFILL_FIXED_NS)
   return prefill_detail::launch<prefill_detail::Shape<TS_PREFILL_FIXED_HQ / TS_PREFILL_FIXED_HKV, TS_PREFILL_FIXED_D>>(stream, p);
 #else

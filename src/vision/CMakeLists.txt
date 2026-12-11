@@ -86,6 +86,12 @@ endif()
 
 # libFuzzer target for the decoders (-DTWOSTROKE_FUZZ=ON, clang; use with ASan/UBSan). decode.cpp is
 # compiled into the target so it gets coverage instrumentation.
+add_executable(twostroke_fuzz_image_replay ${PROJECT_SOURCE_DIR}/fuzz/fuzz_image.cpp ${PROJECT_SOURCE_DIR}/fuzz/replay_main.cpp)
+target_link_libraries(twostroke_fuzz_image_replay PRIVATE twostroke_vision_image)
+add_dependencies(tests twostroke_fuzz_image_replay)
+add_test(NAME fuzz_image_replay COMMAND twostroke_fuzz_image_replay 2000 1 ${PROJECT_SOURCE_DIR}/fuzz/corpus/image)
+set_tests_properties(fuzz_image_replay PROPERTIES LABELS host)
+
 if(TWOSTROKE_FUZZ)
   add_executable(fuzz_image ${PROJECT_SOURCE_DIR}/fuzz/fuzz_image.cpp decode.cpp)
   target_link_libraries(fuzz_image PRIVATE twostroke_core)

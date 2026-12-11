@@ -159,7 +159,8 @@ struct Scheduler::Impl {
     bool spec = false;    // may take speculative rounds (spec_eligible)
     int spec_rounds = 0;
     int spec_accepted = 0;
-    int adapt_k_counts[4] = {0, 0, 0, 0};  // K=0,1,2,3 counts when spec_auto is active
+    static constexpr int kAdaptMaxK = 6;
+    int adapt_k_counts[kAdaptMaxK + 1] = {};  // K=0..6 counts when spec_auto is active
     int adapt_lookup_bursts = 0;           // rounds where prompt-lookup committed > k+1 tokens
     bool cacheable = false;  // may leave / reuse an idle sequence (prefix cache on, and a tenant or single-tenant)
     PrefixKey key;           // its cache scope (filled when cacheable)
@@ -195,26 +196,31 @@ struct Scheduler::Impl {
   std::unordered_set<RequestId> live;      // accepted and not terminated (guarded by mu)
   std::vector<RequestId> cancels;          // guarded by mu
   bool stopping = false;
+  bool faulted = false;
+  std::string fault_message;
   RequestId next_id = 1;
   std::atomic<uint64_t> seed_counter{0};
 
   struct AdaptSpec {
-    static constexpr int kMaxK = 3;
+    static constexpr int kMaxK = Req::kAdaptMaxK;
     static constexpr int kExploreEvery = 20;
     static constexpr double kAlphaP = 0.15;
     static constexpr double kAlphaL = 0.20;
     static constexpr double kPlainFallbackP1 = 0.25;
+    static constexpr double kInitQ[kMaxK] = {0.70, 0.55, 0.45, 0.40, 0.35, 0.30};
 
     RequestId last_req = 0;
     int max_k = 0;
     int req_steps = 0;
     int explore_cursor = 0;
+    int probe_interval = kExploreEvery;
+    int next_probe_step = kExploreEvery;
     // Conditional acceptance probabilities q[j] = P(pos j accepted | pos 0..j-1 accepted).
-    double q[kMaxK] = {0.70, 0.55, 0.45};
-    int q_obs[kMaxK] = {0, 0, 0};
-    // Wall-clock round latency EMA L[k] in ms for k in {0, 1, 2, 3}.
-    double lat_ms[kMaxK + 1] = {0.0, 0.0, 0.0, 0.0};
-    int lat_obs[kMaxK + 1] = {0, 0, 0, 0};
+    double q[kMaxK] = {0.70, 0.55, 0.45, 0.40, 0.35, 0.30};
+    int q_obs[kMaxK] = {};
+    // Wall-clock round latency EMA L[k] in ms for k in {0..kMaxK}.
+    double lat_ms[kMaxK + 1] = {};
+    int lat_obs[kMaxK + 1] = {};
 
     void init(int runner_max_draft) { max_k = std::min(kMaxK, std::max(0, runner_max_draft)); }
 
@@ -222,10 +228,12 @@ struct Scheduler::Impl {
       if (id == last_req) return;
       last_req = id;
       req_steps = 0;
-      q[0] = 0.70;
-      q[1] = 0.55;
-      q[2] = 0.45;
-      q_obs[0] = q_obs[1] = q_obs[2] = 0;
+      probe_interval = kExploreEvery;
+      next_probe_step = kExploreEvery;
+      for (int j = 0; j < kMaxK; ++j) {
+        q[j] = kInitQ[j];
+        q_obs[j] = 0;
+      }
     }
 
     double expected_tokens(int k) const {
@@ -246,12 +254,14 @@ struct Scheduler::Impl {
     }
 
     int best_k(int hi) const {
-      int best = 1;
-      double best_rate = -1.0;
+      const double l0 = est_latency(0);
+      const double k0_rate = l0 > 0.0 ? expected_tokens(0) / l0 : 0.0;
+      int best = 0;
+      double best_rate = k0_rate;
       for (int k = 1; k <= hi; ++k) {
         const double l = est_latency(k);
         const double rate = l > 0.0 ? expected_tokens(k) / l : 0.0;
-        if (rate > best_rate) {
+        if (rate > k0_rate * 1.02 && rate > best_rate) {
           best_rate = rate;
           best = k;
         }
@@ -263,17 +273,32 @@ struct Scheduler::Impl {
       const int hi = std::min(max_k, k_cap);
       if (hi < 1) return 0;
       ++req_steps;
-      // Warmup: gather 2 samples per K in 1..hi so L(K) reflects this hardware.
-      for (int k = 1; k <= hi; ++k) {
-        if (lat_obs[k] < 2) return k;
+      // Warmup: gather 2 samples for K=0 (plain decode) and K=1 first.
+      if (lat_obs[0] < 2) return 0;
+      if (lat_obs[1] < 2) return 1;
+      // Warmup K=2..hi with 1 sample each, unless K=1 is already clearly losing to K=0.
+      const double l0 = est_latency(0);
+      const double l1 = est_latency(1);
+      const bool k1_losing = l0 > 0.0 && l1 > 0.0 && (expected_tokens(1) / l1) < (1.0 / l0) * 0.92;
+      if (!k1_losing) {
+        for (int k = 2; k <= hi; ++k) {
+          if (lat_obs[k] < 1) return k;
+        }
       }
-      // Periodic exploration every kExploreEvery steps so transitions (prose <-> code) adapt quickly.
-      if (req_steps % kExploreEvery == 0) {
-        if (q_obs[0] >= 6 && q[0] < kPlainFallbackP1) return 1;
+      // Periodic exploration with exponential backoff when K=0 wins.
+      if (req_steps >= next_probe_step) {
         const int best = best_k(hi);
-        int probe = 1 + (explore_cursor++ % hi);
-        if (probe == best && hi >= 2) probe = (best < hi) ? best + 1 : best - 1;
-        return probe;
+        if (best == 0 || (q_obs[0] >= 6 && q[0] < kPlainFallbackP1)) {
+          next_probe_step = req_steps + probe_interval;
+          probe_interval = std::min(probe_interval * 2, 160);
+          return 1;
+        }
+        probe_interval = kExploreEvery;
+        next_probe_step = req_steps + kExploreEvery;
+        if (hi == 1) return 1;
+        if (best == 1) return 2;
+        if (best == hi) return hi - 1;
+        return (explore_cursor++ & 1) ? (best + 1) : (best - 1);
       }
       // Collapse guard: if p_1 drops below 0.25, fall back to plain decode (K=0).
       if (q_obs[0] >= 6 && q[0] < kPlainFallbackP1) return 0;
@@ -305,11 +330,12 @@ struct Scheduler::Impl {
       const int accepted = std::max(0, committed - 1);
       const int lim = std::min(k, kMaxK);
       for (int j = 0; j < lim; ++j) {
+        const double alpha = std::max(kAlphaP, 1.0 / static_cast<double>(q_obs[j] + 2));
         if (j < accepted) {
-          q[j] = (1.0 - kAlphaP) * q[j] + kAlphaP * 1.0;
+          q[j] = (1.0 - alpha) * q[j] + alpha * 1.0;
           ++q_obs[j];
         } else {
-          q[j] = (1.0 - kAlphaP) * q[j] + kAlphaP * 0.0;
+          q[j] = (1.0 - alpha) * q[j] + alpha * 0.0;
           ++q_obs[j];
           break;
         }
@@ -346,7 +372,7 @@ struct Scheduler::Impl {
     opt.spec_batch_tokens =
         opt.spec_batch_tokens >= 0 ? std::min(opt.spec_batch_tokens, runner->max_draft()) : opt.spec_tokens;
     opt.spec_max_batch = std::max(1, opt.spec_max_batch);
-    adapt.init(runner->max_draft());
+    adapt.init(std::min(runner->max_draft(), opt.spec_auto_max_k));
     prompt_lookup_active = opt.spec_prompt_lookup;
     if (const int pl_env = static_cast<int>(env_int("TS_PROMPT_LOOKUP", -1)); pl_env >= 0) {
       prompt_lookup_active = (pl_env != 0);
@@ -431,6 +457,7 @@ struct Scheduler::Impl {
     {
       std::lock_guard<std::mutex> lock(mu);
       if (stopping) return unavailable("engine is shutting down");
+      if (faulted) return internal_error("scheduler faulted: %s", fault_message.c_str());
       if (static_cast<int>(queue.size()) >= opt.max_queued)
         return resource_exhausted("request queue is full (%d waiting)", opt.max_queued);
       req->id = next_id++;
@@ -559,14 +586,16 @@ struct Scheduler::Impl {
                  static_cast<unsigned long long>(q.id), q.r.tag.c_str(), engine::finish_reason_name(reason),
                  e.usage.prompt_tokens, e.usage.cached_prompt_tokens, e.usage.completion_tokens,
                  e.usage.time_to_first_token_ms, e.usage.decode_tokens_per_s, q.spec_rounds, q.spec_accepted);
-    if (opt.spec_auto &&
-        (q.adapt_k_counts[0] + q.adapt_k_counts[1] + q.adapt_k_counts[2] + q.adapt_k_counts[3] > 0)) {
-      TS_LOG_REQUEST("scheduler: request %llu spec_auto: K0=%d K1=%d K2=%d K3=%d lookup_bursts=%d "
-                     "q=[%.2f,%.2f,%.2f] L_ms=[%.1f,%.1f,%.1f,%.1f]",
+    int adapt_sum = 0;
+    for (int k = 0; k <= Req::kAdaptMaxK; ++k) adapt_sum += q.adapt_k_counts[k];
+    if (opt.spec_auto && adapt_sum > 0) {
+      TS_LOG_REQUEST("scheduler: request %llu spec_auto: K0=%d K1=%d K2=%d K3=%d K4=%d K5=%d K6=%d lookup_bursts=%d "
+                     "q=[%.2f,%.2f,%.2f,%.2f,%.2f,%.2f] L_ms=[%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f]",
                      static_cast<unsigned long long>(q.id), q.adapt_k_counts[0], q.adapt_k_counts[1],
-                     q.adapt_k_counts[2], q.adapt_k_counts[3], q.adapt_lookup_bursts, adapt.q[0], adapt.q[1],
-                     adapt.q[2], adapt.est_latency(0), adapt.est_latency(1), adapt.est_latency(2),
-                     adapt.est_latency(3));
+                     q.adapt_k_counts[2], q.adapt_k_counts[3], q.adapt_k_counts[4], q.adapt_k_counts[5],
+                     q.adapt_k_counts[6], q.adapt_lookup_bursts, adapt.q[0], adapt.q[1], adapt.q[2], adapt.q[3],
+                     adapt.q[4], adapt.q[5], adapt.est_latency(0), adapt.est_latency(1), adapt.est_latency(2),
+                     adapt.est_latency(3), adapt.est_latency(4), adapt.est_latency(5), adapt.est_latency(6));
     }
     {
       std::lock_guard<std::mutex> lock(stats_mu);
@@ -929,7 +958,7 @@ struct Scheduler::Impl {
     const bool allow_lookup = prompt_lookup_active && rows.size() == 1;
     const int base_k = rows.size() > 1
                            ? (opt.spec_batch_tokens >= 0 ? opt.spec_batch_tokens : opt.spec_tokens)
-                           : (single_adapt ? std::min(AdaptSpec::kMaxK, runner->max_draft()) : opt.spec_tokens);
+                           : (single_adapt ? std::min(adapt.max_k, runner->max_draft()) : opt.spec_tokens);
     if (base_k <= 0) return false;
     int k = base_k;
     std::vector<TokenId> stops;
@@ -1084,46 +1113,107 @@ struct Scheduler::Impl {
     st.prefix_cache_truncations = truncations;
   }
 
+  void fail_safely(Req& q, const Status& status) {
+    try {
+      fail(q, status);
+    } catch (const std::exception& e) {
+      TS_LOG_ERROR("scheduler: exception while failing request %llu: %s",
+                   static_cast<unsigned long long>(q.id), e.what());
+    } catch (...) {
+      TS_LOG_ERROR("scheduler: unknown exception while failing request %llu",
+                   static_cast<unsigned long long>(q.id));
+    }
+  }
+
   void loop() {
-    for (;;) {
-      std::unordered_set<RequestId> cancelled;
-      bool stop = false;
+    auto handle_fatal = [&](const char* msg) {
+      TS_LOG_ERROR("scheduler: fatal uncaught exception in loop thread: %s", msg);
+      std::deque<std::shared_ptr<Req>> left;
       {
-        std::unique_lock<std::mutex> lock(mu);
-        auto work = [&] { return stopping || !cancels.empty() || !queue.empty() || !running.empty(); };
-        if (opt.prefix_cache_ttl_s > 0 && !idle.empty()) {
-          cv.wait_until(lock, expiry(idle.front()), work);
-        } else {
-          cv.wait(lock, work);
+        std::lock_guard<std::mutex> lock(mu);
+        faulted = true;
+        try {
+          fault_message = msg;
+        } catch (...) {
         }
-        stop = stopping;
-        cancelled.insert(cancels.begin(), cancels.end());
-        cancels.clear();
+        left.swap(queue);
       }
-      if (stop) break;
-      if (!cancelled.empty()) take_cancelled(cancelled);
-      reap();
-      expire_idle();
-      admit();
-      bool any_decoding = false;
-      for (auto& q : running) any_decoding = any_decoding || (!q->done && q->decoding);
-      prefill_step(any_decoding);
-      reap();
-      decode_step();
-      reap();
+      const Status err = internal_error("scheduler fatal exception: %s", msg);
+      for (auto& q : running) {
+        if (!q->done) fail_safely(*q, err);
+      }
+      running.clear();
+      for (auto& q : left) {
+        if (!q->done) fail_safely(*q, err);
+      }
+      try {
+        while (!idle.empty()) evict_lru();
+        publish_stats();
+      } catch (...) {
+      }
+    };
+
+    try {
+      for (;;) {
+        std::unordered_set<RequestId> cancelled;
+        bool stop = false;
+        {
+          std::unique_lock<std::mutex> lock(mu);
+          auto work = [&] { return stopping || !cancels.empty() || !queue.empty() || !running.empty(); };
+          if (opt.prefix_cache_ttl_s > 0 && !idle.empty()) {
+            cv.wait_until(lock, expiry(idle.front()), work);
+          } else {
+            cv.wait(lock, work);
+          }
+          stop = stopping;
+          cancelled.insert(cancels.begin(), cancels.end());
+          cancels.clear();
+        }
+        if (stop) break;
+        try {
+          if (!cancelled.empty()) take_cancelled(cancelled);
+          reap();
+          expire_idle();
+          admit();
+          bool any_decoding = false;
+          for (auto& q : running) any_decoding = any_decoding || (!q->done && q->decoding);
+          prefill_step(any_decoding);
+          reap();
+          decode_step();
+          reap();
+          publish_stats();
+        } catch (const std::exception& e) {
+          TS_LOG_ERROR("scheduler: uncaught exception in loop: %s", e.what());
+          const Status err = internal_error("scheduler exception: %s", e.what());
+          for (auto& q : running) {
+            if (!q->done) fail_safely(*q, err);
+          }
+          reap();
+        } catch (...) {
+          TS_LOG_ERROR("scheduler: unknown uncaught exception in loop");
+          const Status err = internal_error("scheduler unknown exception");
+          for (auto& q : running) {
+            if (!q->done) fail_safely(*q, err);
+          }
+          reap();
+        }
+      }
+      // Shutdown: every request still alive ends with kCancelled.
+      for (auto& q : running) finish(*q, FinishReason::kCancelled, -1);
+      running.clear();
+      std::deque<std::shared_ptr<Req>> left;
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        left.swap(queue);
+      }
+      for (auto& q : left) finish(*q, FinishReason::kCancelled, -1);
+      while (!idle.empty()) evict_lru();
       publish_stats();
+    } catch (const std::exception& e) {
+      handle_fatal(e.what());
+    } catch (...) {
+      handle_fatal("unknown exception");
     }
-    // Shutdown: every request still alive ends with kCancelled.
-    for (auto& q : running) finish(*q, FinishReason::kCancelled, -1);
-    running.clear();
-    std::deque<std::shared_ptr<Req>> left;
-    {
-      std::lock_guard<std::mutex> lock(mu);
-      left.swap(queue);
-    }
-    for (auto& q : left) finish(*q, FinishReason::kCancelled, -1);
-    while (!idle.empty()) evict_lru();
-    publish_stats();
   }
 
   void reap() {

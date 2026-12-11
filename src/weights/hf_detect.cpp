@@ -12,6 +12,8 @@ namespace {
 constexpr const char* kFamilies =
     "qwen3 (Qwen3ForCausalLM, model_type \"qwen3\"), qwen3_5 (Qwen3_5ForConditionalGeneration, model_type \"qwen3_5\"), "
     "qwen4_moe (Qwen4MoeForConditionalGeneration, model_type \"qwen4_moe\"), "
+    "minicpm5_moe (MiniCPM5MoEForCausalLM, model_type \"minicpm5_moe\"), "
+    "nanbeige (NanbeigeForCausalLM, model_type \"nanbeige\"), "
     "gemma4 (Gemma4ForConditionalGeneration, model_type \"gemma4\"), "
     "sensenova_loop (SenseNovaLoopForConditionalGeneration, model_type \"sensenova_loop\"), "
     "inkling2 (Inkling2LoopForConditionalGeneration, model_type \"inkling2_loop\")";
@@ -152,8 +154,16 @@ Result<std::string> detect_family(const json::Value& cfg) {
   const bool ink_arch = arch && arch->is_array() && arch->size() == 1 && arch->as_array()[0].is_string() &&
                         arch->as_array()[0].as_string() == "Inkling2LoopForConditionalGeneration";
   if (ink_type && ink_arch) return std::string("inkling2");
+  const bool mc5_type = type && type->is_string() && type->as_string() == "minicpm5_moe";
+  const bool mc5_arch = arch && arch->is_array() && arch->size() == 1 && arch->as_array()[0].is_string() &&
+                        arch->as_array()[0].as_string() == "MiniCPM5MoEForCausalLM";
+  if (mc5_type && mc5_arch) return std::string("minicpm5_moe");
+  const bool nb_type = type && type->is_string() && type->as_string() == "nanbeige";
+  const bool nb_arch = arch && arch->is_array() && arch->size() == 1 && arch->as_array()[0].is_string() &&
+                       arch->as_array()[0].as_string() == "NanbeigeForCausalLM";
+  if (nb_type && nb_arch) return std::string("nanbeige");
   if ((q3_type != q3_arch) || (q35_type != q35_arch) || (q4m_type != q4m_arch) || (g4_type != g4_arch) ||
-      (sn_type != sn_arch) || (ink_type != ink_arch))
+      (sn_type != sn_arch) || (ink_type != ink_arch) || (mc5_type != mc5_arch) || (nb_type != nb_arch))
     return unimplemented("config.json: model_type (%s) and architectures (%s) do not name the same supported family: %s",
                          type_text.c_str(), arch_text.c_str(), kFamilies);
   return unimplemented("config.json: model_type %s with architectures %s is not a supported family; supported: %s",
@@ -1243,6 +1253,126 @@ Status parse_qwen4_moe_config(const json::Value& root, Qwen3Config* out, Qwen35H
   return Status::ok();
 }
 
+Status parse_minicpm5_moe_config(const json::Value& root, Qwen3Config* out, MiniCpm5MoeConfig* mc5) {
+  const std::string where = "config.json";
+  Qwen3Config c;
+  struct {
+    const char* key;
+    int64_t* to;
+    int64_t hi;
+  } const sizes[] = {{"hidden_size", &c.hidden_size, 1 << 18},
+                     {"num_hidden_layers", &c.num_hidden_layers, 1024},
+                     {"num_attention_heads", &c.num_attention_heads, 4096},
+                     {"num_key_value_heads", &c.num_key_value_heads, 4096},
+                     {"head_dim", &c.head_dim, 1 << 14},
+                     {"intermediate_size", &c.intermediate_size, 1 << 20},
+                     {"vocab_size", &c.vocab_size, 1 << 24},
+                     {"max_position_embeddings", &c.max_position_embeddings, 1 << 24}};
+  for (const auto& s : sizes) {
+    *s.to = int_or(root, s.key, 0);
+    TS_RETURN_IF_ERROR(in_range(s.key, *s.to, 1, s.hi));
+  }
+  if (c.num_attention_heads % c.num_key_value_heads != 0)
+    return invalid_argument("%s: num_attention_heads not a multiple of num_key_value_heads", where.c_str());
+
+  const json::Value* eps = root.find("rms_norm_eps");
+  c.rms_norm_eps = (eps && eps->is_number()) ? eps->as_double() : 1e-6;
+  const json::Value* theta = root.find("rope_theta");
+  c.rope_theta = (theta && theta->is_number()) ? theta->as_double() : 5e6;
+  if (const json::Value* tie = root.find("tie_word_embeddings"); tie && tie->is_bool())
+    c.tie_word_embeddings = tie->as_bool();
+  for (const char* key : {"bos_token_id", "eos_token_id"}) {
+    const json::Value* v = root.find(key);
+    if (!v || v->is_null()) continue;
+    int64_t id = -1;
+    if (v->is_array() && v->size() > 0) v->as_array()[0].get_int64(&id);
+    else id = int_or(root, key, -1);
+    if (id >= 0) {
+      TS_RETURN_IF_ERROR(token_id(where, key, id, c.vocab_size));
+      (key[0] == 'b' ? c.bos_token_id : c.eos_token_id) = id;
+    }
+  }
+
+  MiniCpm5MoeConfig m;
+  m.present = true;
+  const int64_t moe_intermediate_size = int_or(root, "moe_intermediate_size", 512);
+  const int64_t n_routed_experts = int_or(root, "n_routed_experts", 160);
+  const int64_t n_shared_experts = int_or(root, "n_shared_experts", 1);
+  const int64_t num_experts_per_tok = int_or(root, "num_experts_per_tok", 16);
+  const int64_t first_k_dense_replace = int_or(root, "first_k_dense_replace", 1);
+  TS_RETURN_IF_ERROR(in_range("moe_intermediate_size", moe_intermediate_size, 1, 65536));
+  TS_RETURN_IF_ERROR(in_range("n_routed_experts", n_routed_experts, 1, 512));
+  TS_RETURN_IF_ERROR(in_range("n_shared_experts", n_shared_experts, 0, 16));
+  TS_RETURN_IF_ERROR(in_range("num_experts_per_tok", num_experts_per_tok, 1, std::min<int64_t>(16, n_routed_experts)));
+  TS_RETURN_IF_ERROR(in_range("first_k_dense_replace", first_k_dense_replace, 0, c.num_hidden_layers));
+  m.moe_intermediate_size = static_cast<int>(moe_intermediate_size);
+  m.n_routed_experts = static_cast<int>(n_routed_experts);
+  m.n_shared_experts = static_cast<int>(n_shared_experts);
+  m.num_experts_per_tok = static_cast<int>(num_experts_per_tok);
+  m.first_k_dense_replace = static_cast<int>(first_k_dense_replace);
+  if (const json::Value* rsf = root.find("routed_scaling_factor"); rsf && rsf->is_number())
+    m.routed_scaling_factor = rsf->as_double();
+  if (const json::Value* uga = root.find("use_gated_attention"); uga && uga->is_bool())
+    m.use_gated_attention = uga->as_bool();
+
+  *out = c;
+  *mc5 = m;
+  return Status::ok();
+}
+
+Status parse_nanbeige_config(const json::Value& root, Qwen3Config* out, LoopMhcConfig* loop) {
+  const std::string where = "config.json";
+  Qwen3Config c;
+  struct {
+    const char* key;
+    int64_t* to;
+    int64_t hi;
+  } const sizes[] = {{"hidden_size", &c.hidden_size, 1 << 18},
+                     {"num_hidden_layers", &c.num_hidden_layers, 1024},
+                     {"num_attention_heads", &c.num_attention_heads, 4096},
+                     {"num_key_value_heads", &c.num_key_value_heads, 4096},
+                     {"head_dim", &c.head_dim, 1 << 14},
+                     {"intermediate_size", &c.intermediate_size, 1 << 20},
+                     {"vocab_size", &c.vocab_size, 1 << 24},
+                     {"max_position_embeddings", &c.max_position_embeddings, 1 << 24}};
+  for (const auto& s : sizes) {
+    *s.to = int_or(root, s.key, 0);
+    TS_RETURN_IF_ERROR(in_range(s.key, *s.to, 1, s.hi));
+  }
+  if (c.num_attention_heads % c.num_key_value_heads != 0)
+    return invalid_argument("%s: num_attention_heads not a multiple of num_key_value_heads", where.c_str());
+
+  const json::Value* eps = root.find("rms_norm_eps");
+  c.rms_norm_eps = (eps && eps->is_number()) ? eps->as_double() : 1e-5;
+  const json::Value* theta = root.find("rope_theta");
+  c.rope_theta = (theta && theta->is_number()) ? theta->as_double() : 1.2e8;
+  if (const json::Value* tie = root.find("tie_word_embeddings"); tie && tie->is_bool())
+    c.tie_word_embeddings = tie->as_bool();
+  for (const char* key : {"bos_token_id", "eos_token_id"}) {
+    const json::Value* v = root.find(key);
+    if (!v || v->is_null()) continue;
+    int64_t id = -1;
+    if (v->is_array() && v->size() > 0) v->as_array()[0].get_int64(&id);
+    else id = int_or(root, key, -1);
+    if (id >= 0) {
+      TS_RETURN_IF_ERROR(token_id(where, key, id, c.vocab_size));
+      (key[0] == 'b' ? c.bos_token_id : c.eos_token_id) = id;
+    }
+  }
+
+  LoopMhcConfig lp;
+  const int64_t num_loops = int_or(root, "num_loops", 2);
+  TS_RETURN_IF_ERROR(in_range("num_loops", num_loops, 1, 8));
+  lp.present = true;
+  lp.loop_start = 0;
+  lp.loop_end = c.num_hidden_layers;
+  lp.loop_count = num_loops;
+
+  *out = c;
+  *loop = lp;
+  return Status::ok();
+}
+
 Status parse_inkling2_config(const json::Value& root, Qwen3Config* out) {
   const json::Value* tc_ptr = root.find("text_config");
   if (!tc_ptr || !tc_ptr->is_object())
@@ -1294,6 +1424,8 @@ constexpr HfProfile kProfiles[] = {
     {"qwen3-0.6b", {1024, 28, 16, 8, 128, 3072, 151936, 40960, 1e-6, 1e6, true, 151643, 151645}, format_bit(NumberFormat::kBF16)},
     {"qwen3.8-27b", {5120, 64, 24, 4, 256, 17408, 248320, 262144, 1e-6, 1e7, false, 248044, 248044}, kBf16Nvfp4Fp8},
     {"qwen4-35b-a3b", {2048, 40, 16, 2, 256, 512, 248320, 1048576, 1e-6, 1e7, false, 248044, 248044}, kBf16Nvfp4Fp8 | format_bit(NumberFormat::kF32)},
+    {"minicpm5-15b-a2.5b", {2048, 28, 32, 2, 128, 8192, 130560, 524288, 1e-6, 5e6, false, 0, 1}, kBf16Nvfp4Fp8 | format_bit(NumberFormat::kF32) | format_bit(NumberFormat::kQ8_0)},
+    {"nanbeige4.3-3b", {3072, 22, 48, 8, 128, 10752, 166144, 524288, 1e-5, 1.2e8, false, 166100, 166101}, kBf16Nvfp4Fp8 | format_bit(NumberFormat::kF32)},
     {"gemma-4-31b-it", {5376, 60, 32, 16, 256, 21504, 262144, 262144, 1e-6, 1e4, true, 2, 1}, kBf16Nvfp4},
     {"sensenova-loop-9b", {4096, 32, 16, 4, 256, 12288, 248320, 524288, 1e-6, 1e7, false, -1, 248044}, kBf16Nvfp4Fp8 | format_bit(NumberFormat::kF32)},
     {"inkling-2-mini", {2304, 24, 24, 8, 128, 1152, 201024, 1048576, 1e-6, 1e6, false, -1, 200006}, kBf16Nvfp4Fp8 | format_bit(NumberFormat::kF32)},
@@ -1454,6 +1586,35 @@ Result<HfModel> detect_hf_model(std::string_view config, std::string_view quant,
     }
     m.hybrid.has_mtp = (tensors.find("mtp.fc_embedding.weight") != nullptr &&
                         tensors.find("mtp.layers.0.self_attn.q_proj.weight") != nullptr);
+  } else if (family == "minicpm5_moe") {
+    TS_RETURN_IF_ERROR(parse_minicpm5_moe_config(cfg, &m.config, &m.minicpm5_moe));
+    TS_ASSIGN_OR_RETURN(m.generation, parse_generation(generation, m.config.vocab_size));
+    for (const StTensor& t : tensors.all()) {
+      m.plan.skipped.push_back(&t);
+      m.plan.total_bytes += t.nbytes;
+      if (t.dtype == StDType::kBF16) m.formats |= format_bit(NumberFormat::kBF16);
+      else if (t.dtype == StDType::kF32) m.vector_formats |= format_bit(NumberFormat::kF32);
+      else if (t.dtype == StDType::kI8) m.formats |= format_bit(NumberFormat::kQ8_0);
+      else if (t.dtype == StDType::kU8) m.formats |= format_bit(NumberFormat::kNVFP4);
+      else if (t.dtype == StDType::kF8E4M3) m.formats |= format_bit(NumberFormat::kFP8);
+    }
+    m.minicpm5_moe.has_dspark = (tensors.find("dspark.fc.weight") != nullptr ||
+                                 tensors.find("dspark.fc.weight_scale") != nullptr);
+  } else if (family == "nanbeige") {
+    TS_RETURN_IF_ERROR(parse_nanbeige_config(cfg, &m.config, &m.loop));
+    m.tied_head = m.config.tie_word_embeddings;
+    TS_ASSIGN_OR_RETURN(m.generation, parse_generation(generation, m.config.vocab_size));
+    for (const StTensor& t : tensors.all()) {
+      m.plan.skipped.push_back(&t);
+      m.plan.total_bytes += t.nbytes;
+      if (t.dtype == StDType::kBF16) m.formats |= format_bit(NumberFormat::kBF16);
+      else if (t.dtype == StDType::kF32) m.vector_formats |= format_bit(NumberFormat::kF32);
+      else if (t.dtype == StDType::kI8) m.formats |= format_bit(NumberFormat::kQ8_0);
+      else if (t.dtype == StDType::kU8) {
+        const bool is_q6 = t.name.size() >= 10 && t.name.compare(t.name.size() - 10, 10, ".weight_q6") == 0;
+        m.formats |= format_bit(is_q6 ? NumberFormat::kQ8_0 : NumberFormat::kNVFP4);
+      } else if (t.dtype == StDType::kF8E4M3) m.formats |= format_bit(NumberFormat::kFP8);
+    }
   } else if (family == "inkling2") {
     TS_RETURN_IF_ERROR(parse_inkling2_config(cfg, &m.config));
     TS_ASSIGN_OR_RETURN(m.generation, parse_generation(generation, m.config.vocab_size));

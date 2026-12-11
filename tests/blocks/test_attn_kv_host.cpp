@@ -62,10 +62,10 @@ TEST(attn_kv_formats_have_numbers_of_their_own) {
     CHECK(names.insert(f.name).second);
     CHECK_EQ(std::string(attn_kv_name(f.id)), std::string(f.name));
     CHECK_EQ(attn_kv_block_bytes(f.id, 8, 128), f.bytes);
-    CHECK(f.id == kKvFp16 || f.id > kKvTurboQuant);
+    CHECK(f.id == kKvFp16 || f.id == kKvInt4 || f.id == kKvNvfp4 || f.id == kKvTurboQuant || f.id > kKvTurboQuant);
     CHECK_EQ(attn_kv_block_bytes(f.id, 0, 128), 0u);
   }
-  for (int id : {-1, static_cast<int>(kKvInt8), static_cast<int>(kKvTurboQuant), 1000}) {
+  for (int id : {-1, static_cast<int>(kKvBf16), static_cast<int>(kKvInt8), 1000}) {
     CHECK_EQ(attn_kv_block_bytes(id, 8, 128), 0u);
     CHECK_EQ(std::string(attn_kv_name(id)), std::string());
   }
@@ -115,7 +115,7 @@ TEST(attn_kv_checks) {
     refused([](Case& c) { c.a.kv.block_bytes = c.p.kv.block_bytes -= 16; }, StatusCode::kInvalidArgument, kv);
     refused([](Case& c) { c.a.kv.block_bytes = c.p.kv.block_bytes = 0; }, StatusCode::kInvalidArgument, kv);
     refused([](Case& c) { c.a.kv.head_dim = c.p.kv.head_dim = 256; }, StatusCode::kInvalidArgument, kv);
-    refused([](Case& c) { c.a.kv.codec = c.p.kv.codec = kKvInt4; }, StatusCode::kUnimplemented, kv);
+    refused([](Case& c) { c.a.kv.codec = c.p.kv.codec = kKvInt8; }, StatusCode::kUnimplemented, kv);
     refused([](Case& c) { c.a.layer = c.p.layer = 1; }, StatusCode::kInvalidArgument, kv);
     refused([](Case& c) { c.a.kv.table = c.p.kv.table = nullptr; }, StatusCode::kInvalidArgument, kv);
     if (f.id == kKvFp16) continue;

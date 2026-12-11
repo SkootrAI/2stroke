@@ -144,7 +144,11 @@ TEST(matrix_scale_segments) {
 TEST(matrix_fp8_and_unknown_are_refused) {
   MatrixDesc m = bf16(1024, 4096);
   m.format = MatrixFormat::kFP8;
-  CHECK(says(check_matrix(m, "a"), "fp8"));
+  CHECK(!check_matrix(m, "a").is_ok());  // needs scales or scale segments
+  alignas(256) static const float kScale = 1.0f;
+  m.scales = &kScale;
+  CHECK_OK(check_matrix(m, "a"));
+  m.scales = nullptr;
   m.format = static_cast<MatrixFormat>(9);
   CHECK(says(check_matrix(m, "a"), "unknown number format"));
 }

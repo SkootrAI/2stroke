@@ -80,6 +80,9 @@ Status check_weights(const DenseWeights& w, const char* what) {
   if (w.type == WeightType::kQ8) {
     TS_RETURN_IF_ERROR(check_q8_shape(w.n, w.k, w.group));
     if (!w.scales) return invalid_argument("gemv: %s q8 weight has no scales", what);
+  } else if (w.type == WeightType::kQ6) {
+    TS_RETURN_IF_ERROR(check_q6_shape(w.n, w.k, w.group));
+    if (!w.scales) return invalid_argument("gemv: %s q6 weight has no scales", what);
   } else if (w.n <= 0 || w.k <= 0 || w.k % 16 != 0) {
     return invalid_argument("gemv: %s weight shape %d x %d (K must be a positive multiple of 16)", what, w.n, w.k);
   }
@@ -263,6 +266,132 @@ Status plan_chunk(const GemvArgs& a, const GemvConfig& cfg, int lpr, int b0, int
   return Status::ok();
 }
 
+// Q6_g128 GEMV kernel for HIP and CUDA: 1 warp (32 lanes) per output row (or gate+up pair when GLU).
+// Each lane unpacks 4 elements per 128-element group (96 bytes: 64B ql + 32B qh -> 32 lanes * 4 = 128).
+template <DType XT, int B, bool GLU>
+TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) gemv_q6_kernel(GemvParams p) {
+  static_assert(TS_WARP_SIZE == 32, "gemv_q6_kernel requires 32-lane warps");
+  const int lane = static_cast<int>(ts_lane());
+  const int warp = static_cast<int>(ts_warp());
+  const int o = static_cast<int>(ts_block_x()) * kWarps + warp;
+  if (o >= p.n) return;
+
+  const int ng = p.k / kQ6Group;
+  const size_t row_bytes = static_cast<size_t>(ng) * kQ6BytesPerGroup;
+  const uint8_t* wg = p.w + static_cast<size_t>(o) * row_bytes;
+  const float* sg = p.s + static_cast<size_t>(o) * ng;
+  const uint8_t* wu = GLU ? (p.w_up + static_cast<size_t>(o) * row_bytes) : nullptr;
+  const float* su = GLU ? (p.s_up + static_cast<size_t>(o) * ng) : nullptr;
+
+  const void* xbase = o >= p.seg2 ? p.x2 : o >= p.seg1 ? p.x1 : p.x;
+  constexpr int kXBytes = XT == DType::kF32 ? 4 : 2;
+  const char* xrow[B];
+#pragma unroll
+  for (int b = 0; b < B; ++b) {
+    const int bb = b < p.nb ? b : p.nb - 1;
+    xrow[b] = static_cast<const char*>(xbase) + static_cast<size_t>(bb) * p.ldx * kXBytes;
+  }
+
+  float acc_g[B];
+  float acc_u[B];
+#pragma unroll
+  for (int b = 0; b < B; ++b) {
+    acc_g[b] = 0.0f;
+    acc_u[b] = 0.0f;
+  }
+
+  for (int g = 0; g < ng; ++g) {
+    const uint8_t* grp_g = wg + static_cast<size_t>(g) * kQ6BytesPerGroup;
+    const uint16_t lo_g = reinterpret_cast<const uint16_t*>(grp_g)[lane];
+    const uint8_t hi_g = grp_g[64 + lane];
+    const float fg0 = static_cast<float>(static_cast<int>((lo_g & 0xFu) | ((hi_g & 0x3u) << 4)) - 32);
+    const float fg1 = static_cast<float>(static_cast<int>(((lo_g >> 4) & 0xFu) | (((hi_g >> 2) & 0x3u) << 4)) - 32);
+    const float fg2 = static_cast<float>(static_cast<int>(((lo_g >> 8) & 0xFu) | (((hi_g >> 4) & 0x3u) << 4)) - 32);
+    const float fg3 = static_cast<float>(static_cast<int>(((lo_g >> 12) & 0xFu) | (((hi_g >> 6) & 0x3u) << 4)) - 32);
+    const float sc_g = sg[g];
+
+    float fu0 = 0.0f, fu1 = 0.0f, fu2 = 0.0f, fu3 = 0.0f, sc_u = 0.0f;
+    if constexpr (GLU) {
+      const uint8_t* grp_u = wu + static_cast<size_t>(g) * kQ6BytesPerGroup;
+      const uint16_t lo_u = reinterpret_cast<const uint16_t*>(grp_u)[lane];
+      const uint8_t hi_u = grp_u[64 + lane];
+      fu0 = static_cast<float>(static_cast<int>((lo_u & 0xFu) | ((hi_u & 0x3u) << 4)) - 32);
+      fu1 = static_cast<float>(static_cast<int>(((lo_u >> 4) & 0xFu) | (((hi_u >> 2) & 0x3u) << 4)) - 32);
+      fu2 = static_cast<float>(static_cast<int>(((lo_u >> 8) & 0xFu) | (((hi_u >> 4) & 0x3u) << 4)) - 32);
+      fu3 = static_cast<float>(static_cast<int>(((lo_u >> 12) & 0xFu) | (((hi_u >> 6) & 0x3u) << 4)) - 32);
+      sc_u = su[g];
+    }
+
+    const int k0 = g * kQ6Group + lane * 4;
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+      float x0, x1, x2, x3;
+      if constexpr (XT == DType::kBF16) {
+        const uint2 xv = *reinterpret_cast<const uint2*>(xrow[b] + static_cast<size_t>(k0) * 2);
+        x0 = __uint_as_float(xv.x << 16);
+        x1 = __uint_as_float(xv.x & 0xffff0000u);
+        x2 = __uint_as_float(xv.y << 16);
+        x3 = __uint_as_float(xv.y & 0xffff0000u);
+      } else if constexpr (XT == DType::kF16) {
+        const uint16_t* xp = reinterpret_cast<const uint16_t*>(xrow[b]) + k0;
+        x0 = dev::half_to_float(xp[0]);
+        x1 = dev::half_to_float(xp[1]);
+        x2 = dev::half_to_float(xp[2]);
+        x3 = dev::half_to_float(xp[3]);
+      } else {
+        const float4 xv = *reinterpret_cast<const float4*>(xrow[b] + static_cast<size_t>(k0) * 4);
+        x0 = xv.x; x1 = xv.y; x2 = xv.z; x3 = xv.w;
+      }
+      const float dg = fmaf(fg0, x0, fmaf(fg1, x1, fmaf(fg2, x2, fg3 * x3)));
+      acc_g[b] = fmaf(sc_g, dg, acc_g[b]);
+      if constexpr (GLU) {
+        const float du = fmaf(fu0, x0, fmaf(fu1, x1, fmaf(fu2, x2, fu3 * x3)));
+        acc_u[b] = fmaf(sc_u, du, acc_u[b]);
+      }
+    }
+  }
+
+#pragma unroll
+  for (int b = 0; b < B; ++b) {
+    acc_g[b] = ts_warp_sum(acc_g[b]);
+    if constexpr (GLU) acc_u[b] = ts_warp_sum(acc_u[b]);
+  }
+  if (lane == 0) {
+    StdOut::Args oa{};
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+      if (b < p.nb) StdOut::store(p, oa, b, o, acc_g[b], GLU ? acc_u[b] : 0.0f);
+    }
+  }
+}
+
+template <DType XT, bool GLU>
+Status launch_q6_batch(backend::Stream& stream, const GemvParams& p, int nb) {
+  const unsigned blocks = static_cast<unsigned>((p.n + kWarps - 1) / kWarps);
+  if (nb == 1) return TS_LAUNCH((gemv_q6_kernel<XT, 1, GLU>), dim3(blocks), dim3(kThreads), 0, stream, p);
+  if (nb <= 2) return TS_LAUNCH((gemv_q6_kernel<XT, 2, GLU>), dim3(blocks), dim3(kThreads), 0, stream, p);
+  if (nb <= 4) return TS_LAUNCH((gemv_q6_kernel<XT, 4, GLU>), dim3(blocks), dim3(kThreads), 0, stream, p);
+  if (nb <= 8) return TS_LAUNCH((gemv_q6_kernel<XT, 8, GLU>), dim3(blocks), dim3(kThreads), 0, stream, p);
+  return TS_LAUNCH((gemv_q6_kernel<XT, 16, GLU>), dim3(blocks), dim3(kThreads), 0, stream, p);
+}
+
+Status launch_q6(backend::Stream& stream, DType xt, const GemvParams& p, int nb, bool glu) {
+  if (glu) {
+    switch (xt) {
+      case DType::kBF16: return launch_q6_batch<DType::kBF16, true>(stream, p, nb);
+      case DType::kF16: return launch_q6_batch<DType::kF16, true>(stream, p, nb);
+      case DType::kF32: return launch_q6_batch<DType::kF32, true>(stream, p, nb);
+    }
+  } else {
+    switch (xt) {
+      case DType::kBF16: return launch_q6_batch<DType::kBF16, false>(stream, p, nb);
+      case DType::kF16: return launch_q6_batch<DType::kF16, false>(stream, p, nb);
+      case DType::kF32: return launch_q6_batch<DType::kF32, false>(stream, p, nb);
+    }
+  }
+  return invalid_argument("gemv: bad x dtype");
+}
+
 }  // namespace
 
 namespace gemv_detail {
@@ -275,6 +404,21 @@ Status plan_scalar(const GemvArgs& a, const GemvConfig& cfg, ScalarPlan* out) {
 }  // namespace gemv_detail
 
 Status gemv(backend::Stream& stream, const GemvArgs& a, const GemvConfig& cfg) {
+  if (a.w.type == WeightType::kQ6 && a.batch > kMaxBatch && a.ep.glu == GluKind::kNone &&
+      (a.x_type == DType::kBF16 || a.x_type == DType::kF16) && a.ldx >= a.w.k && (a.ldx % 8) == 0 &&
+      (reinterpret_cast<uintptr_t>(a.x) % 16) == 0 && (reinterpret_cast<uintptr_t>(a.w.data) % 16) == 0) {
+    GemmArgs ga;
+    ga.w = a.w;
+    ga.x = a.x;
+    ga.x_type = a.x_type;
+    ga.ldx = a.ldx;
+    ga.m = a.batch;
+    ga.y = a.y;
+    ga.y_type = a.y_type;
+    ga.ldy = a.ldy;
+    ga.ep = a.ep;
+    return gemm_prefill(stream, ga);
+  }
   GemvParams p{};
   int lpr = 0;
   bool wmma_ok = false;
@@ -296,6 +440,7 @@ Status gemv(backend::Stream& stream, const GemvArgs& a, const GemvConfig& cfg) {
       case WeightType::kBF16: st = launch_x<WeightType::kBF16>(stream, a.x_type, p, bt, blocks); break;
       case WeightType::kF32: st = launch_x<WeightType::kF32>(stream, a.x_type, p, bt, blocks); break;
       case WeightType::kNvfp4: return invalid_argument("gemv: kNvfp4 uses blocks::nvfp4_gemv/nvfp4_gemm");
+      case WeightType::kQ6: st = launch_q6(stream, a.x_type, p, nb, glu); break;
     }
     TS_RETURN_IF_ERROR(st);
   }

@@ -51,12 +51,17 @@ TEST(kv_fp16_layouts_of_the_planned_models) {
 }
 
 TEST(kv_types_without_a_gate_are_refused_by_name) {
-  for (const char* name : {"bf16", "int8", "int4", "nvfp4", "turboquant"}) {
+  for (const char* name : {"bf16", "int8"}) {
     auto t = parse_kv_type(name);
     CHECK_OK(t.status());
     auto l = kv_layout(*t, 36, 8, 128);
     CHECK(l.status().code() == StatusCode::kUnimplemented);
     CHECK(l.status().message().find(name) != std::string::npos);
+  }
+  for (const char* name : {"int4", "nvfp4", "turboquant", "turbo4"}) {
+    auto t = parse_kv_type(name);
+    CHECK_OK(t.status());
+    CHECK_OK(kv_layout(*t, 36, 8, 128).status());
   }
   CHECK_OK(parse_kv_type("fp8").status());
   CHECK(kv_layout(KvType::kFp8, 36, 8, 128).status().code() == StatusCode::kUnimplemented);

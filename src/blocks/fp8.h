@@ -30,6 +30,7 @@ struct Fp8Args {
 
 Status fp8_gemv(backend::Stream& stream, const Fp8Args& args);
 Status fp8_gemm(backend::Stream& stream, const Fp8Args& args);
+void fp8_warm_cublaslt();
 
 }  // namespace blocks
 }  // namespace ts

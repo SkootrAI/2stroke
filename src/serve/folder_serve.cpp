@@ -12,6 +12,8 @@
 #include "server/debug_log.h"
 #include "server/json.h"
 #include "text/gemma4_chat.h"
+#include "text/minicpm5_chat.h"
+#include "text/nanbeige_chat.h"
 #include "text/qwen3_chat.h"
 #include "text/qwen4_chat.h"
 #include "weights/sw2.h"
@@ -68,6 +70,8 @@ const text::ChatFormat* chat_by_name(const std::string& name) {
   if (name == text::qwen4_chat_format().name()) return &text::qwen4_chat_format();
   if (name == text::gemma4_chat_format().name()) return &text::gemma4_chat_format();
   if (name == text::inkling_chat_format().name()) return &text::inkling_chat_format();
+  if (name == text::minicpm5_chat_format().name()) return &text::minicpm5_chat_format();
+  if (name == text::nanbeige_chat_format().name()) return &text::nanbeige_chat_format();
   return nullptr;
 }
 
@@ -107,9 +111,8 @@ std::string formats_text(uint32_t formats) {
 }
 
 // Model- and hardware-aware defaults for --spec-tokens=auto (never overrides explicit --spec-tokens=K).
-void select_spec_auto(const std::string& family, const backend::DeviceInfo& di, int* single, int* batch,
+void select_spec_auto(const std::string& /*family*/, const backend::DeviceInfo& di, int* single, int* batch,
                       bool* is_apu_out) {
-  (void)family;
   const bool is_apu = di.integrated || di.arch == "gfx1151" || di.arch.rfind("apple", 0) == 0;
   if (is_apu_out) *is_apu_out = is_apu;
   if (is_apu) {
@@ -221,6 +224,7 @@ Result<std::unique_ptr<FolderPlan>> plan_folder(const Config& cfg, const std::ve
       req_spec_batch = k;
     }
   }
+  p.create.spec_enabled = spec_enabled;
   p.spec_auto = spec_auto;
   so.spec_tokens = spec_enabled ? req_spec_single : 0;
   so.spec_batch_tokens = spec_enabled ? req_spec_batch : 0;
@@ -361,7 +365,7 @@ Result<std::unique_ptr<FolderServer>> FolderServer::start(std::unique_ptr<Folder
   p.model.reset();  // the weights are on the device
   const backend::DeviceInfo& di = device.info();
   if (p.engine.core.prefill_chunk == 0) {
-    int chunk = p.about.spec.prefill_chunk;
+    int chunk = m->prefill_chunk > 0 ? m->prefill_chunk : p.about.spec.prefill_chunk;
     if (di.total_memory >= (size_t{48} << 30) && chunk < 4096) {
       chunk = 4096;
     }
@@ -379,12 +383,34 @@ Result<std::unique_ptr<FolderServer>> FolderServer::start(std::unique_ptr<Folder
     const std::string family_id = p.family ? p.family->id : p.about.spec.family;
     bool is_apu = false;
     select_spec_auto(family_id, di, &p.engine.scheduler.spec_tokens, &p.engine.scheduler.spec_batch_tokens, &is_apu);
-    p.engine.scheduler.spec_auto = true;
-    p.engine.scheduler.spec_prompt_lookup = true;
-    p.engine.core.spec_prompt_lookup = true;
-    TS_LOG_INFO("2stroke-serve: speculative decoding auto -> adaptive(0..3)+lookup, batch=%d (family=%s, %s, %s)",
-                p.engine.scheduler.spec_batch_tokens, family_id.c_str(),
-                is_apu ? "APU/unified" : "discrete GPU", di.name.c_str());
+    if (family_id == "nanbeige" && m->forward && m->forward->has_block_draft()) {
+      // DFlash2 runs a single parallel block pass (K=7 costs the same as K=1), so keep fixed K=7
+      // instead of AdaptSpec's sequential-MTP K=1 warmup probe.
+      p.engine.scheduler.spec_auto = false;
+      p.engine.scheduler.spec_tokens = 7;
+      p.engine.scheduler.spec_batch_tokens = 0;
+      p.engine.scheduler.spec_prompt_lookup = true;
+      p.engine.core.spec_prompt_lookup = true;
+      TS_LOG_INFO("2stroke-serve: speculative decoding auto -> DFlash2 fixed K=7+lookup, batch=0 (family=%s, %s, %s)",
+                  family_id.c_str(), is_apu ? "APU/unified" : "discrete GPU", di.name.c_str());
+    } else if ((family_id == "inkling2" || family_id == "inkling2_mini") && di.arch.rfind("apple", 0) == 0) {
+      // On Apple Metal, Inkling 2's 3-layer drafter + full-vocab LM-head currently loses to plain
+      // decode at B=1/4/8; keep auto off on Metal unless the user passes explicit --spec-tokens=K.
+      p.engine.scheduler.spec_auto = false;
+      p.engine.scheduler.spec_tokens = 0;
+      p.engine.scheduler.spec_batch_tokens = 0;
+      TS_LOG_INFO("2stroke-serve: speculative decoding auto -> off on Apple Metal for %s (%s)",
+                  family_id.c_str(), di.name.c_str());
+    } else {
+      p.engine.scheduler.spec_auto = true;
+      p.engine.scheduler.spec_auto_max_k = (family_id == "minicpm5_moe") ? 6 : 3;
+      if (family_id == "minicpm5_moe") p.engine.scheduler.spec_batch_tokens = 0;
+      p.engine.scheduler.spec_prompt_lookup = true;
+      p.engine.core.spec_prompt_lookup = true;
+      TS_LOG_INFO("2stroke-serve: speculative decoding auto -> adaptive(0..%d)+lookup, batch=%d (family=%s, %s, %s)",
+                  p.engine.scheduler.spec_auto_max_k, p.engine.scheduler.spec_batch_tokens, family_id.c_str(),
+                  is_apu ? "APU/unified" : "discrete GPU", di.name.c_str());
+    }
   }
   auto e = lm::create_lm_engine(device, std::move(m).value(), p.engine);
   if (!e.is_ok()) return e.status().with_context("starting the engine");

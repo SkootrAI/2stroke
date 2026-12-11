@@ -374,7 +374,15 @@ Status HttpServer::start() {
     return io_error("pipe: %s", std::strerror(errno));
   }
 #endif
-  accept_thread_ = std::thread([this] { accept_loop(); });
+  accept_thread_ = std::thread([this] {
+    try {
+      accept_loop();
+    } catch (const std::exception& e) {
+      TS_LOG_ERROR("http: uncaught exception in accept thread: %s", e.what());
+    } catch (...) {
+      TS_LOG_ERROR("http: unknown uncaught exception in accept thread");
+    }
+  });
   TS_LOG_INFO("http: listening on %s:%d", options_.host.c_str(), port_);
   return Status::ok();
 }
@@ -453,9 +461,13 @@ void HttpServer::accept_loop() {
         conns_.push_back(std::move(slot));
       }
       s->thread = std::thread([this, s, fd] {
-        {
+        try {
           Connection conn(this, s, fd);
           conn.run();
+        } catch (const std::exception& e) {
+          TS_LOG_ERROR("http: uncaught exception in connection thread: %s", e.what());
+        } catch (...) {
+          TS_LOG_ERROR("http: unknown uncaught exception in connection thread");
         }
         open_.fetch_sub(1);
         s->done.store(true);

@@ -129,6 +129,18 @@ struct MarkovCellArgs {
 };
 Status markov_cell(backend::Stream& s, const MarkovCellArgs& a);
 
+// Factored LM-head helpers:
+// 1) add_bias_slots: y_bias[(j-1)*rows + r][h] = bf16(y[(r*S + j)*2304 + h] + b_out[h]) for j = 1..k.
+Status add_bias_slots(backend::Stream& s, const uint16_t* y, const float* b_out, uint16_t* y_bias,
+                      int rows, int S, int k);
+
+// 2) markov_step_u: updates state[r] from rnn_out+rnn_bias and writes u_out[r][0..255] = bf16(tanh(o)).
+Status markov_step_u(backend::Stream& s, const float* rnn_out, const float* rnn_bias, float* state,
+                     uint16_t* u_out, int rows, int j);
+
+// 3) softcap_inplace: logits[r][0..kVocab-1] = kLogitCap * tanh(logits / kLogitCap).
+Status softcap_inplace(backend::Stream& s, float* logits, int rows);
+
 // d_j = argmax over the 200058 logits (ties: lower id) -> drafts[r*8 + j-1]; with pmax, pmax[r*8 + j-1] = q_j(d_j)
 // at temperature 1 (the drafter's own confidence, known before d_j is admitted: usable by a non-anticipating
 // draft-length rule); with target, logp[r*8 + j-1] = logits[t] - logsumexp(logits). 1 kernel.

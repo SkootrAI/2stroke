@@ -473,7 +473,12 @@ Status route(backend::Stream& stream, const RouteArgs& a) {
 #if defined(TS_DEVICE_CUDA)
   const int smem_rows = a.tokens < kTT ? a.tokens : kTT;
   dyn_smem = static_cast<size_t>(smem_rows) * (H / 2) * sizeof(uint32_t);
-  (void)cudaFuncSetAttribute(route_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(dyn_smem));
+  const cudaError_t err =
+      cudaFuncSetAttribute(route_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(dyn_smem));
+  if (err != cudaSuccess) {
+    return device_error("moe_route: cudaFuncSetAttribute(MaxDynamicSharedMemorySize=%zu) failed: %s",
+                        dyn_smem, cudaGetErrorString(err));
+  }
 #endif
   return TS_LAUNCH(route_kernel, dim3(blocks, splits), dim3(kThreads), dyn_smem, stream, p,
                    a.format == model::ExpertFormat::kNvfp4 ? 0 : 1);

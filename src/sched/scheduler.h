@@ -201,6 +201,7 @@ struct SchedulerOptions {
   int spec_max_batch = 1;
   bool spec_default = true;
   bool spec_auto = false;           // online cost-model adaptive K controller for single-stream decode (--spec-tokens=auto)
+  int spec_auto_max_k = 3;          // upper K bound for adaptive controller (3 for 1-layer MTP, 6 for DSpark block draft)
   bool spec_prompt_lookup = false;  // runner may expand single-stream draft via prompt-lookup up to max_draft()
   // Whether truncated sampling (temperature > 0 with 0 < top_k < vocab_size, top_p < 1 or min_p > 0)
   // speculates. true (the default): such requests speculate, and their output follows the

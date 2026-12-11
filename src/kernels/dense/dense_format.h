@@ -9,6 +9,11 @@
 // 16 (one 16-byte load = 16 weights), and G a power of two >= 16. The group that holds the last
 // elements of a row may be shorter than G (when K % G != 0, e.g. K = 64 < G = 128).
 //
+// Format "Q6" (group=128): a dense weight W [N][K] (K % 128 == 0) is stored as packed 6-bit
+// symmetric integers in [-31, 31], biased u[i] = q[i] + 32 in [1, 63], with 96 bytes per 128-weight
+// group (ql[0..63] holding low 4-bit nibbles, qh[0..31] holding high 2-bit pairs) plus one FP32
+// scale per group: w[n][g*128 + i] = float(int(u[i]) - 32) * scales[n * (K/128) + g].
+//
 // Small float weights that are kept unquantized (router, controllers) use the same row-major
 // [N][K] layout as plain FP32 or BF16 with no scales.
 #pragma once
@@ -26,12 +31,15 @@ namespace dense {
 
 // Default group size, chosen by measurement (see tools/bench_dense quant).
 constexpr int kDefaultGroup = 128;
+constexpr int kQ6Group = 128;
+constexpr int kQ6BytesPerGroup = 96;
 
 enum class WeightType : int {
   kQ8 = 0,    // int8 + FP32 group scales (the format above)
   kBF16 = 1,  // bfloat16, no scales
   kF32 = 2,   // float32, no scales
   kNvfp4 = 3, // T16 NVFP4 codes + E4M3 block scales + FP32 global scale (blocks/nvfp4.h)
+  kQ6 = 4,    // packed 6-bit symmetric [-31, 31], group=128, FP32 group scales
 };
 
 // Element type of activations (x) and of outputs / auxiliary inputs (y, residual, mul).
@@ -101,6 +109,46 @@ struct QuantError {
   double max_abs = 0.0;  // max |w - wq|
 };
 QuantError quant_error(const float* w, const HostQ8Weights& qw);
+
+// ---- Q6_g128 format and quantizer ------------------------------------------------------------------
+// Packs 128 signed 6-bit integers q[0..127] (clamped to [-31, 31]) into 96 bytes at dst:
+//   u[i]  = uint8_t(q[i] + 32) in [1, 63]
+//   ql[j] = (u[2*j] & 0xFu) | ((u[2*j + 1] & 0xFu) << 4)                         for j = 0..63
+//   qh[j] = ((u[4*j] >> 4) & 3u) | (((u[4*j+1] >> 4) & 3u) << 2) |
+//           (((u[4*j+2] >> 4) & 3u) << 4) | (((u[4*j+3] >> 4) & 3u) << 6)        for j = 0..31
+void pack_q6_g128(const int8_t* q, uint8_t* dst);
+// Unpacks one 96-byte group-128 block into 128 signed integers q[0..127] in [-32, 31].
+void unpack_q6_g128(const uint8_t* src, int8_t* q);
+// Dequantizes one 96-byte group-128 block into 128 floats: dst[i] = float(int(u[i]) - 32) * scale.
+void dequantize_q6_g128(const uint8_t* src, float scale, float* dst);
+
+// A Q6_g128 weight in host memory.
+struct HostQ6Weights {
+  int n = 0;
+  int k = 0;
+  int group = kQ6Group;       // always 128
+  std::vector<uint8_t> data;  // n * (k / 128) * 96
+  std::vector<float> scales;  // n * (k / 128)
+
+  int groups() const { return k / kQ6Group; }
+  float scale(int row, int col) const {
+    return scales[static_cast<size_t>(row) * groups() + col / kQ6Group];
+  }
+  int8_t q_at(int row, int col) const;
+  float dequant(int row, int col) const { return static_cast<float>(q_at(row, col)) * scale(row, col); }
+  // The dequantized matrix as floats, [n][k].
+  std::vector<float> dequantize() const;
+};
+
+// Validates Q6_g128 shape rules (positive n and k, k % 128 == 0, group == 128).
+Status check_q6_shape(int n, int k, int group = kQ6Group);
+
+// Quantizes a row-major [n][k] FP32 matrix to Q6_g128. Uses `threads` host threads (0 = all cores).
+Result<HostQ6Weights> quantize_q6(const float* w, int n, int k, QuantMethod method, int threads = 0);
+// Same from BF16 (raw bit patterns as stored in safetensors).
+Result<HostQ6Weights> quantize_q6_bf16(const uint16_t* w, int n, int k, QuantMethod method, int threads = 0);
+
+QuantError quant_error(const float* w, const HostQ6Weights& qw);
 
 // ---- CPU float references for the kernels ----------------------------------------------------------
 enum class Activation : int {

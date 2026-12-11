@@ -10,6 +10,7 @@
 #include "blocks/decode_copies.h"
 #include "blocks/gemm_bf16_device.h"
 #include "blocks/nvfp4_device.h"
+#include "core/log.h"
 
 #if defined(TS_DEVICE_CUDA) && defined(TS_HAVE_CUBLASLT)
 #include <cublasLt.h>
@@ -272,14 +273,42 @@ float* get_fp8_splitk_scratch() {
   void* ptr = nullptr;
 #if defined(TS_DEVICE_CUDA)
   cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-  (void)cudaThreadExchangeStreamCaptureMode(&mode);
-  (void)cudaMalloc(&ptr, bytes);
-  (void)cudaThreadExchangeStreamCaptureMode(&mode);
+  const cudaError_t ex_err = cudaThreadExchangeStreamCaptureMode(&mode);
+  if (ex_err != cudaSuccess) {
+    TS_LOG_WARN("fp8 get_splitk_scratch: cudaThreadExchangeStreamCaptureMode enter failed: %s",
+                cudaGetErrorString(ex_err));
+  }
+  const cudaError_t alloc_err = cudaMalloc(&ptr, bytes);
+  if (alloc_err != cudaSuccess) {
+    TS_LOG_WARN("fp8 get_splitk_scratch: cudaMalloc(%zu) failed: %s", bytes, cudaGetErrorString(alloc_err));
+    ptr = nullptr;
+  }
+  if (ex_err == cudaSuccess) {
+    const cudaError_t res_err = cudaThreadExchangeStreamCaptureMode(&mode);
+    if (res_err != cudaSuccess) {
+      TS_LOG_WARN("fp8 get_splitk_scratch: cudaThreadExchangeStreamCaptureMode restore failed: %s",
+                  cudaGetErrorString(res_err));
+    }
+  }
 #else
   hipStreamCaptureMode mode = hipStreamCaptureModeRelaxed;
-  (void)hipThreadExchangeStreamCaptureMode(&mode);
-  (void)hipMalloc(&ptr, bytes);
-  (void)hipThreadExchangeStreamCaptureMode(&mode);
+  const hipError_t ex_err = hipThreadExchangeStreamCaptureMode(&mode);
+  if (ex_err != hipSuccess) {
+    TS_LOG_WARN("fp8 get_splitk_scratch: hipThreadExchangeStreamCaptureMode enter failed: %s",
+                hipGetErrorString(ex_err));
+  }
+  const hipError_t alloc_err = hipMalloc(&ptr, bytes);
+  if (alloc_err != hipSuccess) {
+    TS_LOG_WARN("fp8 get_splitk_scratch: hipMalloc(%zu) failed: %s", bytes, hipGetErrorString(alloc_err));
+    ptr = nullptr;
+  }
+  if (ex_err == hipSuccess) {
+    const hipError_t res_err = hipThreadExchangeStreamCaptureMode(&mode);
+    if (res_err != hipSuccess) {
+      TS_LOG_WARN("fp8 get_splitk_scratch: hipThreadExchangeStreamCaptureMode restore failed: %s",
+                  hipGetErrorString(res_err));
+    }
+  }
 #endif
   float* fp = static_cast<float*>(ptr);
   if (fp) per_dev[dev] = fp;
@@ -1045,13 +1074,27 @@ uint8_t* get_fp8_quant_scratch(backend::Stream& s, size_t need_bytes) {
   cur = slots[dev].ptr.load(std::memory_order_relaxed);
   if (cur) return cur;
   cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-  (void)cudaThreadExchangeStreamCaptureMode(&mode);
+  const cudaError_t ex_err = cudaThreadExchangeStreamCaptureMode(&mode);
+  if (ex_err != cudaSuccess) {
+    TS_LOG_WARN("get_fp8_quant_scratch: cudaThreadExchangeStreamCaptureMode enter failed: %s",
+                cudaGetErrorString(ex_err));
+  }
   void* p = nullptr;
-  if (cudaMalloc(&p, Fp8QuantScratch::kCapBytes) == cudaSuccess) {
+  const cudaError_t alloc_err = cudaMalloc(&p, Fp8QuantScratch::kCapBytes);
+  if (alloc_err == cudaSuccess) {
     cur = static_cast<uint8_t*>(p);
     slots[dev].ptr.store(cur, std::memory_order_release);
+  } else {
+    TS_LOG_WARN("get_fp8_quant_scratch: cudaMalloc(%zu) failed: %s",
+                Fp8QuantScratch::kCapBytes, cudaGetErrorString(alloc_err));
   }
-  (void)cudaThreadExchangeStreamCaptureMode(&mode);
+  if (ex_err == cudaSuccess) {
+    const cudaError_t res_err = cudaThreadExchangeStreamCaptureMode(&mode);
+    if (res_err != cudaSuccess) {
+      TS_LOG_WARN("get_fp8_quant_scratch: cudaThreadExchangeStreamCaptureMode restore failed: %s",
+                  cudaGetErrorString(res_err));
+    }
+  }
   return cur;
 }
 
@@ -1666,7 +1709,11 @@ CublasLtFp8Ctx* get_cublaslt_fp8_ctx() {
   std::lock_guard<std::mutex> lock(mu);
   if (!ctx.handle && !ctx.init_failed) {
     cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-    (void)cudaThreadExchangeStreamCaptureMode(&mode);
+    const cudaError_t ex_err = cudaThreadExchangeStreamCaptureMode(&mode);
+    if (ex_err != cudaSuccess) {
+      TS_LOG_WARN("get_cublaslt_fp8_ctx: cudaThreadExchangeStreamCaptureMode enter failed: %s",
+                  cudaGetErrorString(ex_err));
+    }
     void* p_ws = nullptr;
     void* p_ty = nullptr;
     cublasLtHandle_t h = nullptr;
@@ -1677,12 +1724,27 @@ CublasLtFp8Ctx* get_cublaslt_fp8_ctx() {
       ctx.tmp_y = static_cast<uint16_t*>(p_ty);
       ctx.handle = h;
     } else {
-      if (p_ws) cudaFree(p_ws);
-      if (p_ty) cudaFree(p_ty);
-      if (h) cublasLtDestroy(h);
+      if (p_ws) {
+        const cudaError_t f_err = cudaFree(p_ws);
+        if (f_err != cudaSuccess) TS_LOG_WARN("get_cublaslt_fp8_ctx: cudaFree(ws) failed: %s", cudaGetErrorString(f_err));
+      }
+      if (p_ty) {
+        const cudaError_t f_err = cudaFree(p_ty);
+        if (f_err != cudaSuccess) TS_LOG_WARN("get_cublaslt_fp8_ctx: cudaFree(tmp_y) failed: %s", cudaGetErrorString(f_err));
+      }
+      if (h) {
+        const cublasStatus_t d_err = cublasLtDestroy(h);
+        if (d_err != CUBLAS_STATUS_SUCCESS) TS_LOG_WARN("get_cublaslt_fp8_ctx: cublasLtDestroy failed (%d)", static_cast<int>(d_err));
+      }
       ctx.init_failed = true;
     }
-    (void)cudaThreadExchangeStreamCaptureMode(&mode);
+    if (ex_err == cudaSuccess) {
+      const cudaError_t res_err = cudaThreadExchangeStreamCaptureMode(&mode);
+      if (res_err != cudaSuccess) {
+        TS_LOG_WARN("get_cublaslt_fp8_ctx: cudaThreadExchangeStreamCaptureMode restore failed: %s",
+                    cudaGetErrorString(res_err));
+      }
+    }
   }
   return ctx.handle ? &ctx : nullptr;
 }
@@ -1727,7 +1789,17 @@ bool try_launch_fp8_cublaslt(backend::Stream& s, const GemmParams& p, const dev:
       cublasLtMatmulPreference_t pref = nullptr;
       if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) break;
       size_t ws_sz = CublasLtFp8Ctx::kWsBytes;
-      cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_sz, sizeof(ws_sz));
+      const cublasStatus_t pref_err =
+          cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_sz, sizeof(ws_sz));
+      if (pref_err != CUBLAS_STATUS_SUCCESS) {
+        TS_LOG_WARN("try_launch_fp8_cublaslt: cublasLtMatmulPreferenceSetAttribute failed (%d)",
+                    static_cast<int>(pref_err));
+        const cublasStatus_t d_err = cublasLtMatmulPreferenceDestroy(pref);
+        if (d_err != CUBLAS_STATUS_SUCCESS) {
+          TS_LOG_WARN("try_launch_fp8_cublaslt: cublasLtMatmulPreferenceDestroy failed (%d)", static_cast<int>(d_err));
+        }
+        break;
+      }
 
       constexpr int kReqAlgos = 8;
       cublasLtMatmulHeuristicResult_t results[kReqAlgos]{};
@@ -1735,7 +1807,10 @@ bool try_launch_fp8_cublaslt(backend::Stream& s, const GemmParams& p, const dev:
 
       // Enable FP8 fast accumulation first so Ada/Hopper/Blackwell Tensor Cores can select high-throughput tiles.
       auto try_heuristic = [&](int8_t fast_accum) -> bool {
-        (void)cublasLtMatmulDescSetAttribute(built.desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum, sizeof(fast_accum));
+        if (cublasLtMatmulDescSetAttribute(built.desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum,
+                                           sizeof(fast_accum)) != CUBLAS_STATUS_SUCCESS) {
+          return false;
+        }
         found = 0;
         const cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(ctx->handle, built.desc, built.layA, built.layB,
                                                                  built.layD, built.layD, pref, kReqAlgos, results, &found);
@@ -1752,7 +1827,10 @@ bool try_launch_fp8_cublaslt(backend::Stream& s, const GemmParams& p, const dev:
       if (try_heuristic(1) || try_heuristic(0)) {
         built.valid = true;
       }
-      cublasLtMatmulPreferenceDestroy(pref);
+      const cublasStatus_t d_err = cublasLtMatmulPreferenceDestroy(pref);
+      if (d_err != CUBLAS_STATUS_SUCCESS) {
+        TS_LOG_WARN("try_launch_fp8_cublaslt: cublasLtMatmulPreferenceDestroy failed (%d)", static_cast<int>(d_err));
+      }
     } while (false);
 
     if (!built.valid) destroy_fp8_lt_plan(built);
@@ -1882,12 +1960,26 @@ uint8_t* get_hip_fp8_quant_scratch() {
   std::lock_guard<std::mutex> lock(mu);
   if (!slots[dev].ptr) {
     hipStreamCaptureMode mode = hipStreamCaptureModeRelaxed;
-    (void)hipThreadExchangeStreamCaptureMode(&mode);
-    void* p = nullptr;
-    if (hipMalloc(&p, HipFp8QuantScratch::kCapBytes) == hipSuccess) {
-      slots[dev].ptr = static_cast<uint8_t*>(p);
+    const hipError_t ex_err = hipThreadExchangeStreamCaptureMode(&mode);
+    if (ex_err != hipSuccess) {
+      TS_LOG_WARN("get_hip_fp8_quant_scratch: hipThreadExchangeStreamCaptureMode enter failed: %s",
+                  hipGetErrorString(ex_err));
     }
-    (void)hipThreadExchangeStreamCaptureMode(&mode);
+    void* p = nullptr;
+    const hipError_t alloc_err = hipMalloc(&p, HipFp8QuantScratch::kCapBytes);
+    if (alloc_err == hipSuccess) {
+      slots[dev].ptr = static_cast<uint8_t*>(p);
+    } else {
+      TS_LOG_WARN("get_hip_fp8_quant_scratch: hipMalloc(%zu) failed: %s",
+                  HipFp8QuantScratch::kCapBytes, hipGetErrorString(alloc_err));
+    }
+    if (ex_err == hipSuccess) {
+      const hipError_t res_err = hipThreadExchangeStreamCaptureMode(&mode);
+      if (res_err != hipSuccess) {
+        TS_LOG_WARN("get_hip_fp8_quant_scratch: hipThreadExchangeStreamCaptureMode restore failed: %s",
+                    hipGetErrorString(res_err));
+      }
+    }
   }
   return slots[dev].ptr;
 }
@@ -2273,6 +2365,60 @@ Status fp8_gemm(backend::Stream& s, const Fp8Args& a) {
   if (p.m <= gemm_detail::SmallTile::kBM && p.k % gemm_detail::SmallTile::kKB == 0)
     return gemm_detail::launch<gemm_detail::SmallTile, dev::RuntimeShape, fp8_detail::Fp8Source<gemm_detail::SmallTile>>(s, p);
   return gemm_detail::launch<gemm_detail::BigTile, dev::RuntimeShape, fp8_detail::Fp8Source<gemm_detail::BigTile>>(s, p);
+}
+
+void fp8_warm_cublaslt() {
+#if defined(TS_DEVICE_CUDA) && defined(TS_HAVE_CUBLASLT)
+  if (auto* ctx = fp8_detail::get_cublaslt_fp8_ctx()) {
+    // Trigger one tiny E4M3 cuBLASLt matmul so handle/workspace/FP8 module load finishes during model load.
+    cublasLtMatmulDesc_t desc = nullptr;
+    cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layD = nullptr;
+    cublasLtMatmulPreference_t pref = nullptr;
+    if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS) {
+      const cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+      const int8_t fast_accum = 1;
+      const bool attrs_ok =
+          cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum, sizeof(fast_accum)) ==
+              CUBLAS_STATUS_SUCCESS;
+      const size_t ws_sz = fp8_detail::CublasLtFp8Ctx::kWsBytes;
+      if (attrs_ok &&
+          cublasLtMatrixLayoutCreate(&layA, CUDA_R_8F_E4M3, 256, 256, 256) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatrixLayoutCreate(&layB, CUDA_R_8F_E4M3, 256, 256, 256) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatrixLayoutCreate(&layD, CUDA_R_16BF, 256, 256, 256) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_sz, sizeof(ws_sz)) ==
+              CUBLAS_STATUS_SUCCESS) {
+        cublasLtMatmulHeuristicResult_t res{};
+        int returned = 0;
+        if (cublasLtMatmulAlgoGetHeuristic(ctx->handle, desc, layA, layB, layD, layD, pref, 1, &res, &returned) ==
+                CUBLAS_STATUS_SUCCESS &&
+            returned > 0) {
+          const float alpha = 1.0f, beta = 0.0f;
+          const uint8_t* a_ptr = reinterpret_cast<const uint8_t*>(ctx->tmp_y);
+          const uint8_t* b_ptr = a_ptr + 65536;
+          uint16_t* d_ptr = ctx->tmp_y + 65536;
+          const cublasStatus_t mm_err =
+              cublasLtMatmul(ctx->handle, desc, &alpha, a_ptr, layA, b_ptr, layB, &beta, d_ptr, layD, d_ptr, layD,
+                             &res.algo, ctx->ws, ws_sz, nullptr);
+          if (mm_err != CUBLAS_STATUS_SUCCESS) {
+            TS_LOG_WARN("fp8_warm_cublaslt: cublasLtMatmul failed (%d)", static_cast<int>(mm_err));
+          }
+          const cudaError_t sync_err = cudaStreamSynchronize(nullptr);
+          if (sync_err != cudaSuccess) {
+            TS_LOG_WARN("fp8_warm_cublaslt: cudaStreamSynchronize failed: %s", cudaGetErrorString(sync_err));
+          }
+        }
+      }
+    }
+    if (pref) cublasLtMatmulPreferenceDestroy(pref);
+    if (layD) cublasLtMatrixLayoutDestroy(layD);
+    if (layB) cublasLtMatrixLayoutDestroy(layB);
+    if (layA) cublasLtMatrixLayoutDestroy(layA);
+    if (desc) cublasLtMatmulDescDestroy(desc);
+  }
+#endif
 }
 
 }  // namespace blocks

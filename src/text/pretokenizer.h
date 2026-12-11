@@ -31,8 +31,10 @@ extern const char kQwen3SplitPattern[];
 extern const char kIcuQwen3SplitPattern[];
 extern const char kQwen35SplitPattern[];
 extern const char kIcuQwen35SplitPattern[];
+extern const char kMiniCpm5SplitPattern[];
+extern const char kIcuMiniCpm5SplitPattern[];
 
-enum class SplitKind { kInkling, kQwen3, kQwen35 };
+enum class SplitKind { kInkling, kQwen3, kQwen35, kMiniCpm5 };
 
 struct PieceRange {
   uint32_t begin;
@@ -50,13 +52,15 @@ class Pretokenizer {
 
  private:
   Pretokenizer() = default;
-  URegularExpression* acquire() const;
-  void release(URegularExpression* re) const;
+  URegularExpression* acquire(URegularExpression* proto, std::vector<URegularExpression*>& pool) const;
+  void release(URegularExpression* re, std::vector<URegularExpression*>& pool) const;
 
   URegularExpression* prototype_ = nullptr;
+  URegularExpression* stage1_prototype_ = nullptr;
   bool split_digits_ = false;
   mutable std::mutex mu_;
   mutable std::vector<URegularExpression*> free_;
+  mutable std::vector<URegularExpression*> stage1_free_;
 };
 
 }  // namespace text

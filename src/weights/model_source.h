@@ -53,6 +53,10 @@ class ModelSource {
   virtual const std::string& generation_text() const = 0;  // generation_config.json
   // The content of a tokenizer or template file (the names of HfFolder::text_file). kNotFound if the model has none.
   virtual Result<std::string> text(const std::string& name) const = 0;
+  // Base pointer of a single-file mmap backing all tensors (nullptr for multi-file HF folders or memory-only).
+  virtual const uint8_t* file_mmap_base() const { return nullptr; }
+  // Advises the OS to drop clean file-backed mmap pages from the page cache after weights have been uploaded.
+  virtual void drop_page_cache() const {}
 
  protected:
   ModelSource() = default;

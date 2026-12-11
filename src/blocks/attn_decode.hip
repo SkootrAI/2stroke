@@ -1009,7 +1009,10 @@ Status launch(backend::Stream& stream, const Params& p) {
   dyn_smem = static_cast<size_t>(kMergeLds) * sizeof(float);
   static std::atomic<uint32_t> smem_inited{0};
   int dev_id = 0;
-  (void)cudaGetDevice(&dev_id);
+  const cudaError_t dev_err = cudaGetDevice(&dev_id);
+  if (dev_err != cudaSuccess) {
+    return device_error("attn_decode: cudaGetDevice failed: %s", cudaGetErrorString(dev_err));
+  }
   const uint32_t bit = (dev_id >= 0 && dev_id < 32) ? (1u << dev_id) : 0u;
   if (bit == 0u || (smem_inited.load(std::memory_order_acquire) & bit) == 0u) {
 #if defined(TS_ATTN_KV)
@@ -1021,7 +1024,11 @@ Status launch(backend::Stream& stream, const Params& p) {
                                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                  static_cast<int>(dyn_smem));
 #endif
-    if (err == cudaSuccess && bit != 0u) smem_inited.fetch_or(bit, std::memory_order_release);
+    if (err != cudaSuccess) {
+      return device_error("attn_decode: cudaFuncSetAttribute(MaxDynamicSharedMemorySize=%zu) failed: %s",
+                          dyn_smem, cudaGetErrorString(err));
+    }
+    if (bit != 0u) smem_inited.fetch_or(bit, std::memory_order_release);
   }
 #endif
 #if defined(TS_ATTN_KV)

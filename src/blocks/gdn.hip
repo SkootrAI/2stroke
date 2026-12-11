@@ -5,6 +5,7 @@
 #include <mutex>
 
 #include "blocks/block_device.h"
+#include "core/log.h"
 
 namespace ts {
 namespace blocks {
@@ -225,14 +226,42 @@ void* gdn_dev_malloc_relaxed(size_t bytes) {
   void* ptr = nullptr;
 #if defined(TS_DEVICE_CUDA)
   cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-  (void)cudaThreadExchangeStreamCaptureMode(&mode);
-  if (cudaMalloc(&ptr, bytes) != cudaSuccess) ptr = nullptr;
-  (void)cudaThreadExchangeStreamCaptureMode(&mode);
+  const cudaError_t ex_err = cudaThreadExchangeStreamCaptureMode(&mode);
+  if (ex_err != cudaSuccess) {
+    TS_LOG_WARN("gdn_dev_malloc_relaxed: cudaThreadExchangeStreamCaptureMode enter failed: %s",
+                cudaGetErrorString(ex_err));
+  }
+  const cudaError_t alloc_err = cudaMalloc(&ptr, bytes);
+  if (alloc_err != cudaSuccess) {
+    TS_LOG_WARN("gdn_dev_malloc_relaxed: cudaMalloc(%zu) failed: %s", bytes, cudaGetErrorString(alloc_err));
+    ptr = nullptr;
+  }
+  if (ex_err == cudaSuccess) {
+    const cudaError_t res_err = cudaThreadExchangeStreamCaptureMode(&mode);
+    if (res_err != cudaSuccess) {
+      TS_LOG_WARN("gdn_dev_malloc_relaxed: cudaThreadExchangeStreamCaptureMode restore failed: %s",
+                  cudaGetErrorString(res_err));
+    }
+  }
 #else
   hipStreamCaptureMode mode = hipStreamCaptureModeRelaxed;
-  (void)hipThreadExchangeStreamCaptureMode(&mode);
-  if (hipMalloc(&ptr, bytes) != hipSuccess) ptr = nullptr;
-  (void)hipThreadExchangeStreamCaptureMode(&mode);
+  const hipError_t ex_err = hipThreadExchangeStreamCaptureMode(&mode);
+  if (ex_err != hipSuccess) {
+    TS_LOG_WARN("gdn_dev_malloc_relaxed: hipThreadExchangeStreamCaptureMode enter failed: %s",
+                hipGetErrorString(ex_err));
+  }
+  const hipError_t alloc_err = hipMalloc(&ptr, bytes);
+  if (alloc_err != hipSuccess) {
+    TS_LOG_WARN("gdn_dev_malloc_relaxed: hipMalloc(%zu) failed: %s", bytes, hipGetErrorString(alloc_err));
+    ptr = nullptr;
+  }
+  if (ex_err == hipSuccess) {
+    const hipError_t res_err = hipThreadExchangeStreamCaptureMode(&mode);
+    if (res_err != hipSuccess) {
+      TS_LOG_WARN("gdn_dev_malloc_relaxed: hipThreadExchangeStreamCaptureMode restore failed: %s",
+                  hipGetErrorString(res_err));
+    }
+  }
 #endif
   return ptr;
 }
@@ -2412,10 +2441,25 @@ Status bf16_tiny_n_mma(backend::Stream& stream, const uint16_t* w, const uint16_
         std::lock_guard<std::mutex> lock(sk_mu);
         if (!sk_buf[dev]) {
           cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-          (void)cudaThreadExchangeStreamCaptureMode(&mode);
+          const cudaError_t ex_err = cudaThreadExchangeStreamCaptureMode(&mode);
+          if (ex_err != cudaSuccess) {
+            TS_LOG_WARN("bf16_tiny_n_mma: cudaThreadExchangeStreamCaptureMode enter failed: %s",
+                        cudaGetErrorString(ex_err));
+          }
           void* ptr = nullptr;
-          if (cudaMalloc(&ptr, kSplitK * 64 * 256 * sizeof(float)) == cudaSuccess) sk_buf[dev] = static_cast<float*>(ptr);
-          (void)cudaThreadExchangeStreamCaptureMode(&mode);
+          const cudaError_t alloc_err = cudaMalloc(&ptr, kSplitK * 64 * 256 * sizeof(float));
+          if (alloc_err == cudaSuccess) {
+            sk_buf[dev] = static_cast<float*>(ptr);
+          } else {
+            TS_LOG_WARN("bf16_tiny_n_mma: cudaMalloc failed: %s", cudaGetErrorString(alloc_err));
+          }
+          if (ex_err == cudaSuccess) {
+            const cudaError_t res_err = cudaThreadExchangeStreamCaptureMode(&mode);
+            if (res_err != cudaSuccess) {
+              TS_LOG_WARN("bf16_tiny_n_mma: cudaThreadExchangeStreamCaptureMode restore failed: %s",
+                          cudaGetErrorString(res_err));
+            }
+          }
         }
       }
       if (sk_buf[dev]) {

@@ -452,6 +452,67 @@ kernel void dk_fill_verify_meta_k(device const int32_t* d_row_seq [[buffer(0)]],
   tok_meta[2 * p.cap + size_t(t)] = i * p.rows + b;
 }
 
+struct AddBiasSlotsP {
+  int32_t rows;
+  int32_t S;
+  int32_t k;
+};
+
+kernel void dk_add_bias_slots_k(device const uint16_t* y [[buffer(0)]],
+                                device const float* b_out [[buffer(1)]],
+                                device uint16_t* y_bias [[buffer(2)]],
+                                constant AddBiasSlotsP& p [[buffer(3)]],
+                                uint tid [[thread_position_in_threadgroup]],
+                                uint bid [[threadgroup_position_in_grid]]) {
+  const int slot = int(bid);
+  if (slot >= p.rows * p.k) return;
+  const int j = slot / p.rows + 1;
+  const int r = slot % p.rows;
+  device const uint16_t* src = y + (size_t(r) * size_t(p.S) + size_t(j)) * H;
+  device uint16_t* dst = y_bias + size_t(slot) * H;
+  for (int h = int(tid); h < H; h += 256) {
+    dst[h] = tobf(bf(src[h]) + b_out[h]);
+  }
+}
+
+struct MarkovStepUP {
+  int32_t rows;
+  int32_t j;
+};
+
+kernel void dk_markov_step_u_k(device const float* rnn_out [[buffer(0)]],
+                               device const float* rnn_bias [[buffer(1)]],
+                               device float* state [[buffer(2)]],
+                               device uint16_t* u_out [[buffer(3)]],
+                               constant MarkovStepUP& p [[buffer(4)]],
+                               uint tid [[thread_position_in_threadgroup]],
+                               uint bid [[threadgroup_position_in_grid]]) {
+  const int r = int(bid);
+  const int t = int(tid);
+  if (r >= p.rows || t >= kRank) return;
+  device const float* ro = rnn_out + size_t(r) * (3 * kRank);
+  const float g = rbf(ro[t] + rnn_bias[t]);
+  const float c = rbf(ro[kRank + t] + rnn_bias[kRank + t]);
+  const float o = rbf(ro[2 * kRank + t] + rnn_bias[2 * kRank + t]);
+  const float sg = 1.0f / (1.0f + exp(-g));
+  const float sold = (p.j == 1) ? 0.0f : state[size_t(r) * kRank + size_t(t)];
+  state[size_t(r) * kRank + size_t(t)] = sg * sold + (1.0f - sg) * tanh(c);
+  u_out[size_t(r) * kRank + size_t(t)] = tobf(tanh(o));
+}
+
+kernel void dk_softcap_inplace_k(device float* logits [[buffer(0)]],
+                                 uint2 tid2 [[thread_position_in_threadgroup]],
+                                 uint2 bid [[threadgroup_position_in_grid]],
+                                 uint2 tg2 [[threads_per_threadgroup]],
+                                 uint2 grid2 [[threadgroups_per_grid]]) {
+  const size_t row = size_t(bid.y);
+  const int stride = int(grid2.x * tg2.x);
+  for (int i = int(bid.x * tg2.x + tid2.x); i < kVocab; i += stride) {
+    const float v = logits[row * kLogitsLd + size_t(i)];
+    logits[row * kLogitsLd + size_t(i)] = 30.0f * tanh(v * (1.0f / 30.0f));
+  }
+}
+
 struct SelectP {
   int32_t j;
   int32_t target_ld;
@@ -895,6 +956,61 @@ Status select(backend::Stream& s, const SelectArgs& a) {
   d.num_bufs = 5;
   d.bytes = bytes;
   d.num_bytes = 1;
+  return mtl::dispatch(s, d);
+}
+
+Status add_bias_slots(backend::Stream& s, const uint16_t* y, const float* b_out, uint16_t* y_bias,
+                      int rows, int S, int k) {
+  if (rows <= 0 || S <= 0 || k <= 0 || !y || !b_out || !y_bias)
+    return invalid_argument("dk::add_bias_slots: bad arguments");
+  struct { int32_t rows, S, k; } p{rows, S, k};
+  mtl::BufferArg bufs[3] = {{0, y}, {1, b_out}, {2, y_bias}};
+  mtl::BytesArg bytes[1] = {{3, &p, sizeof(p)}};
+  mtl::Dispatch d;
+  d.library_name = kLib;
+  d.msl_source = kDraftMsl;
+  d.kernel_name = "dk_add_bias_slots_k";
+  d.grid[0] = static_cast<uint32_t>(rows * k);
+  d.tg[0] = 256;
+  d.bufs = bufs;
+  d.num_bufs = 3;
+  d.bytes = bytes;
+  d.num_bytes = 1;
+  return mtl::dispatch(s, d);
+}
+
+Status markov_step_u(backend::Stream& s, const float* rnn_out, const float* rnn_bias, float* state,
+                     uint16_t* u_out, int rows, int j) {
+  if (rows <= 0 || j < 1 || !rnn_out || !rnn_bias || !state || !u_out)
+    return invalid_argument("dk::markov_step_u: bad arguments");
+  struct { int32_t rows, j; } p{rows, j};
+  mtl::BufferArg bufs[4] = {{0, rnn_out}, {1, rnn_bias}, {2, state}, {3, u_out}};
+  mtl::BytesArg bytes[1] = {{4, &p, sizeof(p)}};
+  mtl::Dispatch d;
+  d.library_name = kLib;
+  d.msl_source = kDraftMsl;
+  d.kernel_name = "dk_markov_step_u_k";
+  d.grid[0] = static_cast<uint32_t>(rows);
+  d.tg[0] = kRank;
+  d.bufs = bufs;
+  d.num_bufs = 4;
+  d.bytes = bytes;
+  d.num_bytes = 1;
+  return mtl::dispatch(s, d);
+}
+
+Status softcap_inplace(backend::Stream& s, float* logits, int rows) {
+  if (rows <= 0 || !logits) return invalid_argument("dk::softcap_inplace: bad arguments");
+  mtl::BufferArg bufs[1] = {{0, logits}};
+  mtl::Dispatch d;
+  d.library_name = kLib;
+  d.msl_source = kDraftMsl;
+  d.kernel_name = "dk_softcap_inplace_k";
+  d.grid[0] = backend::div_up<uint32_t>(model::kVocab, 256 * 8);
+  d.grid[1] = static_cast<uint32_t>(rows);
+  d.tg[0] = 256;
+  d.bufs = bufs;
+  d.num_bufs = 1;
   return mtl::dispatch(s, d);
 }
 

@@ -31,6 +31,7 @@ struct CreateOptions {
   bool allow_untested = false;  // --allow-untested-model
   lm::KvType kv_type = lm::KvType::kFp16;
   NgramOffload ngram_offload = NgramOffload::kAuto;  // --ngram-offload=auto|gpu|ram|disk
+  bool spec_enabled = false;  // --spec / --spec-tokens (gates optional drafter weight loading)
   // The tokenizer's id count. Needed for a model without a compiled profile; checked against the profile otherwise.
   int tokenizer_ids = 0;
 };

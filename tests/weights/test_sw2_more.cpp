@@ -100,7 +100,7 @@ TEST(sw2_packed_files_have_the_umask_mode) {
     REQUIRE_OK(r);
     struct stat st;
     REQUIRE(::stat(r->path.c_str(), &st) == 0);
-    CHECK_EQ(st.st_mode & 0777, 0666u & ~mask);
+    CHECK_EQ(static_cast<unsigned>(st.st_mode & 0777), 0666u & ~static_cast<unsigned>(mask));
   }
 }
 

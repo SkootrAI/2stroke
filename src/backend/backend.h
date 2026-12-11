@@ -95,6 +95,8 @@ class Stream {
  public:
   virtual ~Stream() = default;
   virtual Status synchronize() = 0;
+  // Submit queued device work asynchronously without blocking the calling thread (no-op if immediate).
+  virtual void flush() {}
   // Synchronizes and replaces the native stream, which frees what the runtime still holds for its finished work. The
   // object stays the same; native_handle() changes. Not during a capture.
   virtual Status recycle() = 0;

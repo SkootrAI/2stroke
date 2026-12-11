@@ -1,6 +1,16 @@
 # Changelog
 
-Versions use `YYYY.MM.DD` (with a letter suffix for a second release on the same day).
+## v2026.12.11
+
+### Highlights
+
+- **MiniCPM5-15B-A2.5B & Nanbeige4.3-3B across all three backends:** Added `Q6_g128` decode GEMV + double-buffered 128x128x64 WMMA prefill GEMM and `NF4_g64` grouped WMMA prefill + vectorized decode kernels on AMD ROCm and NVIDIA CUDA alongside Apple Metal, plus DSpark/DFlash2 speculative decoding support.
+- **Modular MoE kernel architecture:** Split generic sparse MoE kernels out of `qwen4_ops.hip` into a shared `moe_ops.hip` module (`blocks/moe_ops.h`) used across Qwen4 and MiniCPM5.
+- **Factored Inkling-2-Mini draft LM head:** Precomputes `LM_head * W_out` (`Q8_g128`) at load time and batches `LM_head * (y + b_out)` once per draft round (~3.9x less draft LM-head DRAM traffic at `k=7`) across Metal, ROCm, and CUDA.
+- **Apple Metal decode optimizations:** Fixed `get_scratch` returning null during Metal graph warmup (unlocking `attn_decode_gqa_k` inside warmed decode graphs), added a 64-block parallel `float4` argmax sampler (`~30x` faster greedy sampling), and added a 64-thread `8x16` simdgroup MMA FP8 kernel (`fp8_gemm_sg8x16_lin_k`) eliminating register spilling at `B=5..8`.
+- **Qwen3.8-27B MTP & SenseNova speedups across all backends:** Verified Qwen3.8-27B NVFP4 MTP (`+43%` to `+149%` over plain decode across AMD R9700, AMD Strix Halo, Apple M1 Ultra, and NVIDIA RTX PRO 6000) and updated SenseNova-Loop-9B benchmarks across all three backends including Apple M1 Ultra.
+- **Constrained tool calling & streaming reliability:** Fixed constrained `tool_choice: "required"` infinite-loop framing after `</tool_call>` and expanded the smoke test suite (`tools/model_smoke_check.py`) to verify SSE streaming chat, streaming tool calls, multi-turn tool round-trips, and multi-line HTML/code arguments.
+- **Hardening & test coverage:** Replaced 81 unchecked GPU API calls with error checks across `.hip` kernels, added catch-all exception handling to all scheduler/worker background threads, fixed `KvPool::init_pool` stream synchronization, added `spec_decode_host` and `metal_ops_gpu` unit test suites, and brought `tools/pre_release_check.sh` to 51/51 passing host tests + fuzz replays.
 
 ## v2026.12.07b
 

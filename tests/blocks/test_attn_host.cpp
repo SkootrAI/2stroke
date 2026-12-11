@@ -376,13 +376,18 @@ TEST(attn_refusals) {
   CHECK(bad_shape({32, 0, 128}));
   CHECK(bad_shape({32, 8, 64}));
   CHECK(bad_shape({32, 8, 96}));
-  CHECK(bad_shape({64, 8, 128}));  // 8 queries a KV head
+  CHECK(!bad_shape({64, 8, 128}));  // 8 queries a KV head
+  CHECK(bad_shape({(kMaxQueriesPerGroup + 1) * 8, 8, 128}));
   {
     AttnOptions x;
     x.rope_pairs = RopePairs::kAdjacent;
     CHECK(!attn_check(s, x, a).is_ok());
     x = {};
     x.rot_dim = 32;
+    CHECK(attn_check(s, x, a).is_ok());
+    x.rot_dim = 31;
+    CHECK(!attn_check(s, x, a).is_ok());
+    x.rot_dim = 130;
     CHECK(!attn_check(s, x, a).is_ok());
     x.rot_dim = 128;
     CHECK(attn_check(s, x, a).is_ok());

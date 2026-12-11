@@ -1,5 +1,6 @@
 #include "lm/lm_engine.h"
 
+#include "blocks/fp8.h"
 #include "blocks/nvfp4.h"
 
 #include <map>
@@ -13,6 +14,13 @@
 #include "lm/lm_runner.h"
 
 namespace ts {
+namespace blocks {
+// Weak fallbacks so host-only test binaries linking twostroke_lm without device
+// block libraries still link cleanly; overridden by nvfp4_gemm.hip / fp8.hip / metal_linear.cpp.
+__attribute__((weak)) void nvfp4_warm_cublaslt() {}
+__attribute__((weak)) void fp8_warm_cublaslt() {}
+}  // namespace blocks
+
 namespace lm {
 
 namespace {
@@ -99,6 +107,7 @@ Result<std::unique_ptr<engine::Engine>> create_lm_engine(backend::Device& device
   if (options.warm_graphs_up_to > 0) {
     Timer t;
     blocks::nvfp4_warm_cublaslt();
+    blocks::fp8_warm_cublaslt();
     TS_RETURN_IF_ERROR(core->warm_graphs(options.warm_graphs_up_to).with_context("warming decode graphs"));
     TS_LOG_INFO("lm: %zu decode graphs warm in %.1f s", core->graphs(), t.elapsed_s());
   }

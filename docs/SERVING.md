@@ -126,4 +126,25 @@ When a reasoning budget is reached, 2stroke closes the thinking block cleanly an
 
 - **Privacy:** No prompt or completion text is logged unless `--debug-log=content` is explicitly enabled.
 - **Shutdown:** `SIGINT` and `SIGTERM` cancel active requests cleanly (`finish_reason: "cancelled"`) and drain the server.
-- **Stream recycling:** Set `TWOSTROKE_STREAM_RECYCLE=0` to disable periodic HIP stream recycling if desired.
+
+## Environment variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `TWOSTROKE_LOG` | `info` | Log level (`error`, `warn`, `info`, `debug`, `trace`). |
+| `TWOSTROKE_STREAM_RECYCLE` | backend default (`32768` on HIP) | Steps between periodic HIP stream recycles (`0` disables). |
+| `HIP_ENABLE_DEFERRED_LOADING` | `0` (set by 2stroke on HIP) | Disables deferred HIP kernel loading to avoid first-use stalls; explicit env value overrides. |
+| `HSA_ENABLE_SDMA` | `0` (set by 2stroke on HIP) | Disables ROCm SDMA engines for H2D/D2H copies to avoid GFX1201 queue hangs; explicit env value overrides. |
+| `TS_QWEN4_QSA` | `1` (on CUDA, ROCm, Metal) | Enables Qwen4 QSA block-4 sparse prefill (`0` forces dense prefill). |
+| `TS_PROMPT_LOOKUP` | `-1` (disabled) | Enables prompt-lookup speculative drafting when set `>= 0`. |
+| `TS_DRAFT_HEAD_ROWS` | auto | Overrides draft LM head row chunking for Qwen4 MTP. |
+| `TS_MTL_GQA_DECODE` | auto | Overrides Metal GQA decode kernel selection. |
+| `TS_MTL_EARLY_FLUSH` | `0` | Flushes Metal command buffers earlier during decode (`1` enables). |
+| `TS_MTL_PROFILE` | `0` | Enables Metal per-pass timing output (`1` enables). |
+| `TWOSTROKE_INKLING_DENSE` | unset | Forces dense path for Inkling 2 Mini when set. |
+| `TWOSTROKE_HEAP_KEEP` | unset | Keeps host heap allocations across resets when set. |
+| `TWOSTROKE_REF_THREADS` | auto | Thread count for CPU reference kernels in host tests/tools. |
+| `TWOSTROKE_HF_ORG` | `SkootrAI` | Default Hugging Face org for `2stroke pull` / `catalog`. |
+| `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN` | unset | Hugging Face authentication token for gated or private repos. |
+| `GITHUB_TOKEN` | unset | GitHub token for `2stroke update` release API queries. |
+| `TWOSTROKE_REF` / `TWOSTROKE_UPDATE_URL` | release default | Overrides git ref or URL used by `2stroke update`. |

@@ -880,18 +880,26 @@ TEST(hf_profiles) {
   // Every field counts: a base model has the same sizes and another end token.
   p.config.eos_token_id = 6;
   CHECK_REFUSED(detect_status(m, o), kNoSupport, "no known model");
-  // The built-in list includes Qwen3-8B (with 4 NVFP4 runs), Qwen3.5, Gemma 4, SenseNova-Loop, and Inkling 2 Mini.
+  // The built-in list includes Qwen3-8B (with 5 NVFP4 runs), Qwen3.5, Gemma 4, SenseNova-Loop, and Inkling 2 Mini.
   REQUIRE(builtin_profiles().size >= 5u);
-  REQUIRE(builtin_profiles().data[0].num_runs == 4u);
+  REQUIRE(builtin_profiles().data[0].num_runs == 5u);
   for (Nvfp4Layout l : {Nvfp4Layout::kModelOpt, Nvfp4Layout::kCompressedTensors})
     for (const char* arch : {"gfx1201", "gfx1151"}) {
       int n = 0;
-      for (size_t i = 0; i < 4; ++i) {
+      for (size_t i = 0; i < builtin_profiles().data[0].num_runs; ++i) {
         const HfTestedRun& r = builtin_profiles().data[0].runs[i];
         n += r.formats == both && r.layout == l && std::string(r.arch) == arch;
       }
       CHECK_EQ(n, 1);
     }
+  {
+    int n = 0;
+    for (size_t i = 0; i < builtin_profiles().data[0].num_runs; ++i) {
+      const HfTestedRun& r = builtin_profiles().data[0].runs[i];
+      n += r.formats == both && r.layout == Nvfp4Layout::kModelOpt && std::string(r.arch) == "sm_120";
+    }
+    CHECK_EQ(n, 1);
+  }
 }
 
 // ---- refused: files ----------------------------------------------------------------------------------------
@@ -1437,12 +1445,15 @@ TEST(hf_refuses_tensors) {
                 }), kMissing, p + "mlp.up_proj.weight", "qweight I32[4, 48]", "qzeros I32[1, 6]");
   CHECK_REFUSED(with_config("quantization_config", *json::parse("{\"quant_method\":\"awq\",\"bits\":4}")), kNoSupport,
                 "\"awq\"", "NVFP4");
-  // FP8 is described exactly, and not supported by the family.
+  // FP8 is supported by the family; F16 is described exactly, and not supported.
   const std::string q = p + "self_attn.q_proj";
+  CHECK_EQ(detect_changed(false, [&](Model& m) {
+             m.tensors[q + ".weight"] = make("F8_E4M3", {64, 32}, 1);
+             m.tensors[q + ".weight_scale"] = make("F32", {64, 1}, 1);
+           }).to_string(), "OK");
   CHECK_REFUSED(detect_changed(false, [&](Model& m) {
-                  m.tensors[q + ".weight"] = make("F8_E4M3", {64, 32}, 1);
-                  m.tensors[q + ".weight_scale"] = make("F32", {64, 1}, 1);
-                }), kNoSupport, q, "FP8 [64, 32] one scale per row", "F8_E4M3[64, 32]", "F32[64, 1]", "BF16, F32, NVFP4");
+                  m.tensors[q + ".weight"] = make("F16", {64, 32}, 1);
+                }), kNoSupport, q, "F16 [64, 32]", "BF16, F32, NVFP4, FP8, Q8_0");
 }
 
 TEST(hf_describe_matrix) {

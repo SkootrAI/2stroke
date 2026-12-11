@@ -42,6 +42,15 @@ endif()
 
 # libFuzzer target for schema / tool-call compilation and the Matcher (-DTWOSTROKE_FUZZ=ON, clang;
 # use with ASan/UBSan). The constrain sources are compiled into the target for coverage.
+if(TARGET ICU::uc)
+  add_executable(twostroke_fuzz_schema_replay ${TS_ROOT}/fuzz/fuzz_schema.cpp ${TS_ROOT}/tests/constrain/test_util.cpp ${TS_ROOT}/fuzz/replay_main.cpp)
+  target_include_directories(twostroke_fuzz_schema_replay PRIVATE ${TS_ROOT}/tests)
+  target_link_libraries(twostroke_fuzz_schema_replay PRIVATE twostroke_constrain twostroke_server twostroke_core ICU::uc ICU::i18n)
+  add_dependencies(tests twostroke_fuzz_schema_replay)
+  add_test(NAME fuzz_schema_replay COMMAND twostroke_fuzz_schema_replay 2000 1 ${TS_ROOT}/fuzz/corpus/schema)
+  set_tests_properties(fuzz_schema_replay PROPERTIES LABELS host)
+endif()
+
 if(TWOSTROKE_FUZZ AND TARGET ICU::uc)
   add_executable(fuzz_schema ${TS_ROOT}/fuzz/fuzz_schema.cpp ${TS_ROOT}/tests/constrain/test_util.cpp
                              vocab.cpp regex.cpp schema.cpp machine.cpp matcher.cpp)

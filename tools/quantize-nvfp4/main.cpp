@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -158,6 +159,56 @@ bool should_quantize_inkling_q8(const StTensor& t) {
     return true;
   }
   return false;
+}
+
+bool is_minicpm5_routed_expert(const StTensor& t) {
+  if (t.shape.size() != 2) return false;
+  if (t.dtype != StDType::kBF16 && t.dtype != StDType::kF16 && t.dtype != StDType::kF32) return false;
+  if (t.shape[0] % 16 != 0 || t.shape[1] % 64 != 0) return false;
+  if (!contains(t.name, ".mlp.experts.")) return false;
+  return ends_with(t.name, ".gate_proj.weight") || ends_with(t.name, ".up_proj.weight") ||
+         ends_with(t.name, ".down_proj.weight");
+}
+
+bool is_minicpm5_dense_q8(const StTensor& t) {
+  if (t.shape.size() != 2 || t.dtype != StDType::kBF16) return false;
+  if (t.name == "lm_head.weight" || t.name == "model.embed_tokens.weight") return true;
+  if (contains(t.name, ".self_attn.") &&
+      (ends_with(t.name, ".q_proj.weight") || ends_with(t.name, ".k_proj.weight") ||
+       ends_with(t.name, ".v_proj.weight") || ends_with(t.name, ".o_proj.weight"))) {
+    return true;
+  }
+  if (contains(t.name, ".mlp.shared_experts.") &&
+      (ends_with(t.name, ".gate_proj.weight") || ends_with(t.name, ".up_proj.weight") ||
+       ends_with(t.name, ".down_proj.weight"))) {
+    return true;
+  }
+  if (starts_with(t.name, "model.layers.0.mlp.") &&
+      (ends_with(t.name, ".gate_proj.weight") || ends_with(t.name, ".up_proj.weight") ||
+       ends_with(t.name, ".down_proj.weight"))) {
+    return true;
+  }
+  return false;
+}
+
+bool is_dspark_nvfp4(const StTensor& t) {
+  if (t.shape.size() != 2) return false;
+  if (t.dtype != StDType::kBF16 && t.dtype != StDType::kF16 && t.dtype != StDType::kF32) return false;
+  if (t.shape[0] % 16 != 0 || t.shape[1] % 64 != 0) return false;
+  if (t.name == "fc.weight" || t.name == "markov_head.markov_w1.weight" ||
+      t.name == "markov_head.markov_w2.weight") {
+    return true;
+  }
+  return starts_with(t.name, "layers.") && contains(t.name, ".mlp.") &&
+         (ends_with(t.name, ".gate_proj.weight") || ends_with(t.name, ".up_proj.weight") ||
+          ends_with(t.name, ".down_proj.weight"));
+}
+
+bool is_dspark_q8(const StTensor& t) {
+  if (t.shape.size() != 2 || t.dtype != StDType::kBF16) return false;
+  return starts_with(t.name, "layers.") && contains(t.name, ".self_attn.") &&
+         (ends_with(t.name, ".q_proj.weight") || ends_with(t.name, ".k_proj.weight") ||
+          ends_with(t.name, ".v_proj.weight") || ends_with(t.name, ".o_proj.weight"));
 }
 
 struct OutTensor {
@@ -377,16 +428,125 @@ bool copy_aux_files(const std::string& in_dir, const std::string& out_dir) {
   return true;
 }
 
+bool emit_q8g(const StTensor& t, const std::string& out_name, int threads, std::vector<OutTensor>* outputs,
+              uint64_t* total_out_bytes) {
+  const int rows = static_cast<int>(t.shape[0]);
+  const int cols = static_cast<int>(t.shape[1]);
+  auto qr = kernels::dense::quantize_q8_bf16(reinterpret_cast<const uint16_t*>(t.data), rows, cols,
+                                             kernels::dense::kDefaultGroup, kernels::dense::QuantMethod::kMinMse,
+                                             threads);
+  if (!qr.is_ok()) {
+    std::fprintf(stderr, "error: quantize_q8_bf16 failed for %s: %s\n", out_name.c_str(), qr.status().message().c_str());
+    return false;
+  }
+  OutTensor w;
+  w.name = out_name;
+  w.dtype = StDType::kI8;
+  w.shape = t.shape;
+  w.nbytes = qr->q.size();
+  w.owned.resize(w.nbytes);
+  std::memcpy(w.owned.data(), qr->q.data(), w.nbytes);
+
+  OutTensor sc;
+  sc.name = out_name + "_q8_scale";
+  sc.dtype = StDType::kF32;
+  sc.shape = {rows, kernels::dense::groups_per_row(cols, kernels::dense::kDefaultGroup)};
+  sc.nbytes = qr->scales.size() * 4;
+  sc.owned.resize(sc.nbytes);
+  std::memcpy(sc.owned.data(), qr->scales.data(), sc.nbytes);
+
+  *total_out_bytes += w.nbytes + sc.nbytes;
+  outputs->push_back(std::move(w));
+  outputs->push_back(std::move(sc));
+  return true;
+}
+
+bool emit_nvfp4(const StTensor& t, const std::string& out_name, ThreadPool& pool, std::vector<OutTensor>* outputs,
+                uint64_t* total_out_bytes, QuantStats* total_stats) {
+  if (!ends_with(out_name, ".weight")) {
+    std::fprintf(stderr, "error: emit_nvfp4 expects '.weight' suffix, got '%s'\n", out_name.c_str());
+    return false;
+  }
+  const std::string base = out_name.substr(0, out_name.size() - 7);  // strip ".weight"
+  std::vector<uint8_t> codes, scales;
+  float S = 0.0f;
+  QuantStats st = quantize_matrix(t, pool, &codes, &scales, &S);
+  Status cs = blocks::nvfp4::check_shape(static_cast<int>(t.shape[0]), static_cast<int>(t.shape[1]), out_name.c_str());
+  if (cs.is_ok()) cs = blocks::nvfp4::check_s(S, out_name.c_str());
+  if (cs.is_ok()) cs = blocks::nvfp4::check_scales(scales.data(), scales.size(), out_name.c_str());
+  if (!cs.is_ok()) {
+    std::fprintf(stderr, "error: quantized validation failed for %s: %s\n", out_name.c_str(), cs.message().c_str());
+    return false;
+  }
+
+  total_stats->sum_sq_err += st.sum_sq_err;
+  total_stats->sum_sq_sig += st.sum_sq_sig;
+  total_stats->elements += st.elements;
+
+  OutTensor w;
+  w.name = base + ".weight";
+  w.dtype = StDType::kU8;
+  w.shape = {t.shape[0], t.shape[1] / 2};
+  w.nbytes = codes.size();
+  w.owned = std::move(codes);
+
+  OutTensor sc;
+  sc.name = base + ".weight_scale";
+  sc.dtype = StDType::kF8E4M3;
+  sc.shape = {t.shape[0], t.shape[1] / 16};
+  sc.nbytes = scales.size();
+  sc.owned = std::move(scales);
+
+  OutTensor s2;
+  s2.name = base + ".weight_scale_2";
+  s2.dtype = StDType::kF32;
+  s2.shape = {};
+  s2.nbytes = 4;
+  s2.owned.resize(4);
+  std::memcpy(s2.owned.data(), &S, 4);
+
+  OutTensor is;
+  is.name = base + ".input_scale";
+  is.dtype = StDType::kF32;
+  is.shape = {};
+  is.nbytes = 4;
+  is.owned.resize(4);
+  const float one = 1.0f;
+  std::memcpy(is.owned.data(), &one, 4);
+
+  *total_out_bytes += w.nbytes + sc.nbytes + s2.nbytes + is.nbytes;
+  outputs->push_back(std::move(w));
+  outputs->push_back(std::move(sc));
+  outputs->push_back(std::move(s2));
+  outputs->push_back(std::move(is));
+  return true;
+}
+
+void emit_verbatim(const StTensor& t, const std::string& out_name, std::vector<OutTensor>* outputs,
+                   uint64_t* total_out_bytes) {
+  OutTensor ot;
+  ot.name = out_name;
+  ot.dtype = t.dtype;
+  ot.shape = t.shape;
+  ot.borrowed = t.data;
+  ot.nbytes = static_cast<size_t>(t.nbytes);
+  *total_out_bytes += ot.nbytes;
+  outputs->push_back(std::move(ot));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc < 3) {
-    std::fprintf(stderr, "usage: 2stroke-quantize-nvfp4 <in_hf_dir> <out_hf_dir> [--mode=nvfp4|inkling-q8] [--threads=N]\n");
+    std::fprintf(stderr,
+                 "usage: 2stroke-quantize-nvfp4 <in_hf_dir> <out_hf_dir> "
+                 "[--mode=nvfp4|inkling-q8|minicpm5-premix] [--drafter=<dir>] [--threads=N]\n");
     return 2;
   }
   const std::string in_dir = argv[1];
   const std::string out_dir = argv[2];
   std::string mode = "nvfp4";
+  std::string drafter_dir;
   int threads = 0;
   bool protect_edge_experts = false;
   bool keep_non_moe = false;
@@ -398,6 +558,7 @@ int main(int argc, char** argv) {
   for (int i = 3; i < argc; ++i) {
     if (std::strncmp(argv[i], "--threads=", 10) == 0) threads = std::atoi(argv[i] + 10);
     else if (std::strncmp(argv[i], "--mode=", 7) == 0) mode = argv[i] + 7;
+    else if (std::strncmp(argv[i], "--drafter=", 10) == 0) drafter_dir = argv[i] + 10;
     else if (std::strcmp(argv[i], "--protect-edge-experts") == 0) protect_edge_experts = true;
     else if (std::strcmp(argv[i], "--keep-non-moe") == 0) keep_non_moe = true;
     else if (std::strcmp(argv[i], "--non-moe-fp8") == 0) non_moe_fp8 = true;
@@ -406,7 +567,16 @@ int main(int argc, char** argv) {
     else if (std::strcmp(argv[i], "--q8-embed") == 0) q8_embed = true;
     else if (std::strcmp(argv[i], "--ngram-int4") == 0) ngram_int4 = true;
   }
+  if (mode != "nvfp4" && mode != "inkling-q8" && mode != "minicpm5-premix") {
+    std::fprintf(stderr,
+                 "error: unknown --mode='%s' (expected nvfp4, inkling-q8, or minicpm5-premix)\n"
+                 "usage: 2stroke-quantize-nvfp4 <in_hf_dir> <out_hf_dir> "
+                 "[--mode=nvfp4|inkling-q8|minicpm5-premix] [--drafter=<dir>] [--threads=N]\n",
+                 mode.c_str());
+    return 2;
+  }
   const bool inkling_q8 = (mode == "inkling-q8");
+  const bool minicpm5_premix = (mode == "minicpm5-premix");
 
   if (::mkdir(out_dir.c_str(), 0755) != 0 && errno != EEXIST) {
     std::fprintf(stderr, "error: mkdir %s: %s\n", out_dir.c_str(), std::strerror(errno));
@@ -418,6 +588,35 @@ int main(int argc, char** argv) {
   if (!s.is_ok()) {
     std::fprintf(stderr, "error: open %s: %s\n", in_dir.c_str(), s.message().c_str());
     return 1;
+  }
+
+  std::vector<std::unique_ptr<SafetensorsFile>> drafter_files;
+  if (!drafter_dir.empty()) {
+    DIR* d = ::opendir(drafter_dir.c_str());
+    if (!d) {
+      std::fprintf(stderr, "error: opendir drafter %s: %s\n", drafter_dir.c_str(), std::strerror(errno));
+      return 1;
+    }
+    std::vector<std::string> shard_names;
+    while (struct dirent* e = ::readdir(d)) {
+      const std::string name = e->d_name;
+      if (ends_with(name, ".safetensors")) shard_names.push_back(name);
+    }
+    ::closedir(d);
+    std::sort(shard_names.begin(), shard_names.end());
+    if (shard_names.empty()) {
+      std::fprintf(stderr, "error: no .safetensors files in drafter %s\n", drafter_dir.c_str());
+      return 1;
+    }
+    for (const std::string& name : shard_names) {
+      auto sf = std::make_unique<SafetensorsFile>();
+      Status ds = sf->open(drafter_dir + "/" + name);
+      if (!ds.is_ok()) {
+        std::fprintf(stderr, "error: open drafter %s/%s: %s\n", drafter_dir.c_str(), name.c_str(), ds.message().c_str());
+        return 1;
+      }
+      drafter_files.push_back(std::move(sf));
+    }
   }
 
   const auto& all = folder.tensors().all();
@@ -436,6 +635,24 @@ int main(int argc, char** argv) {
   for (size_t i = 0; i < all.size(); ++i) {
     const StTensor& t = all[i];
     total_in_bytes += t.nbytes;
+    if (minicpm5_premix) {
+      if (is_minicpm5_routed_expert(t)) {
+        if (!emit_nvfp4(t, t.name, pool, &outputs, &total_out_bytes, &total_stats)) return 1;
+        ++q_count;
+        if (q_count % 500 == 0) {
+          const double snr = 10.0 * std::log10(total_stats.sum_sq_sig / std::max(total_stats.sum_sq_err, 1e-30));
+          std::printf("  quantized %zu matrices (running NVFP4 SNR %.2f dB)...\n", q_count, snr);
+          std::fflush(stdout);
+        }
+      } else if (is_minicpm5_dense_q8(t)) {
+        if (!emit_q8g(t, t.name, threads, &outputs, &total_out_bytes)) return 1;
+        ++q_count;
+      } else {
+        emit_verbatim(t, t.name, &outputs, &total_out_bytes);
+        ++keep_count;
+      }
+      continue;
+    }
     if (inkling_q8) {
       if (!should_quantize_inkling_q8(t)) {
         OutTensor ot;
@@ -774,6 +991,36 @@ int main(int argc, char** argv) {
     }
   }
 
+  if (!drafter_files.empty()) {
+    size_t d_total = 0;
+    for (const auto& sf : drafter_files) d_total += sf->tensors().size();
+    std::printf("Loaded %zu drafter tensors from %s (%zu file(s))\n", d_total, drafter_dir.c_str(),
+                drafter_files.size());
+    size_t d_nvfp4 = 0;
+    size_t d_q8 = 0;
+    size_t d_keep = 0;
+    for (const auto& sf : drafter_files) {
+      for (const StTensor& t : sf->tensors()) {
+        total_in_bytes += t.nbytes;
+        const std::string out_name = "dspark." + t.name;
+        if (is_dspark_nvfp4(t)) {
+          if (!emit_nvfp4(t, out_name, pool, &outputs, &total_out_bytes, &total_stats)) return 1;
+          ++q_count;
+          ++d_nvfp4;
+        } else if (is_dspark_q8(t)) {
+          if (!emit_q8g(t, out_name, threads, &outputs, &total_out_bytes)) return 1;
+          ++q_count;
+          ++d_q8;
+        } else {
+          emit_verbatim(t, out_name, &outputs, &total_out_bytes);
+          ++keep_count;
+          ++d_keep;
+        }
+      }
+    }
+    std::printf("Bundled DSpark drafter: %zu NVFP4, %zu Q8G, %zu verbatim\n", d_nvfp4, d_q8, d_keep);
+  }
+
   const double final_snr = 10.0 * std::log10(total_stats.sum_sq_sig / std::max(total_stats.sum_sq_err, 1e-30));
   const double rel_rmse = std::sqrt(total_stats.sum_sq_err / std::max(total_stats.sum_sq_sig, 1e-30));
   std::printf("Quantized %zu matrices, kept %zu tensors (%.2f GB -> %.2f GB, SNR %.2f dB, rel-RMSE %.4f)\n",
@@ -836,6 +1083,13 @@ int main(int argc, char** argv) {
   if (!copy_aux_files(in_dir, out_dir)) {
     std::fprintf(stderr, "error: failed to copy auxiliary files from %s\n", in_dir.c_str());
     return 1;
+  }
+  if (!drafter_dir.empty()) {
+    if (!copy_file(drafter_dir + "/config.json", out_dir + "/dspark_config.json")) {
+      std::fprintf(stderr, "error: failed to copy %s/config.json to %s/dspark_config.json\n",
+                   drafter_dir.c_str(), out_dir.c_str());
+      return 1;
+    }
   }
 
   std::printf("Done! Output written to %s\n", out_dir.c_str());

@@ -168,6 +168,13 @@ add_dependencies(tests twostroke_fuzz_sw2_replay)
 add_test(NAME fuzz_sw2_replay COMMAND twostroke_fuzz_sw2_replay 20000 1 ${TS_W_ROOT}/fuzz/corpus/sw2)
 set_tests_properties(fuzz_sw2_replay PROPERTIES LABELS host)
 
+add_executable(twostroke_fuzz_hf_replay ${TS_W_ROOT}/fuzz/fuzz_hf.cpp ${TS_W_ROOT}/fuzz/replay_main.cpp)
+target_include_directories(twostroke_fuzz_hf_replay PRIVATE ${TS_W_ROOT}/tests)
+target_link_libraries(twostroke_fuzz_hf_replay PRIVATE twostroke_weights)
+add_dependencies(tests twostroke_fuzz_hf_replay)
+add_test(NAME fuzz_hf_replay COMMAND twostroke_fuzz_hf_replay 5000 1 ${TS_W_ROOT}/fuzz/corpus/hf)
+set_tests_properties(fuzz_hf_replay PROPERTIES LABELS host)
+
 if(TWOSTROKE_ENABLE_GPU OR TWOSTROKE_ENABLE_METAL)
   add_library(twostroke_weights_loader STATIC ${TS_W_ROOT}/src/weights/loader.cpp)
   target_link_libraries(twostroke_weights_loader PUBLIC twostroke_weights twostroke_backend)

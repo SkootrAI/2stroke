@@ -7,6 +7,8 @@
 | Model | Weight Format | Inputs | Speculative Decoding | Notes |
 |---|---|---|---|---|
 | **[Qwen4-35B-A3B-premix](https://huggingface.co/SkootrAI/Qwen4-35B-A3B-premix)** | NVFP4 MoE, per-row FP8 non-MoE, Q8_0 embed, INT4 PLE (`34.53 GB`) | Text, images, video | Native 1-layer MTP (`--spec`) | Automatic GPU/RAM/disk placement for 10.13 GiB PLE n-gram table |
+| **[MiniCPM5-15B-A2.5B-premix](https://huggingface.co/SkootrAI/MiniCPM5-15B-A2.5B-premix)** | NF4_g64 routed MoE, group-128 Q8G dense/head, Q4_g32 host-mmap embed (`8.70 GB`) | Text | Bundled 5-layer DSpark block drafter (`--spec`) | Automatic GPU-resident vs NVMe LRU expert cache + LES 2.0 prefetch for 8 GB unified memory |
+| **[Nanbeige4.3-3B-premix](https://huggingface.co/SkootrAI/Nanbeige4.3-3B-premix)** | Q6_g128 looped dense layers, Q8G head, BF16 host-mmap embed (`4.67 GB`) | Text | Bundled 5-layer DFlash2 block drafter (`--spec`) | 22 physical layers looped 2x (44 effective layers); fits fully GPU-resident on 8 GB devices |
 | **[Inkling-2-Mini-premix](https://huggingface.co/SkootrAI/Inkling-2-Mini-premix)** | NVFP4 MoE, group-128 Q8 dense, BF16 vision (`19.11 GB`) | Text, images | Bundled 3-layer MTP (`--spec`) | Tested across AMD, Apple Metal, and NVIDIA |
 | **[SenseNova-Loop-9B-premix](https://huggingface.co/SkootrAI/SenseNova-Loop-9B-premix)** | NVFP4 linear layers, BF16 vision & norms (`9.40 GB`) | Text, images, video | Native 1-layer MTP (`--spec`) | Looped hybrid GDN + attention architecture |
 | **Qwen3.8-27B** | BF16 or NVFP4 | Text, images | Native 1-layer MTP (`--spec`) | Hybrid GDN + attention |
@@ -34,8 +36,8 @@ Pass `--remove-original` (plus `--yes` in non-interactive scripts) to `2stroke p
 
 | Format | Precision | Notes |
 |---|---|---|
-| `fp16` (default) | 16-bit K and V | Full baseline accuracy, highest KV memory |
-| `turbo4` | 4-bit TurboQuant (FWHT + INT4) | Recommended for long context and large models (~4x smaller KV pool, ~0.04 KL on Qwen4) |
+| `turbo4` (default) | 4-bit TurboQuant (FWHT + INT4) | Default KV format (~3.46x smaller KV pool than FP16, ~0.04 KL on Qwen4) |
+| `fp16` | 16-bit K and V | Full baseline accuracy, highest KV memory |
 | `int8-pair` / `fp16+int8` | 8-bit K/V or FP16 K + 8-bit V | High accuracy with ~1.3x-2x KV memory savings |
 | `int4` / `nvfp4` | 4-bit K and V (pair-scaled) | ~3.5x-4x KV memory savings |
 | `fp16+int4s` / `fp16+nvfp4s` | FP16 K + 4-bit V | Conservative compression when preserving full-precision keys |

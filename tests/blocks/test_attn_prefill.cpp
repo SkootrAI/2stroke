@@ -842,10 +842,14 @@ TEST(attn_prefill_refusals) {
   CHECK(!with([](AttnPrefillArgs& x) { x.layer = -1; }));
   CHECK(!with([](AttnPrefillArgs& x) { x.qkv_ld = 100; }));
   CHECK(!with([](AttnPrefillArgs& x) { x.out_ld = 4095; }));
-  CHECK(!with([](AttnPrefillArgs& x) { x.step.pos3 = x.step.tok_pos; }));
+  CHECK(with([](AttnPrefillArgs& x) { x.step.pos3 = x.step.tok_pos; }));
   CHECK(!attn_prefill_check({32, 8, 64}, {}, a).is_ok());
-  CHECK_EQ(attn_prefill_workspace_bytes(s, {}, 2048, 1024), size_t{2048} * 4096 * 2);
-  CHECK_EQ(attn_prefill_workspace_bytes(s, {}, 4, 2048), size_t{4} * 4096 * 2 + size_t{4} * 32 * 2 * 132 * 4);
+  CHECK_EQ(attn_prefill_workspace_bytes(s, {}, 2048, 1024), size_t{2048} * 4096 * 2 + size_t{2048} * 32 * 8 * 132 * 4);
+  CHECK_EQ(attn_prefill_workspace_bytes(s, {}, 4, 2048), size_t{4} * 4096 * 2 + size_t{4} * 32 * 8 * 132 * 4);
+  AttnOptions fixed_chunk;
+  fixed_chunk.chunk = 1024;
+  CHECK_EQ(attn_prefill_workspace_bytes(s, fixed_chunk, 2048, 1024), size_t{2048} * 4096 * 2);
+  CHECK_EQ(attn_prefill_workspace_bytes(s, fixed_chunk, 4, 2048), size_t{4} * 4096 * 2 + size_t{4} * 32 * 2 * 132 * 4);
 }
 #endif
 

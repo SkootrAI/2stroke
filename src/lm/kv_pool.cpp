@@ -43,13 +43,18 @@ Status KvPool::init_tables(backend::Device& device, backend::Stream& stream, con
   return Status::ok();
 }
 
-Status KvPool::init_pool(backend::Device& device) {
+Status KvPool::init_pool(backend::Device& device, backend::Stream* stream) {
   if (layout_.layers == 0) return Status::ok();
   size_t want = opt_.bytes;
   if (want == 0) {
     size_t free_b = 0, total_b = 0;
     TS_RETURN_IF_ERROR(device.memory_usage(&free_b, &total_b));
-    want = free_b > opt_.margin ? free_b - opt_.margin : 0;
+    const size_t eff_margin =
+        (total_b >= (size_t{1} << 30))
+            ? ((total_b <= (size_t{6} << 30)) ? std::min(opt_.margin, size_t{384} << 20)
+                                             : std::min(opt_.margin, total_b / 5))
+            : opt_.margin;
+    want = free_b > eff_margin ? free_b - eff_margin : 0;
     if (opt_.auto_limit > 0) want = std::min(want, opt_.auto_limit);
     // More than every slot at full length is never used.
     const size_t most = static_cast<size_t>(opt_.max_seqs) * layout_.layers * blocks_per_seq_;
@@ -59,10 +64,16 @@ Status KvPool::init_pool(backend::Device& device) {
   if (n < static_cast<size_t>(layout_.layers))
     return resource_exhausted("no room for a KV pool: %zu bytes hold %zu blocks, one position needs %d", want, n, layout_.layers);
   TS_ASSIGN_OR_RETURN(pool_, device.alloc(n * layout_.block_bytes));
-  {
+  if (stream) {
+    TS_RETURN_IF_ERROR(device.fill_bytes_async(pool_, 0, 0, pool_.size(), *stream));
+  } else {
     TS_ASSIGN_OR_RETURN(std::unique_ptr<backend::Stream> zs, device.create_stream());
     TS_RETURN_IF_ERROR(device.fill_bytes_async(pool_, 0, 0, pool_.size(), *zs));
-    TS_RETURN_IF_ERROR(zs->synchronize());
+    Status sync_st = zs->synchronize();
+    if (!sync_st.is_ok()) {
+      (void)zs->synchronize();
+      return sync_st;
+    }
   }
   num_blocks_ = static_cast<int>(n);
   view_.pool = pool_.data();

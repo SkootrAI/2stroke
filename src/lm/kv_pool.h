@@ -29,7 +29,7 @@ class KvPool {
  public:
   Status init_tables(backend::Device& device, backend::Stream& stream, const blocks::KvLayout& layout,
                      const KvPoolOptions& options);
-  Status init_pool(backend::Device& device);
+  Status init_pool(backend::Device& device, backend::Stream* stream = nullptr);
 
   int blocks_total() const { return num_blocks_; }
   int blocks_free() const { return static_cast<int>(free_.size()); }

@@ -109,14 +109,22 @@ json::Value usage_json(const engine::Usage& u, int reasoning_tokens = -1) {
 class EventPump {
  public:
   EventPump(engine::Engine& engine, const engine::RequestHandle& handle, ResponseWriter& writer, Metrics& metrics,
-            int poll_ms, int64_t t0_ns)
-      : engine_(engine), handle_(handle), writer_(writer), metrics_(metrics), poll_ms_(poll_ms), t0_(t0_ns) {
+            int poll_ms, int64_t t0_ns, bool sse_keepalive = false)
+      : engine_(engine),
+        handle_(handle),
+        writer_(writer),
+        metrics_(metrics),
+        poll_ms_(poll_ms),
+        t0_(t0_ns),
+        last_activity_(t0_ns),
+        sse_keepalive_(sse_keepalive) {
     metrics_.stream_started();
   }
   ~EventPump() { metrics_.stream_ended(); }
 
   // The next event (the caller stops after a terminal one).
   void next(engine::Event* ev) {
+    constexpr int64_t kKeepaliveNs = 10000000000LL;  // 10 s SSE heartbeat during long prefills
     for (;;) {
       if (handle_.events->pop(ev, poll_ms_)) {
         if (ev->type == engine::Event::Type::kToken) {
@@ -127,12 +135,18 @@ class EventPump {
             metrics_.observe_inter_token(static_cast<double>(now - last_token_) * 1e-9);
           }
           last_token_ = now;
+          last_activity_ = now;
           // Check the client now and then even while tokens flow (writes also detect it).
           if (now - last_check_ > 100000000) watch_client(now);
         }
         return;
       }
-      watch_client(now_ns());
+      const int64_t now = now_ns();
+      watch_client(now);
+      if (sse_keepalive_ && !client_gone_ && (now - last_activity_) >= kKeepaliveNs) {
+        last_activity_ = now;
+        if (!writer_.write(": keepalive\n\n")) on_write_failed();
+      }
     }
   }
 
@@ -167,6 +181,8 @@ class EventPump {
   int64_t t0_;
   int64_t last_token_ = 0;
   int64_t last_check_ = 0;
+  int64_t last_activity_ = 0;
+  bool sse_keepalive_ = false;
   bool cancelled_ = false;
   bool client_gone_ = false;
 };
@@ -844,7 +860,7 @@ void ApiServer::handle_chat(Exchange& ex) {
     return c;
   };
 
-  EventPump pump(engine_, handle, ex.w, metrics_, options_.event_poll_ms, ex.t0);
+  EventPump pump(engine_, handle, ex.w, metrics_, options_.event_poll_ms, ex.t0, stream);
   auto emit = [&](const std::string& data) {
     if (pump.client_gone()) return;
     if (!ex.w.write(data)) pump.on_write_failed();
@@ -1158,7 +1174,7 @@ void ApiServer::handle_completions(Exchange& ex) {
   const bool stream = req.stream;
   const bool want_logprobs = req.logprobs >= 0;
 
-  EventPump pump(engine_, handle, ex.w, metrics_, options_.event_poll_ms, ex.t0);
+  EventPump pump(engine_, handle, ex.w, metrics_, options_.event_poll_ms, ex.t0, stream);
   auto emit = [&](const std::string& data) {
     if (pump.client_gone()) return;
     if (!ex.w.write(data)) pump.on_write_failed();

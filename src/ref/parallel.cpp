@@ -1,6 +1,9 @@
 #include "ref/parallel.h"
 
 #include <cstdlib>
+#include <exception>
+
+#include "core/log.h"
 
 namespace ts {
 namespace ref {
@@ -29,19 +32,31 @@ void Pool::run_items() {
 }
 
 void Pool::worker() {
-  uint64_t seen = 0;
-  for (;;) {
-    {
-      std::unique_lock<std::mutex> lk(mu_);
-      cv_start_.wait(lk, [&] { return stop_ || generation_ != seen; });
-      if (stop_) return;
-      seen = generation_;
+  try {
+    uint64_t seen = 0;
+    for (;;) {
+      {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_start_.wait(lk, [&] { return stop_ || generation_ != seen; });
+        if (stop_) return;
+        seen = generation_;
+      }
+      try {
+        run_items();
+      } catch (const std::exception& e) {
+        TS_LOG_ERROR("ref::Pool: uncaught exception in worker: %s", e.what());
+      } catch (...) {
+        TS_LOG_ERROR("ref::Pool: unknown uncaught exception in worker");
+      }
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (--active_ == 0) cv_done_.notify_one();
+      }
     }
-    run_items();
-    {
-      std::lock_guard<std::mutex> lk(mu_);
-      if (--active_ == 0) cv_done_.notify_one();
-    }
+  } catch (const std::exception& e) {
+    TS_LOG_ERROR("ref::Pool: fatal uncaught exception in worker loop: %s", e.what());
+  } catch (...) {
+    TS_LOG_ERROR("ref::Pool: fatal unknown uncaught exception in worker loop");
   }
 }
 

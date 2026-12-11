@@ -67,6 +67,18 @@ struct Staged {
   u32x4_t w[2];
 };
 
+TS_DEVICE uint32_t bf16x2_to_f16x2(uint32_t u) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  return ts_bit_cast<uint32_t>(
+      __builtin_amdgcn_cvt_pkrtz(__uint_as_float(u << 16), __uint_as_float(u & 0xffff0000u)));
+#else
+  const uint16_t h0 = ts_bit_cast<uint16_t>(ts_float_to_half(__uint_as_float(u << 16)));
+  const uint16_t h1 = ts_bit_cast<uint16_t>(ts_float_to_half(__uint_as_float(u & 0xffff0000u)));
+  return static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
+#endif
+}
+
+template <bool kIsQ6, bool kXIsBF16>
 TS_DEVICE Staged load_tile(const GemmParams& p, int m0, int n0, int k0) {
   const int t = static_cast<int>(ts_thread_x());
   const int r = t >> 1;
@@ -76,11 +88,47 @@ TS_DEVICE Staged load_tile(const GemmParams& p, int m0, int n0, int k0) {
   const u32x4_t zero = u32x4_t{0, 0, 0, 0};
   const u32x4_t* xsrc = reinterpret_cast<const u32x4_t*>(p.x + static_cast<size_t>(xm < p.m ? xm : 0) * p.ldx + kk);
 #pragma unroll
-  for (int i = 0; i < 4; ++i) st.x[i] = xm < p.m ? xsrc[i] : zero;
-  const int wn = n0 + r;
-  const u32x4_t* wsrc = reinterpret_cast<const u32x4_t*>(p.q + static_cast<size_t>(wn < p.n ? wn : 0) * p.k + kk);
+  for (int i = 0; i < 4; ++i) {
+    u32x4_t xv = xm < p.m ? xsrc[i] : zero;
+    if constexpr (kXIsBF16) {
 #pragma unroll
-  for (int i = 0; i < 2; ++i) st.w[i] = wn < p.n ? wsrc[i] : zero;
+      for (int c = 0; c < 4; ++c) xv[c] = bf16x2_to_f16x2(xv[c]);
+    }
+    st.x[i] = xv;
+  }
+  const int wn = n0 + r;
+  if constexpr (kIsQ6) {
+    if (wn < p.n) {
+      const int g = kk >> 7;
+      const int sub = (kk >> 5) & 3;
+      const uint8_t* grp = reinterpret_cast<const uint8_t*>(p.q) +
+                           (static_cast<size_t>(wn) * p.ngroups + g) * kQ6BytesPerGroup;
+      const u32x4_t ql4 = *reinterpret_cast<const u32x4_t*>(grp + sub * 16);
+      const u32x2_t qh2 = *reinterpret_cast<const u32x2_t*>(grp + 64 + sub * 8);
+      uint32_t w_words[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const uint32_t ql_w = ql4[i >> 1];
+        const uint32_t ql16 = (i & 1) ? (ql_w >> 16) : (ql_w & 0xffffu);
+        const uint32_t qh_w = qh2[i >> 2];
+        const uint32_t qh8 = (qh_w >> ((i & 3) * 8)) & 0xffu;
+        const uint32_t b0 = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>((ql16 & 0xfu) | ((qh8 & 3u) << 4)) - 32));
+        const uint32_t b1 = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(((ql16 >> 4) & 0xfu) | (((qh8 >> 2) & 3u) << 4)) - 32));
+        const uint32_t b2 = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(((ql16 >> 8) & 0xfu) | (((qh8 >> 4) & 3u) << 4)) - 32));
+        const uint32_t b3 = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(((ql16 >> 12) & 0xfu) | (((qh8 >> 6) & 3u) << 4)) - 32));
+        w_words[i] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+      }
+      st.w[0] = u32x4_t{w_words[0], w_words[1], w_words[2], w_words[3]};
+      st.w[1] = u32x4_t{w_words[4], w_words[5], w_words[6], w_words[7]};
+    } else {
+      st.w[0] = zero;
+      st.w[1] = zero;
+    }
+  } else {
+    const u32x4_t* wsrc = reinterpret_cast<const u32x4_t*>(p.q + static_cast<size_t>(wn < p.n ? wn : 0) * p.k + kk);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) st.w[i] = wn < p.n ? wsrc[i] : zero;
+  }
   return st;
 }
 
@@ -95,6 +143,7 @@ TS_DEVICE void store_tile(const Staged& st, ts_f16* xs, uint8_t* ws) {
   for (int i = 0; i < 2; ++i) wd[i] = st.w[i];
 }
 
+template <bool kIsQ6, bool kXIsBF16>
 TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) gemm_q8_wmma_kernel(GemmParams p) {
 #if defined(TS_DEVICE_CUDA)
   extern __shared__ ts_f16 xs_dyn[];
@@ -157,13 +206,13 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) gemm_q8_wmma_kernel(GemmParams p) {
 #endif
 
   const int ktiles = p.k / kBK;
-  Staged st = load_tile(p, m0, n0, 0);
+  Staged st = load_tile<kIsQ6, kXIsBF16>(p, m0, n0, 0);
   store_tile(st, xs[0], ws[0]);
   ts_barrier();
 
   for (int kt = 0; kt < ktiles; ++kt) {
     const int buf = kt & 1;
-    if (kt + 1 < ktiles) st = load_tile(p, m0, n0, (kt + 1) * kBK);
+    if (kt + 1 < ktiles) st = load_tile<kIsQ6, kXIsBF16>(p, m0, n0, (kt + 1) * kBK);
     const ts_f16* xb = xs[buf];
     const uint8_t* wb = ws[buf];
 #pragma unroll
@@ -374,8 +423,15 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) gemm_q8_wmma_kernel(GemmParams p) {
 
 Status gemm_prefill(backend::Stream& stream, const GemmArgs& a) {
 #if defined(TS_DEVICE_HIP) || defined(TS_DEVICE_CUDA)
-  if (a.w.type != WeightType::kQ8) return invalid_argument("gemm_prefill: weights must be q8");
-  TS_RETURN_IF_ERROR(check_q8_shape(a.w.n, a.w.k, a.w.group));
+  if (a.w.type != WeightType::kQ8 && a.w.type != WeightType::kQ6)
+    return invalid_argument("gemm_prefill: weights must be q8 or q6");
+  if (a.w.type == WeightType::kQ6) {
+    TS_RETURN_IF_ERROR(check_q6_shape(a.w.n, a.w.k, a.w.group));
+  } else {
+    TS_RETURN_IF_ERROR(check_q8_shape(a.w.n, a.w.k, a.w.group));
+  }
+  if (a.x_type != DType::kF16 && a.x_type != DType::kBF16)
+    return invalid_argument("gemm_prefill: x_type must be f16 or bf16");
   if (a.w.k % kBK != 0) return invalid_argument("gemm_prefill: K = %d must be a multiple of %d", a.w.k, kBK);
   if (a.w.group != 0 && a.w.group < kBK) return invalid_argument("gemm_prefill: group must be >= %d", kBK);
   if (!a.w.data || !a.w.scales || !a.x || !a.y) return invalid_argument("gemm_prefill: null pointer");
@@ -403,11 +459,24 @@ Status gemm_prefill(backend::Stream& stream, const GemmArgs& a) {
   p.ep = a.ep;
   const dim3 grid((a.w.n + kBN - 1) / kBN, (a.m + kBM - 1) / kBM);
   size_t dyn_smem = 0;
+  const bool is_q6 = (a.w.type == WeightType::kQ6);
+  const bool x_bf16 = (a.x_type == DType::kBF16);
+  auto launch = [&](auto fn) -> Status {
 #if defined(TS_DEVICE_CUDA)
-  dyn_smem = static_cast<size_t>(2) * kBM * kXStride * sizeof(ts_f16);
-  (void)cudaFuncSetAttribute(gemm_q8_wmma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(dyn_smem));
+    dyn_smem = static_cast<size_t>(2) * kBM * kXStride * sizeof(ts_f16);
+    const cudaError_t err =
+        cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(dyn_smem));
+    if (err != cudaSuccess) {
+      return device_error("gemm_prefill: cudaFuncSetAttribute(MaxDynamicSharedMemorySize=%zu) failed: %s",
+                          dyn_smem, cudaGetErrorString(err));
+    }
 #endif
-  return TS_LAUNCH(gemm_q8_wmma_kernel, grid, dim3(kThreads), dyn_smem, stream, p);
+    return TS_LAUNCH(fn, grid, dim3(kThreads), dyn_smem, stream, p);
+  };
+  if (is_q6) {
+    return x_bf16 ? launch(gemm_q8_wmma_kernel<true, true>) : launch(gemm_q8_wmma_kernel<true, false>);
+  }
+  return x_bf16 ? launch(gemm_q8_wmma_kernel<false, true>) : launch(gemm_q8_wmma_kernel<false, false>);
 #else
   (void)stream;
   (void)a;

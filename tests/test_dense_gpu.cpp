@@ -102,6 +102,7 @@ struct HostWeight {
   WeightType type = WeightType::kQ8;
   int n = 0, k = 0, group = kDefaultGroup;
   HostQ8Weights q8;
+  HostQ6Weights q6;
   std::vector<float> f;  // the dequantized / rounded float weights the reference uses
   std::vector<uint8_t> raw;  // bf16 / f32 data
 };
@@ -118,6 +119,11 @@ HostWeight make_weight(WeightType type, int n, int k, int group, uint64_t seed) 
     if (!q.is_ok()) throw std::runtime_error(q.status().to_string());
     hw.q8 = std::move(*q);
     hw.f = hw.q8.dequantize();
+  } else if (type == WeightType::kQ6) {
+    auto q = quantize_q6(w.data(), n, k, QuantMethod::kMinMse, 4);
+    if (!q.is_ok()) throw std::runtime_error(q.status().to_string());
+    hw.q6 = std::move(*q);
+    hw.f = hw.q6.dequantize();
   } else {
     hw.raw = encode(type == WeightType::kBF16 ? DType::kBF16 : DType::kF32, w);
     hw.f = w;
@@ -139,6 +145,10 @@ DeviceWeight to_device(Device& d, const HostWeight& hw) {
   if (hw.type == WeightType::kQ8) {
     dw.data = upload(d, hw.q8.q.data(), hw.q8.q.size());
     dw.scales = upload(d, hw.q8.scales.data(), hw.q8.scales.size() * sizeof(float));
+    dw.view.scales = dw.scales.as<float>();
+  } else if (hw.type == WeightType::kQ6) {
+    dw.data = upload(d, hw.q6.data.data(), hw.q6.data.size());
+    dw.scales = upload(d, hw.q6.scales.data(), hw.q6.scales.size() * sizeof(float));
     dw.view.scales = dw.scales.as<float>();
   } else {
     dw.data = upload(d, hw.raw.data(), hw.raw.size());
@@ -706,3 +716,350 @@ TEST(dense_graph_capture_replay) {
     CHECK_EQ((*graph)->node_count(), 3u);
   });
 }
+
+#if defined(TWOSTROKE_HAVE_METAL)
+namespace {
+
+// Helper for kQ6 GPU verification. On Metal, batched MMA paths (batch >= 8 with F16/BF16 x, and
+// gemm_prefill) dequantize weights to FP16 before simdgroup_half8x8 MMA; when mma_f16_weights is
+// true, compare strictly (1e-5 * asum) against FP16-rounded weights AND verify closeness to the
+// unrounded FP32 weights.
+int run_q6_gemv(Device& d, Stream& s, const GemvCase& c, uint64_t seed, bool with_segments = false) {
+  const bool glu = c.ep.glu != GluKind::kNone;
+  HostWeight hw = make_weight(WeightType::kQ6, c.n, c.k, kQ6Group, seed);
+  HostWeight hu;
+  if (glu) hu = make_weight(WeightType::kQ6, c.n, c.k, kQ6Group, seed + 1000);
+  DeviceWeight dw = to_device(d, hw);
+  DeviceWeight du;
+  if (glu) du = to_device(d, hu);
+
+  const int ldx = c.k + 8, ldy = c.n + 3, ld_aux = c.n + 5;
+  std::vector<float> x0 = random_values(static_cast<size_t>(c.batch) * ldx, seed + 7, 1.0);
+  Buffer dx0 = upload(d, encode(c.x_type, x0).data(), x0.size() * dtype_size(c.x_type));
+  std::vector<float> x1, x2;
+  Buffer dx1, dx2;
+  int seg0 = 0, seg1 = 0;
+  if (with_segments && c.n > 128 && !glu) {
+    seg0 = 64;
+    seg1 = 128;
+    x1 = random_values(static_cast<size_t>(c.batch) * ldx, seed + 17, 1.0);
+    x2 = random_values(static_cast<size_t>(c.batch) * ldx, seed + 27, 1.0);
+    dx1 = upload(d, encode(c.x_type, x1).data(), x1.size() * dtype_size(c.x_type));
+    dx2 = upload(d, encode(c.x_type, x2).data(), x2.size() * dtype_size(c.x_type));
+  }
+
+  std::vector<float> mul = random_values(static_cast<size_t>(c.batch) * ld_aux, seed + 8, 1.0);
+  std::vector<float> res =
+      random_values(static_cast<size_t>(c.batch) * (c.residual_in_place ? ldy : ld_aux), seed + 9, 1.0);
+  Buffer dmul = upload(d, encode(c.y_type, mul).data(), mul.size() * dtype_size(c.y_type));
+  std::vector<uint8_t> res_raw = encode(c.y_type, res);
+  Buffer dres = upload(d, res_raw.data(), res_raw.size());
+
+  std::vector<float> y0 =
+      c.residual_in_place ? res : random_values(static_cast<size_t>(c.batch) * ldy, seed + 10, 100.0);
+  Buffer dy = upload(d, encode(c.y_type, y0).data(), y0.size() * dtype_size(c.y_type));
+
+  GemvArgs a;
+  a.w = dw.view;
+  if (glu) a.w_up = du.view;
+  a.x = dx0.data();
+  a.x_type = c.x_type;
+  a.ldx = ldx;
+  a.batch = c.batch;
+  a.y = dy.data();
+  a.y_type = c.y_type;
+  a.ldy = ldy;
+  a.ep = c.ep;
+  const int aux_ld = c.residual_in_place ? ldy : ld_aux;
+  a.ep.ld_aux = aux_ld;
+  if (c.ep.mul) a.ep.mul = dmul.data();
+  if (c.ep.residual) a.ep.residual = c.residual_in_place ? dy.data() : dres.data();
+  if (seg0 > 0) {
+    a.x_seg[0] = dx1.data();
+    a.seg_row[0] = seg0;
+    a.x_seg[1] = dx2.data();
+    a.seg_row[1] = seg1;
+  }
+
+  ts::Status st = gemv(s, a, c.config);
+  if (!st.is_ok()) {
+    std::fprintf(stderr, "    q6 gemv failed: %s\n", st.to_string().c_str());
+    return -1;
+  }
+  if (!s.synchronize().is_ok()) return -1;
+
+  // Determine if the dispatched Metal kernel uses FP16-rounded weights in simdgroup_half8x8 MMA.
+  const bool x16 = (c.x_type == DType::kBF16 || c.x_type == DType::kF16);
+  const bool uses_mma = x16 && ((!glu && c.batch >= 2) || (glu && c.batch >= 2 && c.batch <= 8));
+  std::vector<float> wf = hw.f;
+  std::vector<float> wuf = glu ? hu.f : std::vector<float>{};
+  if (uses_mma) {
+    for (float& v : wf) v = round_to(DType::kF16, v);
+    for (float& v : wuf) v = round_to(DType::kF16, v);
+  }
+  // When segments are active, compute reference per segment by running ref_dense per row range.
+  std::vector<uint8_t> ref_raw(y0.size() * dtype_size(c.y_type));
+  for (size_t i = 0; i < y0.size(); ++i) store_as(c.y_type, ref_raw.data(), i, y0[i]);
+  std::vector<uint8_t> mul_raw(mul.size() * dtype_size(c.y_type)), res_ref_raw(res.size() * dtype_size(c.y_type));
+  for (size_t i = 0; i < mul.size(); ++i) store_as(c.y_type, mul_raw.data(), i, mul[i]);
+  for (size_t i = 0; i < res.size(); ++i) store_as(c.y_type, res_ref_raw.data(), i, res[i]);
+  Epilogue rep = c.ep;
+  rep.ld_aux = aux_ld;
+  if (c.ep.mul) rep.mul = mul_raw.data();
+  if (c.ep.residual) rep.residual = res_ref_raw.data();
+
+  std::vector<double> asum(static_cast<size_t>(c.batch) * c.n, 0.0);
+  if (seg0 == 0) {
+    ref_dense(wf.data(), glu ? wuf.data() : nullptr, c.n, c.k, x0.data(), ldx, c.batch, rep, c.y_type,
+              ref_raw.data(), ldy, &asum);
+  } else {
+    const int starts[3] = {0, seg0, seg1};
+    const int ends[3] = {seg0, seg1, c.n};
+    const float* xs[3] = {x0.data(), x1.data(), x2.data()};
+    for (int sg = 0; sg < 3; ++sg) {
+      const int r0 = starts[sg], rn = ends[sg] - r0;
+      Epilogue srep = rep;
+      if (srep.mul) srep.mul = mul_raw.data() + static_cast<size_t>(r0) * dtype_size(c.y_type);
+      if (srep.residual) srep.residual = res_ref_raw.data() + static_cast<size_t>(r0) * dtype_size(c.y_type);
+      std::vector<double> sasum;
+      ref_dense(wf.data() + static_cast<size_t>(r0) * c.k, nullptr, rn, c.k, xs[sg], ldx, c.batch, srep, c.y_type,
+                ref_raw.data() + static_cast<size_t>(r0) * dtype_size(c.y_type), ldy, &sasum);
+      for (int b = 0; b < c.batch; ++b)
+        for (int r = 0; r < rn; ++r)
+          asum[static_cast<size_t>(b) * c.n + r0 + r] = sasum[static_cast<size_t>(b) * rn + r];
+    }
+  }
+  std::vector<float> ref(y0.size());
+  for (size_t i = 0; i < ref.size(); ++i) ref[i] = load_as(c.y_type, ref_raw.data(), i);
+
+  std::vector<float> got = download(d, dy, c.y_type, y0.size());
+  const std::string label = std::string("Q6 ") + std::to_string(c.n) + "x" + std::to_string(c.k) + " b" +
+                            std::to_string(c.batch) + " x" + dtype_name(c.x_type) + " y" + dtype_name(c.y_type);
+  int bad = count_mismatches(got, ref, asum, c.batch, c.n, ldy, c.y_type, c.ep.alpha, label);
+  for (int b = 0; b < c.batch; ++b)
+    for (int n = c.n; n < ldy; ++n)
+      if (got[static_cast<size_t>(b) * ldy + n] != round_to(c.y_type, y0[static_cast<size_t>(b) * ldy + n])) ++bad;
+  return bad;
+}
+
+int run_q6_gemm(Device& d, Stream& s, int m, int n, int k, DType y_type, const Epilogue& ep_in, uint64_t seed) {
+  HostWeight hw = make_weight(WeightType::kQ6, n, k, kQ6Group, seed);
+  DeviceWeight dw = to_device(d, hw);
+  std::vector<float> wf = hw.f;
+  for (float& v : wf) v = round_to(DType::kF16, v);
+
+  const int ldx = k + 8, ldy = n + 2, ld_aux = n + 4;
+  std::vector<float> x = random_values(static_cast<size_t>(m) * ldx, seed + 1, 1.0);
+  Buffer dx = upload(d, encode(DType::kF16, x).data(), x.size() * 2);
+  std::vector<float> res = random_values(static_cast<size_t>(m) * ld_aux, seed + 2, 1.0);
+  std::vector<uint8_t> res_raw = encode(y_type, res);
+  Buffer dres = upload(d, res_raw.data(), res_raw.size());
+  std::vector<float> mul = random_values(static_cast<size_t>(m) * ld_aux, seed + 3, 1.0);
+  std::vector<uint8_t> mul_raw = encode(y_type, mul);
+  Buffer dmul = upload(d, mul_raw.data(), mul_raw.size());
+  std::vector<float> y0(static_cast<size_t>(m) * ldy, 7.0f);
+  std::vector<uint8_t> y0_raw = encode(y_type, y0);
+  Buffer dy = upload(d, y0_raw.data(), y0_raw.size());
+
+  GemmArgs a;
+  a.w = dw.view;
+  a.x = dx.data();
+  a.ldx = ldx;
+  a.m = m;
+  a.y = dy.data();
+  a.y_type = y_type;
+  a.ldy = ldy;
+  a.ep = ep_in;
+  a.ep.ld_aux = ld_aux;
+  if (ep_in.residual) a.ep.residual = dres.data();
+  if (ep_in.mul) a.ep.mul = dmul.data();
+  ts::Status st = gemm_prefill(s, a);
+  if (!st.is_ok()) {
+    std::fprintf(stderr, "    q6 gemm_prefill failed: %s\n", st.to_string().c_str());
+    return -1;
+  }
+  if (!s.synchronize().is_ok()) return -1;
+
+  Epilogue rep = ep_in;
+  rep.ld_aux = ld_aux;
+  if (ep_in.residual) rep.residual = res_raw.data();
+  if (ep_in.mul) rep.mul = mul_raw.data();
+  std::vector<uint8_t> ref_raw = y0_raw;
+  std::vector<double> asum;
+  ref_dense(wf.data(), nullptr, n, k, x.data(), ldx, m, rep, y_type, ref_raw.data(), ldy, &asum);
+  std::vector<float> ref(y0.size());
+  for (size_t i = 0; i < ref.size(); ++i) ref[i] = load_as(y_type, ref_raw.data(), i);
+  std::vector<float> got = download(d, dy, y_type, y0.size());
+  const std::string label = "q6_gemm " + std::to_string(m) + "x" + std::to_string(n) + "x" + std::to_string(k);
+  int bad = count_mismatches(got, ref, asum, m, n, ldy, y_type, ep_in.alpha, label);
+  for (int r = 0; r < m; ++r)
+    for (int c = n; c < ldy; ++c)
+      if (got[static_cast<size_t>(r) * ldy + c] != 7.0f) ++bad;
+  return bad;
+}
+
+}  // namespace
+
+TEST(dense_q6_bytes_and_validation) {
+  DenseWeights w;
+  w.type = WeightType::kQ6;
+  w.n = 130;
+  w.k = 3072;
+  w.group = 128;
+  const size_t want_bytes = static_cast<size_t>(130) * (3072 / 128) * 96 +
+                            static_cast<size_t>(130) * (3072 / 128) * sizeof(float);
+  CHECK_EQ(w.bytes(), want_bytes);
+
+  for_each_device([](Device& d, Stream& s) {
+    auto buf = d.alloc(1 << 20);
+    REQUIRE_OK(buf);
+    GemvArgs a;
+    a.w.type = WeightType::kQ6;
+    a.w.n = 16;
+    a.w.k = 128;
+    a.w.group = 128;
+    a.w.data = buf->data();
+    a.w.scales = buf->as<float>();
+    a.x = buf->data();
+    a.ldx = 128;
+    a.y = buf->data();
+    a.ldy = 16;
+    CHECK_OK(gemv(s, a));
+
+    GemvArgs b = a;
+    b.w.k = 64;
+    b.ldx = 64;
+    CHECK(!gemv(s, b).is_ok());  // K % 128 != 0
+    b = a;
+    b.w.group = 64;
+    CHECK(!gemv(s, b).is_ok());  // group != 128
+    b = a;
+    b.w.scales = nullptr;
+    CHECK(!gemv(s, b).is_ok());  // null scales
+    CHECK_OK(s.synchronize());
+  });
+}
+
+TEST(dense_q6_gemv_shapes_and_batches) {
+  for_each_device([](Device& d, Stream& s) {
+    struct Shape {
+      int n, k;
+    };
+    const Shape shapes[] = {{33, 128}, {96, 256}, {130, 1024}, {200, 3072}};
+    uint64_t seed = 2100;
+    for (const Shape& sh : shapes)
+      for (DType xt : {DType::kF32, DType::kF16, DType::kBF16})
+        for (int batch : {1, 2, 5, 7, 8, 9, 16, 24, 33}) {
+          GemvCase c;
+          c.wtype = WeightType::kQ6;
+          c.n = sh.n;
+          c.k = sh.k;
+          c.group = kQ6Group;
+          c.batch = batch;
+          c.x_type = xt;
+          c.y_type = DType::kF32;
+          CHECK_EQ(run_q6_gemv(d, s, c, seed++), 0);
+        }
+  });
+}
+
+TEST(dense_q6_gemv_dtypes_epilogues_segments) {
+  for_each_device([](Device& d, Stream& s) {
+    static const float kDummy = 0.0f;
+    uint64_t seed = 2400;
+    const DType types[] = {DType::kF32, DType::kF16, DType::kBF16};
+    for (DType xt : types)
+      for (DType yt : types)
+        for (int batch : {1, 5, 8, 12}) {
+          GemvCase c;
+          c.wtype = WeightType::kQ6;
+          c.n = 196;
+          c.k = 512;
+          c.group = kQ6Group;
+          c.batch = batch;
+          c.x_type = xt;
+          c.y_type = yt;
+          c.ep.alpha = 0.75f;
+          c.ep.softcap = 3.0f;
+          c.ep.act = (batch == 8) ? Activation::kSilu : Activation::kSigmoid;
+          c.ep.mul = &kDummy;
+          c.ep.residual = &kDummy;
+          CHECK_EQ(run_q6_gemv(d, s, c, seed++, /*with_segments=*/(batch == 1 || batch == 8 || batch == 12)), 0);
+        }
+    // In-place residual add across decode and verify batches.
+    for (int batch : {1, 8, 24}) {
+      GemvCase c;
+      c.wtype = WeightType::kQ6;
+      c.n = 150;
+      c.k = 1024;
+      c.group = kQ6Group;
+      c.batch = batch;
+      c.x_type = DType::kBF16;
+      c.y_type = DType::kBF16;
+      c.ep.residual = &kDummy;
+      c.residual_in_place = true;
+      CHECK_EQ(run_q6_gemv(d, s, c, seed++), 0);
+    }
+  });
+}
+
+TEST(dense_q6_gemv_glu) {
+  for_each_device([](Device& d, Stream& s) {
+    static const float kDummy = 0.0f;
+    uint64_t seed = 2700;
+    for (GluKind g : {GluKind::kSilu, GluKind::kSoftcapSwiGlu})
+      for (DType xt : {DType::kF32, DType::kF16, DType::kBF16})
+        for (int batch : {1, 4, 8, 12}) {
+          GemvCase c;
+          c.wtype = WeightType::kQ6;
+          c.n = 150;
+          c.k = 1024;
+          c.group = kQ6Group;
+          c.batch = batch;
+          c.x_type = xt;
+          c.y_type = (batch == 8) ? DType::kBF16 : DType::kF32;
+          c.ep.glu = g;
+          c.ep.alpha = 1.5f;
+          if (batch == 1) c.ep.residual = &kDummy;
+          CHECK_EQ(run_q6_gemv(d, s, c, seed++), 0);
+        }
+  });
+}
+
+TEST(dense_q6_gemm_prefill_and_dequant) {
+  for_each_device([](Device& d, Stream& s) {
+    static const float kDummy = 0.0f;
+    uint64_t seed = 3100;
+    struct Shape {
+      int m, n, k;
+    };
+    const Shape shapes[] = {{17, 130, 128}, {64, 200, 512}, {256, 384, 1024}};
+    for (const Shape& sh : shapes)
+      for (DType yt : {DType::kF16, DType::kBF16, DType::kF32}) {
+        Epilogue ep;
+        if (yt == DType::kBF16) {
+          ep.alpha = 0.5f;
+          ep.softcap = 4.0f;
+          ep.residual = &kDummy;
+        } else if (yt == DType::kF16) {
+          ep.act = Activation::kSilu;
+          ep.mul = &kDummy;
+        }
+        CHECK_EQ(run_q6_gemm(d, s, sh.m, sh.n, sh.k, yt, ep, seed++), 0);
+      }
+
+    // Exact bit-for-bit dequantize_to_f16 check.
+    HostWeight hw = make_weight(WeightType::kQ6, 513, 1024, kQ6Group, 3500);
+    DeviceWeight dw = to_device(d, hw);
+    auto out = d.alloc(hw.f.size() * 2);
+    REQUIRE_OK(out);
+    REQUIRE_OK(dequantize_to_f16(s, dw.view, out->data()));
+    REQUIRE_OK(s.synchronize());
+    std::vector<float> got = download(d, *out, DType::kF16, hw.f.size());
+    int bad = 0;
+    for (size_t i = 0; i < got.size(); ++i)
+      if (got[i] != round_to(DType::kF16, hw.f[i])) ++bad;
+    CHECK_EQ(bad, 0);
+  });
+}
+#endif  // TWOSTROKE_HAVE_METAL

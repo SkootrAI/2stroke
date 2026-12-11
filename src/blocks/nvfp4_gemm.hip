@@ -1,6 +1,7 @@
 #include "blocks/decode_copies.h"
 #include "blocks/nvfp4_gemm_device.h"
 #include "blocks/nvfp4_table.h"
+#include "core/log.h"
 
 #include <cstring>
 #include <mutex>
@@ -428,12 +429,26 @@ Fp4QuantScratch* get_fp4_quant_scratch_ctx(backend::Stream& s) {
   std::lock_guard<std::mutex> lock(mu);
   if (!slots[dev].ptr) {
     cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-    (void)cudaThreadExchangeStreamCaptureMode(&mode);
-    void* p = nullptr;
-    if (cudaMalloc(&p, Fp4QuantScratch::kCapBytes) == cudaSuccess) {
-      slots[dev].ptr = static_cast<uint8_t*>(p);
+    const cudaError_t ex_err = cudaThreadExchangeStreamCaptureMode(&mode);
+    if (ex_err != cudaSuccess) {
+      TS_LOG_WARN("get_fp4_quant_scratch_ctx: cudaThreadExchangeStreamCaptureMode enter failed: %s",
+                  cudaGetErrorString(ex_err));
     }
-    (void)cudaThreadExchangeStreamCaptureMode(&mode);
+    void* p = nullptr;
+    const cudaError_t alloc_err = cudaMalloc(&p, Fp4QuantScratch::kCapBytes);
+    if (alloc_err == cudaSuccess) {
+      slots[dev].ptr = static_cast<uint8_t*>(p);
+    } else {
+      TS_LOG_WARN("get_fp4_quant_scratch_ctx: cudaMalloc(%zu) failed: %s",
+                  Fp4QuantScratch::kCapBytes, cudaGetErrorString(alloc_err));
+    }
+    if (ex_err == cudaSuccess) {
+      const cudaError_t res_err = cudaThreadExchangeStreamCaptureMode(&mode);
+      if (res_err != cudaSuccess) {
+        TS_LOG_WARN("get_fp4_quant_scratch_ctx: cudaThreadExchangeStreamCaptureMode restore failed: %s",
+                    cudaGetErrorString(res_err));
+      }
+    }
   }
   return slots[dev].ptr ? &slots[dev] : nullptr;
 }
@@ -1189,7 +1204,11 @@ CublasLtFp4Ctx* get_cublaslt_fp4_ctx() {
   std::lock_guard<std::mutex> lock(mu);
   if (!ctx.handle && !ctx.init_failed) {
     cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-    (void)cudaThreadExchangeStreamCaptureMode(&mode);
+    const cudaError_t ex_err = cudaThreadExchangeStreamCaptureMode(&mode);
+    if (ex_err != cudaSuccess) {
+      TS_LOG_WARN("get_cublaslt_fp4_ctx: cudaThreadExchangeStreamCaptureMode enter failed: %s",
+                  cudaGetErrorString(ex_err));
+    }
     void* p_ws = nullptr;
     void* p_sc = nullptr;
     cublasLtHandle_t h = nullptr;
@@ -1198,17 +1217,44 @@ CublasLtFp4Ctx* get_cublaslt_fp4_ctx() {
         cudaMalloc(&p_sc, CublasLtFp4Ctx::kScratchBytes) == cudaSuccess) {
       ctx.ws = static_cast<uint8_t*>(p_ws);
       ctx.scratch = static_cast<uint8_t*>(p_sc);
-      (void)cudaStreamCreateWithFlags(&ctx.detile_stream, cudaStreamNonBlocking);
-      (void)cudaEventCreateWithFlags(&ctx.ev_start, cudaEventDisableTiming);
-      (void)cudaEventCreateWithFlags(&ctx.ev_up_ready, cudaEventDisableTiming);
+      const cudaError_t s_err = cudaStreamCreateWithFlags(&ctx.detile_stream, cudaStreamNonBlocking);
+      if (s_err != cudaSuccess) {
+        TS_LOG_WARN("get_cublaslt_fp4_ctx: cudaStreamCreateWithFlags failed: %s", cudaGetErrorString(s_err));
+        ctx.detile_stream = nullptr;
+      }
+      const cudaError_t e1_err = cudaEventCreateWithFlags(&ctx.ev_start, cudaEventDisableTiming);
+      if (e1_err != cudaSuccess) {
+        TS_LOG_WARN("get_cublaslt_fp4_ctx: cudaEventCreateWithFlags(ev_start) failed: %s", cudaGetErrorString(e1_err));
+        ctx.ev_start = nullptr;
+      }
+      const cudaError_t e2_err = cudaEventCreateWithFlags(&ctx.ev_up_ready, cudaEventDisableTiming);
+      if (e2_err != cudaSuccess) {
+        TS_LOG_WARN("get_cublaslt_fp4_ctx: cudaEventCreateWithFlags(ev_up_ready) failed: %s", cudaGetErrorString(e2_err));
+        ctx.ev_up_ready = nullptr;
+      }
       ctx.handle = h;
     } else {
-      if (p_ws) cudaFree(p_ws);
-      if (p_sc) cudaFree(p_sc);
-      if (h) cublasLtDestroy(h);
+      if (p_ws) {
+        const cudaError_t f_err = cudaFree(p_ws);
+        if (f_err != cudaSuccess) TS_LOG_WARN("get_cublaslt_fp4_ctx: cudaFree(ws) failed: %s", cudaGetErrorString(f_err));
+      }
+      if (p_sc) {
+        const cudaError_t f_err = cudaFree(p_sc);
+        if (f_err != cudaSuccess) TS_LOG_WARN("get_cublaslt_fp4_ctx: cudaFree(scratch) failed: %s", cudaGetErrorString(f_err));
+      }
+      if (h) {
+        const cublasStatus_t d_err = cublasLtDestroy(h);
+        if (d_err != CUBLAS_STATUS_SUCCESS) TS_LOG_WARN("get_cublaslt_fp4_ctx: cublasLtDestroy failed (%d)", static_cast<int>(d_err));
+      }
       ctx.init_failed = true;
     }
-    (void)cudaThreadExchangeStreamCaptureMode(&mode);
+    if (ex_err == cudaSuccess) {
+      const cudaError_t res_err = cudaThreadExchangeStreamCaptureMode(&mode);
+      if (res_err != cudaSuccess) {
+        TS_LOG_WARN("get_cublaslt_fp4_ctx: cudaThreadExchangeStreamCaptureMode restore failed: %s",
+                    cudaGetErrorString(res_err));
+      }
+    }
   }
   return ctx.handle ? &ctx : nullptr;
 }
@@ -1250,12 +1296,18 @@ bool run_cublaslt_fp4_one(CublasLtFp4Ctx& ctx, cudaStream_t stream, int m, int n
       cublasLtMatmulPreference_t pref = nullptr;
       if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) break;
       size_t ws_sz = CublasLtFp4Ctx::kWsBytes;
-      cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_sz, sizeof(ws_sz));
+      const cublasStatus_t pref_err =
+          cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_sz, sizeof(ws_sz));
       cublasLtMatmulHeuristicResult_t res{};
       int found = 0;
       const cublasStatus_t st =
-          cublasLtMatmulAlgoGetHeuristic(ctx.handle, desc, layA, layB, layC, layD, pref, 1, &res, &found);
-      cublasLtMatmulPreferenceDestroy(pref);
+          (pref_err == CUBLAS_STATUS_SUCCESS)
+              ? cublasLtMatmulAlgoGetHeuristic(ctx.handle, desc, layA, layB, layC, layD, pref, 1, &res, &found)
+              : pref_err;
+      const cublasStatus_t d_err = cublasLtMatmulPreferenceDestroy(pref);
+      if (d_err != CUBLAS_STATUS_SUCCESS) {
+        TS_LOG_WARN("run_cublaslt_fp4_one: cublasLtMatmulPreferenceDestroy failed (%d)", static_cast<int>(d_err));
+      }
       if (st != CUBLAS_STATUS_SUCCESS || found == 0) break;
       algo = res.algo;
       std::lock_guard<std::mutex> lock(ctx.algo_mu);
@@ -1319,24 +1371,31 @@ bool try_launch_fp4_cublaslt(backend::Stream& s, const GemmParams& p, Status* ou
   cudaStream_t cu_stream = static_cast<cudaStream_t>(s.native_handle());
   const bool async_detile = (ctx->detile_stream && ctx->ev_start && ctx->ev_up_ready);
 
+  auto check_cu = [&](cudaError_t err, const char* op) -> bool {
+    if (err == cudaSuccess) return true;
+    *out_status = device_error("nvfp4_cublaslt: %s failed: %s", op, cudaGetErrorString(err));
+    return false;
+  };
+
   if (ctx->detile_a_pending) {
-    cudaStreamWaitEvent(cu_stream, ctx->ev_up_ready, 0);
+    if (!check_cu(cudaStreamWaitEvent(cu_stream, ctx->ev_up_ready, 0), "cudaStreamWaitEvent(pending)")) return true;
     ctx->detile_a_pending = false;
   }
 
   Status st = Status::ok();
   if (!hit_cache && !hit_w_cache && async_detile) {
     // Run detile(codes) on detile_stream concurrently with quant_x_lt on cu_stream!
-    cudaEventRecord(ctx->ev_start, cu_stream);
-    cudaStreamWaitEvent(ctx->detile_stream, ctx->ev_start, 0);
+    if (!check_cu(cudaEventRecord(ctx->ev_start, cu_stream), "cudaEventRecord(ev_start)")) return true;
+    if (!check_cu(cudaStreamWaitEvent(ctx->detile_stream, ctx->ev_start, 0), "cudaStreamWaitEvent(detile)")) return true;
     nvfp4_detile_w_lt_kernel<<<detile_grid, dim3(256), 0, ctx->detile_stream>>>(p.codes, p.scales, steps, d_w_fp4_a,
                                                                                 d_w_sc_a);
-    cudaEventRecord(ctx->ev_up_ready, ctx->detile_stream);
+    if (!check_cu(cudaGetLastError(), "nvfp4_detile_w_lt_kernel")) return true;
+    if (!check_cu(cudaEventRecord(ctx->ev_up_ready, ctx->detile_stream), "cudaEventRecord(ev_up_ready)")) return true;
     const size_t q_total = static_cast<size_t>(m_pad128) * static_cast<size_t>(kb_n);
     st = TS_LAUNCH(nvfp4_quant_x_lt_kernel, dim3(static_cast<uint32_t>((q_total + 255u) / 256u)), dim3(256), 0, s,
                    p.x, p.ldx, p.m, m_pad128, kb_n, steps, d_x_fp4, d_x_sc);
     if (!st.is_ok()) { *out_status = st; return true; }
-    cudaStreamWaitEvent(cu_stream, ctx->ev_up_ready, 0);
+    if (!check_cu(cudaStreamWaitEvent(cu_stream, ctx->ev_up_ready, 0), "cudaStreamWaitEvent(ev_up_ready)")) return true;
   } else {
     if (!hit_cache) {
       const size_t q_total = static_cast<size_t>(m_pad128) * static_cast<size_t>(kb_n);
@@ -1356,11 +1415,12 @@ bool try_launch_fp4_cublaslt(backend::Stream& s, const GemmParams& p, Status* ou
 
     // Overlap detile(up) on detile_stream concurrently with cublasLt(gate) on cu_stream!
     if (async_detile) {
-      cudaEventRecord(ctx->ev_start, cu_stream);
-      cudaStreamWaitEvent(ctx->detile_stream, ctx->ev_start, 0);
+      if (!check_cu(cudaEventRecord(ctx->ev_start, cu_stream), "cudaEventRecord(ev_start glu)")) return true;
+      if (!check_cu(cudaStreamWaitEvent(ctx->detile_stream, ctx->ev_start, 0), "cudaStreamWaitEvent(detile glu)")) return true;
       nvfp4_detile_w_lt_kernel<<<detile_grid, dim3(256), 0, ctx->detile_stream>>>(p.codes_up, p.scales_up, steps,
                                                                                    d_w_fp4_b, d_w_sc_b);
-      cudaEventRecord(ctx->ev_up_ready, ctx->detile_stream);
+      if (!check_cu(cudaGetLastError(), "nvfp4_detile_w_lt_kernel(up)")) return true;
+      if (!check_cu(cudaEventRecord(ctx->ev_up_ready, ctx->detile_stream), "cudaEventRecord(ev_up_ready glu)")) return true;
     }
 
     if (!run_cublaslt_fp4_one(*ctx, cu_stream, p.m, p.n, p.k, uniform_g ? p.seg.scale[0] : 1.0f, 0.0f, d_w_fp4_a,
@@ -1369,7 +1429,7 @@ bool try_launch_fp4_cublaslt(backend::Stream& s, const GemmParams& p, Status* ou
     }
 
     if (async_detile) {
-      cudaStreamWaitEvent(cu_stream, ctx->ev_up_ready, 0);
+      if (!check_cu(cudaStreamWaitEvent(cu_stream, ctx->ev_up_ready, 0), "cudaStreamWaitEvent(ev_up_ready glu)")) return true;
     } else {
       st = TS_LAUNCH(nvfp4_detile_w_lt_kernel, detile_grid, dim3(256), 0, s, p.codes_up, p.scales_up, steps, d_w_fp4_b,
                      d_w_sc_b);
@@ -1385,11 +1445,12 @@ bool try_launch_fp4_cublaslt(backend::Stream& s, const GemmParams& p, Status* ou
         const dim3 next_grid(p.next_n / 16, backend::div_up(next_steps, 8));
         uint4* nw_fp4 = reinterpret_cast<uint4*>(ctx->scratch + CublasLtFp4Ctx::kXRegionBytes);
         uint32_t* nw_sc = reinterpret_cast<uint32_t*>(ctx->scratch + CublasLtFp4Ctx::kXRegionBytes + nw_fp4_bytes);
-        cudaEventRecord(ctx->ev_start, cu_stream);
-        cudaStreamWaitEvent(ctx->detile_stream, ctx->ev_start, 0);
+        if (!check_cu(cudaEventRecord(ctx->ev_start, cu_stream), "cudaEventRecord(ev_start next)")) return true;
+        if (!check_cu(cudaStreamWaitEvent(ctx->detile_stream, ctx->ev_start, 0), "cudaStreamWaitEvent(detile next)")) return true;
         nvfp4_detile_w_lt_kernel<<<next_grid, dim3(256), 0, ctx->detile_stream>>>(p.next_codes, p.next_scales, next_steps,
                                                                                   nw_fp4, nw_sc);
-        cudaEventRecord(ctx->ev_up_ready, ctx->detile_stream);
+        if (!check_cu(cudaGetLastError(), "nvfp4_detile_w_lt_kernel(next)")) return true;
+        if (!check_cu(cudaEventRecord(ctx->ev_up_ready, ctx->detile_stream), "cudaEventRecord(ev_up_ready next)")) return true;
         ctx->cached_w_codes = p.next_codes;
         ctx->cached_w_n = p.next_n;
         ctx->cached_w_k = p.next_k;
@@ -1759,24 +1820,36 @@ void nvfp4_warm_cublaslt() {
     cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layC = nullptr;
     if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS) {
       cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
-      cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
-      cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
-      if (cublasLtMatrixLayoutCreate(&layA, CUDA_R_16BF, 128, 128, 128) == CUBLAS_STATUS_SUCCESS &&
+      const bool attrs_ok =
+          cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)) == CUBLAS_STATUS_SUCCESS;
+      if (attrs_ok &&
+          cublasLtMatrixLayoutCreate(&layA, CUDA_R_16BF, 128, 128, 128) == CUBLAS_STATUS_SUCCESS &&
           cublasLtMatrixLayoutCreate(&layB, CUDA_R_16BF, 128, 128, 128) == CUBLAS_STATUS_SUCCESS &&
           cublasLtMatrixLayoutCreate(&layC, CUDA_R_16BF, 128, 128, 128) == CUBLAS_STATUS_SUCCESS) {
         cublasLtMatmulPreference_t pref = nullptr;
         if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
           size_t ws_sz = nvfp4_detail::CublasLtFp4Ctx::kWsBytes;
-          cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_sz, sizeof(ws_sz));
-          cublasLtMatmulHeuristicResult_t res{};
-          int found = 0;
-          if (cublasLtMatmulAlgoGetHeuristic(ctx->handle, desc, layA, layB, layC, layC, pref, 1, &res, &found) ==
-                  CUBLAS_STATUS_SUCCESS && found > 0) {
-            float one = 1.0f, zero = 0.0f;
-            (void)cublasLtMatmul(ctx->handle, desc, &one, ptr, layA, ptr + 32768, layB, &zero, ptr + 65536, layC,
-                                 ptr + 65536, layC, &res.algo, ctx->ws, nvfp4_detail::CublasLtFp4Ctx::kWsBytes, nullptr);
+          if (cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_sz,
+                                                   sizeof(ws_sz)) == CUBLAS_STATUS_SUCCESS) {
+            cublasLtMatmulHeuristicResult_t res{};
+            int found = 0;
+            if (cublasLtMatmulAlgoGetHeuristic(ctx->handle, desc, layA, layB, layC, layC, pref, 1, &res, &found) ==
+                    CUBLAS_STATUS_SUCCESS &&
+                found > 0) {
+              float one = 1.0f, zero = 0.0f;
+              const cublasStatus_t mm_err = cublasLtMatmul(ctx->handle, desc, &one, ptr, layA, ptr + 32768, layB, &zero,
+                                                           ptr + 65536, layC, ptr + 65536, layC, &res.algo, ctx->ws,
+                                                           nvfp4_detail::CublasLtFp4Ctx::kWsBytes, nullptr);
+              if (mm_err != CUBLAS_STATUS_SUCCESS) {
+                TS_LOG_WARN("nvfp4_warm_cublaslt: cublasLtMatmul failed (%d)", static_cast<int>(mm_err));
+              }
+            }
           }
-          cublasLtMatmulPreferenceDestroy(pref);
+          const cublasStatus_t p_err = cublasLtMatmulPreferenceDestroy(pref);
+          if (p_err != CUBLAS_STATUS_SUCCESS) {
+            TS_LOG_WARN("nvfp4_warm_cublaslt: cublasLtMatmulPreferenceDestroy failed (%d)", static_cast<int>(p_err));
+          }
         }
       }
       if (layC) cublasLtMatrixLayoutDestroy(layC);
@@ -1784,7 +1857,10 @@ void nvfp4_warm_cublaslt() {
       if (layA) cublasLtMatrixLayoutDestroy(layA);
       cublasLtMatmulDescDestroy(desc);
     }
-    (void)cudaDeviceSynchronize();
+    const cudaError_t sync_err = cudaDeviceSynchronize();
+    if (sync_err != cudaSuccess) {
+      TS_LOG_WARN("nvfp4_warm_cublaslt: cudaDeviceSynchronize failed: %s", cudaGetErrorString(sync_err));
+    }
   }
 #endif
 }
@@ -1834,18 +1910,39 @@ void nvfp4_prefetch_detile(backend::Stream& s, const MatrixDesc& w, int tokens) 
   if (w_fp4_bytes + w_sc_bytes > nvfp4_detail::CublasLtFp4Ctx::kWRegionBytes) return;
   cudaStream_t cu_stream = static_cast<cudaStream_t>(s.native_handle());
   if (ctx->detile_a_pending) {
-    cudaStreamWaitEvent(cu_stream, ctx->ev_up_ready, 0);
+    const cudaError_t err = cudaStreamWaitEvent(cu_stream, ctx->ev_up_ready, 0);
+    if (err != cudaSuccess) {
+      TS_LOG_WARN("nvfp4_prefetch_detile: cudaStreamWaitEvent(pending) failed: %s", cudaGetErrorString(err));
+      return;
+    }
     ctx->detile_a_pending = false;
   }
   const int steps = w.k / 64;
   const dim3 grid(w.n / 16, backend::div_up(steps, 8));
   uint4* d_w_fp4_a = reinterpret_cast<uint4*>(ctx->scratch + nvfp4_detail::CublasLtFp4Ctx::kXRegionBytes);
   uint32_t* d_w_sc_a = reinterpret_cast<uint32_t*>(ctx->scratch + nvfp4_detail::CublasLtFp4Ctx::kXRegionBytes + w_fp4_bytes);
-  cudaEventRecord(ctx->ev_start, cu_stream);
-  cudaStreamWaitEvent(ctx->detile_stream, ctx->ev_start, 0);
+  cudaError_t err = cudaEventRecord(ctx->ev_start, cu_stream);
+  if (err != cudaSuccess) {
+    TS_LOG_WARN("nvfp4_prefetch_detile: cudaEventRecord(ev_start) failed: %s", cudaGetErrorString(err));
+    return;
+  }
+  err = cudaStreamWaitEvent(ctx->detile_stream, ctx->ev_start, 0);
+  if (err != cudaSuccess) {
+    TS_LOG_WARN("nvfp4_prefetch_detile: cudaStreamWaitEvent(detile) failed: %s", cudaGetErrorString(err));
+    return;
+  }
   nvfp4_detail::nvfp4_detile_w_lt_kernel<<<grid, dim3(256), 0, ctx->detile_stream>>>(
       static_cast<const uint8_t*>(w.data), static_cast<const uint8_t*>(w.scales), steps, d_w_fp4_a, d_w_sc_a);
-  cudaEventRecord(ctx->ev_up_ready, ctx->detile_stream);
+  err = cudaGetLastError();
+  if (err != cudaSuccess) {
+    TS_LOG_WARN("nvfp4_prefetch_detile: kernel launch failed: %s", cudaGetErrorString(err));
+    return;
+  }
+  err = cudaEventRecord(ctx->ev_up_ready, ctx->detile_stream);
+  if (err != cudaSuccess) {
+    TS_LOG_WARN("nvfp4_prefetch_detile: cudaEventRecord(ev_up_ready) failed: %s", cudaGetErrorString(err));
+    return;
+  }
   ctx->cached_w_codes = static_cast<const uint8_t*>(w.data);
   ctx->cached_w_n = w.n;
   ctx->cached_w_k = w.k;
@@ -1890,12 +1987,18 @@ bool nvfp4_cublaslt_bf16_gemm(backend::Stream& s, int m, int n, int k, const voi
       cublasLtMatmulPreference_t pref = nullptr;
       if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) break;
       size_t ws_sz = nvfp4_detail::CublasLtFp4Ctx::kWsBytes;
-      cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_sz, sizeof(ws_sz));
+      const cublasStatus_t pref_err =
+          cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_sz, sizeof(ws_sz));
       cublasLtMatmulHeuristicResult_t hres{};
       int found = 0;
       const cublasStatus_t st =
-          cublasLtMatmulAlgoGetHeuristic(ctx->handle, desc, layA, layB, layC, layD, pref, 1, &hres, &found);
-      cublasLtMatmulPreferenceDestroy(pref);
+          (pref_err == CUBLAS_STATUS_SUCCESS)
+              ? cublasLtMatmulAlgoGetHeuristic(ctx->handle, desc, layA, layB, layC, layD, pref, 1, &hres, &found)
+              : pref_err;
+      const cublasStatus_t d_err = cublasLtMatmulPreferenceDestroy(pref);
+      if (d_err != CUBLAS_STATUS_SUCCESS) {
+        TS_LOG_WARN("nvfp4_cublaslt_bf16_gemm: cublasLtMatmulPreferenceDestroy failed (%d)", static_cast<int>(d_err));
+      }
       if (st != CUBLAS_STATUS_SUCCESS || found == 0) break;
       algo = hres.algo;
       std::lock_guard<std::mutex> lock(ctx->algo_mu);

@@ -750,7 +750,12 @@ Status launch_attend_one(backend::Stream& stream, const dim3& grid, const Params
   size_t dyn_smem = 0;
 #if defined(TS_DEVICE_CUDA)
   dyn_smem = static_cast<size_t>(kKB * kKsLd + kHeadDim * kVtLd) * sizeof(ts_f16);
-  (void)cudaFuncSetAttribute(attend_kernel<D>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(dyn_smem));
+  const cudaError_t err =
+      cudaFuncSetAttribute(attend_kernel<D>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(dyn_smem));
+  if (err != cudaSuccess) {
+    return device_error("attn_prefill: cudaFuncSetAttribute(MaxDynamicSharedMemorySize=%zu) failed: %s",
+                        dyn_smem, cudaGetErrorString(err));
+  }
 #endif
   return TS_LAUNCH(attend_kernel<D>, grid, dim3(kAttThreads), dyn_smem, stream, p);
 }
