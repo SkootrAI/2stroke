@@ -203,7 +203,7 @@ class MetalStream final : public Stream {
   static bool early_flush_enabled() {
     static const bool on = []() {
       const char* v = std::getenv("TS_MTL_EARLY_FLUSH");
-      return !(v != nullptr && v[0] == '0');
+      return v == nullptr || v[0] != '0';
     }();
     return on;
   }

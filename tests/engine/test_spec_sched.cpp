@@ -11,6 +11,7 @@
 #include "core/test.h"
 #include "core/timer.h"
 #include "engine/fake_runner.h"
+#include "sched/adapt_spec.h"
 #include "sched/scheduler.h"
 
 using namespace ts;
@@ -451,4 +452,134 @@ TEST(spec_prefix_cache_after_speculative_request) {
   CHECK(tokens_of(eb) == run(plain, b).tokens);
   CHECK_EQ(eb.back().usage.cached_prompt_tokens, 45);
   CHECK_EQ(rig.log->errors, 0);
+}
+
+TEST(spec_auto_explores_longer_drafts_after_request_reset) {
+  // Warm latencies survive a request boundary, but the new request has no acceptance samples.
+  const double latency[] = {8.3, 16.9, 21.7, 23.1};
+  for (bool predictable : {false, true}) {
+    sched::AdaptSpec controller;
+    controller.init(3);
+    controller.on_request(1);
+    for (int k = 0; k <= 3; ++k)
+      for (int i = 0; i < 2; ++i) controller.observe_latency(k, latency[k]);
+    for (int i = 0; i < sched::AdaptSpec::kExploreEvery; ++i) controller.choose_k(3);
+    controller.observe_spec(1, 1, latency[1]);
+    CHECK(controller.next_probe_step > sched::AdaptSpec::kExploreEvery);
+    CHECK_EQ(controller.q_obs[0], 1);
+    controller.on_request(2);
+    CHECK_EQ(controller.next_probe_step, sched::AdaptSpec::kExploreEvery);
+    CHECK_EQ(controller.req_steps, 0);
+    CHECK_EQ(controller.q_obs[0], 0);
+    int tokens = 0, probes = 0;
+    double elapsed = 0;
+    while (tokens < 256) {
+      const int k = controller.choose_k(255 - tokens);
+      elapsed += latency[k];
+      if (k == 0) {
+        controller.observe_latency(0, latency[0]);
+        ++tokens;
+      } else {
+        ++probes;
+        const int committed = predictable && probes % 10 != 0 ? k + 1 : 1;
+        controller.observe_spec(k, committed, latency[k]);
+        tokens += committed;
+      }
+    }
+    if (predictable) {
+      CHECK(elapsed < 256 * latency[0]);
+    } else {
+      CHECK_EQ(controller.lat_obs[2] + controller.lat_obs[3], 4);
+      CHECK_EQ(probes, 4);
+    }
+  }
+}
+
+TEST(spec_auto_third_probe_respects_cap) {
+  sched::AdaptSpec c;
+  c.init(3);
+  c.on_request(1);
+  const double cold[] = {11.0, 14.1, 18.2, 26.0};
+  for (int k = 0; k <= 3; ++k)
+    for (int i = 0; i < 2; ++i) c.observe_latency(k, cold[k]);
+  // Freeze acceptance at its priors, with evidence for the second position only.
+  c.q_obs[0] = c.q_obs[1] = 2;
+  CHECK_EQ(c.best_k(3), 1);
+  for (int i = 1; i < 2 * c.kExploreEvery; ++i)
+    CHECK_EQ(c.choose_k(3), i == c.kExploreEvery ? 2 : 1);
+  auto capped = c;
+  CHECK_EQ(capped.choose_k(2), 2);
+  auto seen = c;
+  seen.q_obs[2] = 1;
+  CHECK_EQ(seen.choose_k(3), 2);
+  CHECK_EQ(c.choose_k(3), 3);
+}
+
+TEST(spec_auto_reprices_cold_third_draft) {
+  // Preserve latency estimates across requests. K=1 wins at the initial
+  // acceptance priors, but K=3 is cheaper once its graphs are warm.
+  for (int second : {0, 55}) {
+    sched::AdaptSpec c;
+    c.init(3);
+    const double cold[] = {11.0, 14.1, 18.2, 26.0};
+    const double warm[] = {11.0, 14.1, 18.2, 15.4};
+    for (int k = 0; k <= 3; ++k)
+      for (int i = 0; i < 2; ++i) c.observe_latency(k, cold[k]);
+    const int accept_pct[] = {65, second, 90};
+    uint32_t state = 1;
+    int counts[4] = {};
+    for (int request = 1; request <= 10; ++request) {
+      c.on_request(request);
+      int tokens = 0;
+      while (tokens < 256) {
+        const int k = c.choose_k(255 - tokens);
+        REQUIRE(k >= 0 && k <= 3 && k < 256 - tokens);
+        ++counts[k];
+        int accepted = 0;
+        // Draw the same conditional acceptance trace regardless of chosen depth.
+        for (int j = 0; j < 3; ++j) {
+          state = state * 1664525u + 1013904223u;
+          if (accepted == j && j < k && static_cast<int>((state >> 16) % 100) < accept_pct[j]) ++accepted;
+        }
+        if (k)
+          c.observe_spec(k, accepted + 1, warm[k]);
+        else
+          c.observe_latency(0, warm[0]);
+        tokens += accepted + 1;
+      }
+    }
+    CHECK(counts[2] > 0);
+    if (second == 0)
+      CHECK_EQ(counts[3], 0);
+    else
+      CHECK(c.lat_ms[3] < warm[2]);
+  }
+}
+
+TEST(spec_auto_recovers_from_capture_and_slow_first_draft) {
+  // K=3 wins at full acceptance, even when K=1 alone loses to plain decode.
+  for (double first_ms : {14.0, 22.0}) {
+    for (bool accept : {false, true}) {
+      sched::AdaptSpec controller;
+      controller.init(3);
+      controller.on_request(1);
+      int counts[4] = {};
+      const double latency[] = {10.0, first_ms, 24.0, 26.0};
+      for (int step = 0; step < 400; ++step) {
+        const int k = controller.choose_k(3);
+        const bool capture = k >= 2 && counts[k] == 0;
+        ++counts[k];
+        if (k == 0)
+          controller.observe_latency(0, latency[0]);
+        else
+          controller.observe_spec(k, accept ? k + 1 : 1, capture ? 80.0 : latency[k]);
+      }
+      if (accept) {
+        CHECK(counts[3] > 300);
+      } else {
+        CHECK(counts[0] > 380);
+        CHECK_EQ(counts[2] + counts[3], 0);
+      }
+    }
+  }
 }

@@ -3,13 +3,19 @@
 #include "blocks/moe_ops.h"
 
 #include <cmath>
+#include <cstring>
 
 #include "blocks/block_device.h"
+#include "blocks/moe_topk_device.h"
 #include "blocks/wmma_f16.h"
 #include "core/log.h"
 #if defined(TS_DEVICE_CUDA)
 #include <atomic>
 #include <mutex>
+#include <type_traits>
+#else
+#include "blocks/decode_copies.h"
+#include "blocks/fp8.h"
 #endif
 
 namespace ts {
@@ -95,181 +101,15 @@ TS_DEVICE float e4m3_f(uint8_t b) {
 TS_GLOBAL void TS_LAUNCH_BOUNDS(32) moe_topk_warp_kernel(const uint16_t* logits, int ld_logits, int32_t* topk_ids,
                                                          float* topk_weights, int tokens, int num_experts, int top_k,
                                                          int norm_topk_prob) {
-  const int t = static_cast<int>(ts_block_x());
-  const int lane = static_cast<int>(ts_thread_x());
-  if (t >= tokens) return;
-
-  const uint16_t* lp = logits + static_cast<size_t>(t) * ld_logits;
-  float v[8];
-  float mx = -1e38f;
-#pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    const int e = lane + i * 32;
-    const float lv = (e < num_experts) ? load_bf16(lp[e]) : -1e38f;
-    v[i] = lv;
-    if (lv > mx) mx = lv;
-  }
-#pragma unroll
-  for (int off = 16; off > 0; off >>= 1) {
-    const float o = ts_shfl_xor(mx, off);
-    if (o > mx) mx = o;
-  }
-
-  float esum = 0.0f;
-#pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    const int e = lane + i * 32;
-    const float ev = (e < num_experts) ? expf(v[i] - mx) : 0.0f;
-    v[i] = ev;
-    esum += ev;
-  }
-  const float inv_sum = 1.0f / ts_warp_sum(esum);
-#pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    const int e = lane + i * 32;
-    v[i] = (e < num_experts) ? (v[i] * inv_sum) : -2.0f;
-  }
-
-  int32_t ids[16];
-  float vals[16];
-  float w_tot = 0.0f;
-  for (int k = 0; k < top_k; ++k) {
-    float bv = -2.0f;
-    int32_t be = num_experts;
-    int bi = -1;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const int e = lane + i * 32;
-      if (v[i] > bv || (v[i] == bv && e < be)) {
-        bv = v[i];
-        be = e;
-        bi = i;
-      }
-    }
-    float gv = bv;
-    int32_t ge = be;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-      const float ov = ts_shfl_xor(gv, off);
-      const int32_t oe = ts_shfl_xor(ge, off);
-      if (ov > gv || (ov == gv && oe < ge)) {
-        gv = ov;
-        ge = oe;
-      }
-    }
-    if (ge == be && bi >= 0) v[bi] = -2.0f;
-    if (lane == 0) {
-      ids[k] = ge;
-      vals[k] = gv;
-      w_tot += gv;
-    }
-  }
-
-  if (lane == 0) {
-    const float norm = (norm_topk_prob && w_tot > 0.0f) ? (1.0f / w_tot) : 1.0f;
-    for (int k = 0; k < top_k; ++k) {
-      topk_ids[static_cast<size_t>(t) * top_k + k] = ids[k];
-      topk_weights[static_cast<size_t>(t) * top_k + k] = load_bf16(static_cast<uint16_t>(dev::to_bf16(vals[k] * norm)));
-    }
-  }
+  topk_warp<false>(logits, ld_logits, topk_ids, topk_weights, tokens, num_experts, top_k, norm_topk_prob);
 }
 
 #if defined(TS_DEVICE_CUDA)
-// Fast 8-warp (256-thread, 1 expert/thread) parallel top-k softmax for num_experts <= 256.
-// Eliminates probs[512] SMEM, runs all 256 expf in parallel, uses 3-shuffle cross-warp reduction
-// with double-buffered 8-slot candidate arrays (1 barrier per round instead of 2).
-// Grid: (tokens), Block: 256.
+template <bool kNative>
 TS_GLOBAL void TS_LAUNCH_BOUNDS(256) moe_topk_256_cuda_kernel(const uint16_t* logits, int ld_logits, int32_t* topk_ids,
                                                               float* topk_weights, int tokens, int num_experts,
                                                               int top_k, int norm_topk_prob) {
-  const int t = static_cast<int>(ts_block_x());
-  const int tid = static_cast<int>(ts_thread_x());
-  if (t >= tokens) return;
-
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
-  const uint16_t* lp = logits + static_cast<size_t>(t) * ld_logits;
-
-  TS_SHARED float s_red[2][8];
-  TS_SHARED float s_v[2][8];
-  TS_SHARED int32_t s_e[2][8];
-
-  // Step 1: parallel 8-warp global max (5 + 3 shuffles, 1 barrier).
-  const float lv = (tid < num_experts) ? load_bf16(lp[tid]) : -1e38f;
-  float mx = lv;
-#pragma unroll
-  for (int off = 16; off > 0; off >>= 1) {
-    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
-  }
-  if (lane == 0) s_red[0][warp] = mx;
-  ts_barrier();
-  float gmax = s_red[0][lane & 7];
-#pragma unroll
-  for (int off = 4; off > 0; off >>= 1) {
-    gmax = fmaxf(gmax, __shfl_xor_sync(0xffffffffu, gmax, off));
-  }
-
-  // Step 2: parallel 256-way expf + 8-warp sum (5 + 3 shuffles, 1 barrier).
-  const float ev = (tid < num_experts) ? expf(lv - gmax) : 0.0f;
-  const float wsum = ts_warp_sum(ev);
-  if (lane == 0) s_red[1][warp] = wsum;
-  ts_barrier();
-  float total = s_red[1][lane & 7];
-#pragma unroll
-  for (int off = 4; off > 0; off >>= 1) {
-    total += __shfl_xor_sync(0xffffffffu, total, off);
-  }
-  float my_p = (tid < num_experts) ? (ev * (1.0f / total)) : -2.0f;
-
-  // Step 3: parallel 8-warp top-k selection with double-buffered candidate buffers (1 barrier/round).
-  int32_t ids[16];
-  float vals[16];
-  float w_tot = 0.0f;
-  for (int k = 0; k < top_k; ++k) {
-    const int buf = k & 1;
-    float bv = my_p;
-    int32_t be = tid;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-      const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
-      const int32_t oe = __shfl_xor_sync(0xffffffffu, be, off);
-      if (ov > bv || (ov == bv && oe < be)) {
-        bv = ov;
-        be = oe;
-      }
-    }
-    if (lane == 0) {
-      s_v[buf][warp] = bv;
-      s_e[buf][warp] = be;
-    }
-    ts_barrier();
-
-    float gv = s_v[buf][lane & 7];
-    int32_t ge = s_e[buf][lane & 7];
-#pragma unroll
-    for (int off = 4; off > 0; off >>= 1) {
-      const float ov = __shfl_xor_sync(0xffffffffu, gv, off);
-      const int32_t oe = __shfl_xor_sync(0xffffffffu, ge, off);
-      if (ov > gv || (ov == gv && oe < ge)) {
-        gv = ov;
-        ge = oe;
-      }
-    }
-    if (tid == ge) my_p = -2.0f;
-    if (tid == 0) {
-      ids[k] = ge;
-      vals[k] = gv;
-      w_tot += gv;
-    }
-  }
-
-  if (tid == 0) {
-    const float norm = (norm_topk_prob && w_tot > 0.0f) ? (1.0f / w_tot) : 1.0f;
-    for (int k = 0; k < top_k; ++k) {
-      topk_ids[static_cast<size_t>(t) * top_k + k] = ids[k];
-      topk_weights[static_cast<size_t>(t) * top_k + k] = load_bf16(static_cast<uint16_t>(dev::to_bf16(vals[k] * norm)));
-    }
-  }
+  topk_256_cuda<kNative>(logits, ld_logits, topk_ids, topk_weights, tokens, num_experts, top_k, norm_topk_prob);
 }
 #endif
 
@@ -277,9 +117,35 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) moe_topk_256_cuda_kernel(const uint16_t* lo
 // (covers tokens <= 8 with top_k == 8, i.e. spec=1..7).
 // Writes expert_offsets[0] = n_active, expert_offsets[1 + idx] = (e << 16) | (start << 8) | count,
 // and expert_tks[start .. start + count) = tk indices routed to expert e.
+template <bool Match>
 TS_GLOBAL void TS_LAUNCH_BOUNDS(32) moe_pack_smallb_warp_kernel(const int32_t* topk_ids, int total_tk, int num_experts,
                                                                 int32_t* expert_offsets, int32_t* expert_tks) {
   const int lane = static_cast<int>(ts_thread_x());
+#if defined(TS_DEVICE_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  if constexpr (Match) {
+    // The 24 routes fit in one warp. The first lane for each expert owns its descriptor.
+    const int id = lane < total_tk ? topk_ids[lane] : -1;
+    const bool valid = static_cast<unsigned>(id) < static_cast<unsigned>(num_experts);
+    const unsigned peers = __match_any_sync(0xffffffffu, id);
+    const int first = __ffs(static_cast<int>(peers)) - 1;
+    const bool leader = valid && first == lane;
+    const unsigned leaders = __ballot_sync(0xffffffffu, leader);
+    const unsigned lower = (1u << lane) - 1u;
+    // Scan just the leaders' counts to preserve first-occurrence order, then rank peers by lane.
+    const int count = leader ? __popc(peers) : 0;
+    int prefix = count;
+#pragma unroll
+    for (int d = 1; d < 32; d *= 2) {
+      const int left = __shfl_up_sync(0xffffffffu, prefix, d);
+      if (lane >= d) prefix += left;
+    }
+    const int start = __shfl_sync(0xffffffffu, prefix - count, first);
+    if (valid) expert_tks[start + __popc(peers & lower)] = lane;
+    if (leader) expert_offsets[1 + __popc(leaders & lower)] = (id << 16) | (start << 8) | count;
+    if (lane == 0) expert_offsets[0] = __popc(leaders);
+    return;
+  }
+#endif
   int e0 = (lane < total_tk) ? topk_ids[lane] : -1;
   if (e0 < 0 || e0 >= num_experts) e0 = -1;
   int e1 = (lane + 32 < total_tk) ? topk_ids[lane + 32] : -1;
@@ -337,7 +203,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) moe_topk_kernel(const uint16_t* logits, int
   const uint16_t* lp = logits + static_cast<size_t>(t) * ld_logits;
 
   // Step 1: max
-  float mx = -1e38f;
+  float mx = -FLT_MAX;
   for (int e = tid; e < num_experts; e += 256) {
     float v = load_bf16(lp[e]);
     if (v > mx) mx = v;
@@ -356,6 +222,8 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) moe_topk_kernel(const uint16_t* logits, int
   for (int w = 1; w < 256 / TS_WARP_SIZE; ++w)
     if (red[w] > gmax) gmax = red[w];
 
+  ts_barrier();  // Finish reading the maxima before reusing red for sums.
+
   // Step 2: exp and sum
   float expsum = 0.0f;
   for (int e = tid; e < num_experts; e += 256) {
@@ -368,8 +236,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) moe_topk_kernel(const uint16_t* logits, int
   ts_barrier();
   float total = 0.0f;
   for (int w = 0; w < 256 / TS_WARP_SIZE; ++w) total += red[w];
-  const float inv_sum = 1.0f / total;
-  for (int e = tid; e < num_experts; e += 256) probs[e] *= inv_sum;
+  for (int e = tid; e < num_experts; e += 256) probs[e] = router_probability(probs[e], total);
   ts_barrier();
 
   // Step 3: parallel block-wide top_k selection (deterministic: ties break to lower expert id).
@@ -560,14 +427,29 @@ constexpr bool q4_turned() {
 #endif
 }
 
+// gfx1151 packed dot can perturb even an exact negative sum. Ordered
+// verification needs both signs to cancel before the final BF16 conversion.
+template <bool Ordered>
+TS_DEVICE float nvfp4_dot2(ts_half2_v x, ts_half2_v w, float acc) {
+#if defined(__gfx1151__)
+  if constexpr (Ordered) {
+    float partial = fmaf(float(x[1]), float(w[1]), acc);
+    __asm__("" : "+v"(partial));
+    return fmaf(float(x[0]), float(w[0]), partial);
+  }
+#endif
+  return ts_fdot2(x, w, acc);
+}
+
 // 16 E2M1 weights (2x u32) dot 16 FP16 activations (2x u32x4) using v_dot2_f32_f16 with dual accumulators.
+template <bool Ordered = false>
 TS_DEVICE float nvfp4_u32x2_dot_h2x8(uint32_t w0, uint32_t w1, const dev::u32x4& x0, const dev::u32x4& x1) {
   float s0 = 0.0f;
   float s1 = 0.0f;
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
-    s0 = ts_fdot2(ts_bit_cast<ts_half2_v>(x0[j]), q4_e2m1_pair_h2(w0, j), s0);
-    s1 = ts_fdot2(ts_bit_cast<ts_half2_v>(x1[j]), q4_e2m1_pair_h2(w1, j), s1);
+    s0 = nvfp4_dot2<Ordered>(ts_bit_cast<ts_half2_v>(x0[j]), q4_e2m1_pair_h2(w0, j), s0);
+    s1 = nvfp4_dot2<Ordered>(ts_bit_cast<ts_half2_v>(x1[j]), q4_e2m1_pair_h2(w1, j), s1);
   }
   return s0 + s1;
 }
@@ -591,26 +473,178 @@ TS_DEVICE float subwave8_sum(float v) {
 // 8 waves (256 threads) = 16 sub-waves of 16 lanes -> 16 output rows per block, 4 KB FP16 LDS for K=2048.
 // Branchless E2M1/E4M3 decode + v_dot2_f32_f16 + 2-stage prefetch + gfx1151 K-stagger + NT weight loads.
 // Grid: (div_up(moe_ffn, 16), tokens * top_k), Block: 256.
+template <bool StageScales, bool Prepared = false>
 TS_GLOBAL void TS_LAUNCH_BOUNDS(256) moe_gate_up_silu_nvfp4_subwave_rocm_kernel(
     const uint16_t* x, int ldx, const uint8_t* w_codes, const uint8_t* w_scales, const float* w_gscales, int moe_ffn,
     int K, const int32_t* topk_ids, uint16_t* act, int tokens, int top_k) {
+  if constexpr (StageScales) {
+    moe_ffn = 512;
+    K = 2048;
+    top_k = 8;
+    tokens = 1;
+  }
   TS_SHARED __attribute__((aligned(16))) uint16_t s_x[4096];
   const int tid = static_cast<int>(ts_thread_x());
   const int tk = static_cast<int>(ts_block_y());
   if (tk >= tokens * top_k) return;
   const int t = tk / top_k;
-  const dev::u32x4* xp4 = reinterpret_cast<const dev::u32x4*>(x + static_cast<size_t>(t) * ldx);
-  dev::u32x4* sx4 = reinterpret_cast<dev::u32x4*>(s_x);
-  const int K8 = K >> 3;
-  for (int c = tid; c < K8; c += 256) sx4[c] = q4_bf16x8_to_h2x4(xp4[c]);
-  ts_barrier();
-
   const int sub = tid >> 4;
   const int slane = tid & 15;
   const int m = static_cast<int>(ts_block_x()) * 16 + sub;
-  if (m >= moe_ffn) return;
+  int e;
+  uint64_t gate_scales, up_scales;
+  if constexpr (StageScales) {
+    e = topk_ids[tk];
+    const auto* p = reinterpret_cast<const uint64_t*>(w_scales) + (e * 1024 + m) * 16 + slane;
+    gate_scales = p[0];
+    up_scales = p[512 * 16];
+  }
+  const dev::u32x4* xp4 = reinterpret_cast<const dev::u32x4*>(x + static_cast<size_t>(t) * ldx);
+  dev::u32x4* sx4 = reinterpret_cast<dev::u32x4*>(s_x);
+  const int K8 = K >> 3;
+  // The staged gate transposes each 32-element tile into four 64-entry planes.
+  // Neighboring lanes read consecutive vectors from each plane.
+  auto x_slot = [](int tile, int vec) { return StageScales ? tile + 64 * vec : 4 * tile + vec; };
+  if constexpr (Prepared) {
+    static_assert(StageScales);
+    sx4[tid] = xp4[tid];  // The router already converted and transposed the FP16 planes.
+  } else {
+    for (int c = tid; c < K8; c += 256) sx4[x_slot(c >> 2, c & 3)] = q4_bf16x8_to_h2x4(xp4[c]);
+  }
+  auto* staged = reinterpret_cast<uint32_t*>(s_x + 2048);
+  if constexpr (StageScales) {
+    // Use the remaining 4 KiB for [step][row][lane]. The low and high halves hold
+    // the gate and up scale pairs. The step stride preserves banks under K rotation.
+    dev::u32x4 pairs;
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t g0 = uint32_t(gate_scales), g1 = uint32_t(gate_scales >> 32);
+    const uint32_t u0 = uint32_t(up_scales), u1 = uint32_t(up_scales >> 32);
+    pairs[0] = __builtin_amdgcn_perm(u0, g0, 0x05040100u);
+    pairs[1] = __builtin_amdgcn_perm(u0, g0, 0x07060302u);
+    pairs[2] = __builtin_amdgcn_perm(u1, g1, 0x05040100u);
+    pairs[3] = __builtin_amdgcn_perm(u1, g1, 0x07060302u);
+#else
+    for (int i = 0; i < 4; ++i)
+      pairs[i] = uint16_t(gate_scales >> (16 * i)) | (uint32_t(up_scales >> (16 * i)) << 16);
+#endif
+    reinterpret_cast<dev::u32x4*>(staged)[(slane >> 2) * 64 + sub * 4 + (slane & 3)] = pairs;
+  }
+  ts_barrier();
 
+  if (m >= moe_ffn) return;
+  if constexpr (!StageScales) e = topk_ids[tk];
+  const int N = 2 * moe_ffn;
+  const int n_blocks = K >> 4;
+  const int n_pairs = n_blocks >> 1;
+  const uint8_t* wc = w_codes + static_cast<size_t>(e) * N * (K >> 1);
+  const uint8_t* ws = w_scales + static_cast<size_t>(e) * N * n_blocks;
+  const float gs = w_gscales[e] * 4194304.0f;
+  const dev::u32x4* wg4 = reinterpret_cast<const dev::u32x4*>(wc + static_cast<size_t>(m) * (K >> 1));
+  const dev::u32x4* wu4 = reinterpret_cast<const dev::u32x4*>(wc + static_cast<size_t>(moe_ffn + m) * (K >> 1));
+  const uint16_t* wsg2 = reinterpret_cast<const uint16_t*>(ws + static_cast<size_t>(m) * n_blocks);
+  const uint16_t* wsu2 = reinterpret_cast<const uint16_t*>(ws + static_cast<size_t>(moe_ffn + m) * n_blocks);
+
+  auto load_scales = [&](int p, uint16_t& sg, uint16_t& su) {
+    if constexpr (StageScales) {
+      const uint32_t z = staged[(p >> 4) * 256 + tid];
+      sg = uint16_t(z);
+      su = uint16_t(z >> 16);
+    } else {
+      sg = wsg2[p];
+      su = wsu2[p];
+    }
+  };
+  float acc_g = 0.0f;
+  float acc_u = 0.0f;
+  const int nfull = n_pairs >> 4;
+  constexpr bool kTurned = q4_turned();
+  const int turn = (kTurned && nfull > 1) ? q4_first_step(tk * moe_ffn + m, nfull) : 0;
+  auto step_p = [&](int it) -> int {
+    int st = it;
+    if constexpr (kTurned) {
+      st += turn;
+      if (st >= nfull) st -= nfull;
+    }
+    return (st << 4) + slane;
+  };
+  if (nfull > 0) {
+    int p_cur = step_p(0);
+    dev::u32x4 pg_cur = q4_load_w4(wg4 + p_cur);
+    dev::u32x4 pu_cur = q4_load_w4(wu4 + p_cur);
+    uint16_t sg_cur, su_cur;
+    load_scales(p_cur, sg_cur, su_cur);
+    for (int it = 0; it < nfull; ++it) {
+      int p_nxt = p_cur;
+      dev::u32x4 pg_nxt = {};
+      dev::u32x4 pu_nxt = {};
+      uint16_t sg_nxt = 0;
+      uint16_t su_nxt = 0;
+      if (it + 1 < nfull) {
+        p_nxt = step_p(it + 1);
+        pg_nxt = q4_load_w4(wg4 + p_nxt);
+        pu_nxt = q4_load_w4(wu4 + p_nxt);
+        load_scales(p_nxt, sg_nxt, su_nxt);
+      }
+      q4_issue_before(pg_cur);
+      q4_issue_before(pu_cur);
+      const dev::u32x4 x0 = sx4[x_slot(p_cur, 0)];
+      const dev::u32x4 x1 = sx4[x_slot(p_cur, 1)];
+      const dev::u32x4 x2 = sx4[x_slot(p_cur, 2)];
+      const dev::u32x4 x3 = sx4[x_slot(p_cur, 3)];
+      const float sg0 = q4_e4m3_fast_f(sg_cur & 0xffu) * gs;
+      const float sg1 = q4_e4m3_fast_f(sg_cur >> 8) * gs;
+      const float su0 = q4_e4m3_fast_f(su_cur & 0xffu) * gs;
+      const float su1 = q4_e4m3_fast_f(su_cur >> 8) * gs;
+      const float dg0 = nvfp4_u32x2_dot_h2x8(pg_cur[0], pg_cur[1], x0, x1);
+      const float dg1 = nvfp4_u32x2_dot_h2x8(pg_cur[2], pg_cur[3], x2, x3);
+      const float du0 = nvfp4_u32x2_dot_h2x8(pu_cur[0], pu_cur[1], x0, x1);
+      const float du1 = nvfp4_u32x2_dot_h2x8(pu_cur[2], pu_cur[3], x2, x3);
+      acc_g = fmaf(sg0, dg0, fmaf(sg1, dg1, acc_g));
+      acc_u = fmaf(su0, du0, fmaf(su1, du1, acc_u));
+      p_cur = p_nxt;
+      pg_cur = pg_nxt;
+      pu_cur = pu_nxt;
+      sg_cur = sg_nxt;
+      su_cur = su_nxt;
+    }
+  }
+  const int p_tail = (nfull << 4) + slane;
+  if (p_tail < n_pairs) {
+    const dev::u32x4 pg = q4_load_w4(wg4 + p_tail);
+    const dev::u32x4 pu = q4_load_w4(wu4 + p_tail);
+    const uint16_t sg2 = wsg2[p_tail];
+    const uint16_t su2 = wsu2[p_tail];
+    const dev::u32x4 x0 = sx4[x_slot(p_tail, 0)];
+    const dev::u32x4 x1 = sx4[x_slot(p_tail, 1)];
+    const dev::u32x4 x2 = sx4[x_slot(p_tail, 2)];
+    const dev::u32x4 x3 = sx4[x_slot(p_tail, 3)];
+    acc_g = fmaf(q4_e4m3_fast_f(sg2 & 0xffu) * gs, nvfp4_u32x2_dot_h2x8(pg[0], pg[1], x0, x1),
+                 fmaf(q4_e4m3_fast_f(sg2 >> 8) * gs, nvfp4_u32x2_dot_h2x8(pg[2], pg[3], x2, x3), acc_g));
+    acc_u = fmaf(q4_e4m3_fast_f(su2 & 0xffu) * gs, nvfp4_u32x2_dot_h2x8(pu[0], pu[1], x0, x1),
+                 fmaf(q4_e4m3_fast_f(su2 >> 8) * gs, nvfp4_u32x2_dot_h2x8(pu[2], pu[3], x2, x3), acc_u));
+  }
+  const float g = subwave16_sum(acc_g);
+  const float u = subwave16_sum(acc_u);
+  if (slane == 0) {
+    act[static_cast<size_t>(tk) * moe_ffn + m] = static_cast<uint16_t>(dev::to_bf16(dev::silu(g) * u));
+  }
+}
+
+#if defined(TS_DEVICE_HIP)
+// Single-token gfx1201 path. Fetch weights before staging activations and unroll the four full pairs per lane.
+TS_GLOBAL void TS_LAUNCH_BOUNDS(256) moe_gate_up_silu_nvfp4_t1_rocm_kernel(
+    const uint16_t* x, const uint8_t* w_codes, const uint8_t* w_scales, const float* w_gscales,
+    const int32_t* topk_ids, uint16_t* act) {
+  static_assert(TS_WARP_SIZE == 32);
+  constexpr int K = 2048, moe_ffn = 512;
+  TS_SHARED __attribute__((aligned(16))) uint16_t s_x[2048];
+  const int tid = static_cast<int>(ts_thread_x());
+  const int tk = static_cast<int>(ts_block_y());
   const int e = topk_ids[tk];
+  const dev::u32x4 xv = reinterpret_cast<const dev::u32x4*>(x)[tid];
+  dev::u32x4* sx4 = reinterpret_cast<dev::u32x4*>(s_x);
+  const int slane = tid & 15;
+  const int m = static_cast<int>(ts_block_x()) * 16 + (tid >> 4);
   const int N = 2 * moe_ffn;
   const int n_blocks = K >> 4;
   const int n_pairs = n_blocks >> 1;
@@ -635,12 +669,16 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) moe_gate_up_silu_nvfp4_subwave_rocm_kernel(
     }
     return (st << 4) + slane;
   };
-  if (nfull > 0) {
+  {
     int p_cur = step_p(0);
     dev::u32x4 pg_cur = q4_load_w4(wg4 + p_cur);
     dev::u32x4 pu_cur = q4_load_w4(wu4 + p_cur);
     uint16_t sg_cur = wsg2[p_cur];
     uint16_t su_cur = wsu2[p_cur];
+
+    sx4[tid] = q4_bf16x8_to_h2x4(xv);
+    ts_barrier();
+#pragma unroll 4
     for (int it = 0; it < nfull; ++it) {
       int p_nxt = p_cur;
       dev::u32x4 pg_nxt = {};
@@ -677,50 +715,87 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) moe_gate_up_silu_nvfp4_subwave_rocm_kernel(
       su_cur = su_nxt;
     }
   }
-  const int p_tail = (nfull << 4) + slane;
-  if (p_tail < n_pairs) {
-    const dev::u32x4 pg = q4_load_w4(wg4 + p_tail);
-    const dev::u32x4 pu = q4_load_w4(wu4 + p_tail);
-    const uint16_t sg2 = wsg2[p_tail];
-    const uint16_t su2 = wsu2[p_tail];
-    const dev::u32x4 x0 = sx4[p_tail * 4];
-    const dev::u32x4 x1 = sx4[p_tail * 4 + 1];
-    const dev::u32x4 x2 = sx4[p_tail * 4 + 2];
-    const dev::u32x4 x3 = sx4[p_tail * 4 + 3];
-    acc_g = fmaf(q4_e4m3_fast_f(sg2 & 0xffu) * gs, nvfp4_u32x2_dot_h2x8(pg[0], pg[1], x0, x1),
-                 fmaf(q4_e4m3_fast_f(sg2 >> 8) * gs, nvfp4_u32x2_dot_h2x8(pg[2], pg[3], x2, x3), acc_g));
-    acc_u = fmaf(q4_e4m3_fast_f(su2 & 0xffu) * gs, nvfp4_u32x2_dot_h2x8(pu[0], pu[1], x0, x1),
-                 fmaf(q4_e4m3_fast_f(su2 >> 8) * gs, nvfp4_u32x2_dot_h2x8(pu[2], pu[3], x2, x3), acc_u));
-  }
   const float g = subwave16_sum(acc_g);
   const float u = subwave16_sum(acc_u);
   if (slane == 0) {
     act[static_cast<size_t>(tk) * moe_ffn + m] = static_cast<uint16_t>(dev::to_bf16(dev::silu(g) * u));
   }
 }
+#endif
 
 // Wave32 8-lane sub-wave NVFP4 decode down_proj + top_k combine + shared_expert_gate:
 // 4 waves (128 threads) = 16 sub-waves of 8 lanes -> 16 output rows per block, 8 KB FP16 LDS for 8*512.
 // Avoids 256-block cliff on gfx1201 (gridDim.x = 128 for width = 2048), halves s_act traffic, uses v_dot2_f32_f16.
 // Grid: (div_up(width, 16), tokens), Block: 128.
+template <bool Fast>
 TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_down_combine_nvfp4_subwave_rocm_kernel(
     const uint16_t* act, const uint8_t* w_codes, const uint8_t* w_scales, const float* w_gscales, int width,
     int moe_ffn, const int32_t* topk_ids, const float* topk_weights, const uint16_t* shared_out, int ld_shared,
     const uint16_t* shared_gate_logit, int ld_sgate, uint16_t* out, int ld_out, int tokens, int top_k) {
   TS_SHARED __attribute__((aligned(16))) uint16_t s_act[4096];
   const int tid = static_cast<int>(ts_thread_x());
-  const int t = static_cast<int>(ts_block_y());
-  if (t >= tokens) return;
-
-  const dev::u32x4* ap4 = reinterpret_cast<const dev::u32x4*>(act + static_cast<size_t>(t) * top_k * moe_ffn);
-  dev::u32x4* sa4 = reinterpret_cast<dev::u32x4*>(s_act);
-  const int tot8 = (top_k * moe_ffn) >> 3;
-  for (int c = tid; c < tot8; c += 128) sa4[c] = q4_bf16x8_to_h2x4(ap4[c]);
-  ts_barrier();
+  const int t = Fast ? 0 : static_cast<int>(ts_block_y());
+  if (!Fast && t >= tokens) return;
+  int local_id = 0;
+  float local_weight = 0.0f, route_scale = 0.0f;
+  if constexpr (Fast) {
+    static_assert(TS_WARP_SIZE == 32);
+    width = 2048;
+    moe_ffn = 512;
+    top_k = 8;
+    // Each wave keeps all eight routes in lanes 0..7 for the rotated row lookups.
+    const int route = tid & 7;
+    local_id = topk_ids[route];
+    local_weight = topk_weights[route];
+    route_scale = w_gscales[local_id];
+  }
 
   const int sub = tid >> 3;
   const int slane = tid & 7;
-  const int d = static_cast<int>(ts_block_x()) * 16 + sub;
+  int d = static_cast<int>(ts_block_x()) * 16 + sub;
+  if constexpr (Fast) {
+    // In each 244-row tile, rows 61 apart usually start on the same expert.
+    // Preserve each row's rotation and leave the final 96 rows in order.
+    const int wave = 4 * static_cast<int>(ts_block_x()) + (sub >> 2);
+    const int group = sub & 3;
+    d = wave < 488 ? wave + 183 * (wave / 61) + 61 * group : 4 * wave + group;
+  }
+
+  // The tiled T1 launch covers every row exactly. Fetch its first expert before staging activations.
+  const int turn_early = Fast && q4_turned() ? q4_first_step(d, 8) : 0;
+  struct ExpertTile {
+    dev::u32x4 a, b;
+    uint16_t sa, sb;
+  };
+  auto issue = [&](int k) -> ExpertTile {
+    const unsigned id = ts_shfl(local_id, k);
+    const unsigned row = id * 2048 + d;
+    const auto* wc = reinterpret_cast<const dev::u32x4*>(w_codes) + row * 16 + slane;
+    const auto* ws = reinterpret_cast<const uint16_t*>(w_scales) + row * 16 + slane;
+    return {q4_load_w4(wc), q4_load_w4(wc + 8), ws[0], ws[8]};
+  };
+  ExpertTile current{};
+  if constexpr (Fast) {
+    current = issue(turn_early);
+#if defined(__HIP_DEVICE_COMPILE__)
+    __asm__ volatile("" ::: "memory");
+#endif
+  }
+
+  const dev::u32x4* ap4 = reinterpret_cast<const dev::u32x4*>(act + static_cast<size_t>(t) * top_k * moe_ffn);
+  dev::u32x4* sa4 = reinterpret_cast<dev::u32x4*>(s_act);
+  if constexpr (Fast) {
+    // Each wave permutes 32 vectors into [route][chunk][lane] order for consecutive LDS reads.
+    const int src = (tid & ~31) | ((tid & 7) << 2) | ((tid >> 3) & 3);
+#pragma unroll
+    for (int off = 0; off < 512; off += 128) sa4[tid + off] = q4_bf16x8_to_h2x4(ap4[src + off]);
+  } else {
+    const int tot8 = (top_k * moe_ffn) >> 3;
+    for (int c = tid; c < tot8; c += 128) sa4[c] = q4_bf16x8_to_h2x4(ap4[c]);
+  }
+  if constexpr (Fast) local_weight = local_weight * route_scale * 4194304.0f;
+  ts_barrier();
+
   if (d >= width) return;
 
   const int n_blocks = moe_ffn >> 4;
@@ -729,7 +804,35 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_down_combine_nvfp4_subwave_rocm_kernel(
   const size_t row_sbytes = static_cast<size_t>(n_blocks);
   float lane_acc = 0.0f;
 
-  if (moe_ffn == 512 && top_k > 0) {
+  auto consume = [&](int k_cur, dev::u32x4& p0_cur, dev::u32x4& p1_cur, uint16_t s0_cur,
+                     uint16_t s1_cur, float w_cur) {
+    q4_issue_before(p0_cur);
+    q4_issue_before(p1_cur);
+    const dev::u32x4* sa_k = sa4 + k_cur * 64;
+    constexpr int stride = Fast ? 8 : 1;
+    const int idx0 = Fast ? slane : slane * 4;
+    const int idx1 = idx0 + 32;
+    const float d00 = nvfp4_u32x2_dot_h2x8(p0_cur[0], p0_cur[1], sa_k[idx0], sa_k[idx0 + stride]);
+    const float d01 = nvfp4_u32x2_dot_h2x8(p0_cur[2], p0_cur[3], sa_k[idx0 + 2 * stride], sa_k[idx0 + 3 * stride]);
+    const float d10 = nvfp4_u32x2_dot_h2x8(p1_cur[0], p1_cur[1], sa_k[idx1], sa_k[idx1 + stride]);
+    const float d11 = nvfp4_u32x2_dot_h2x8(p1_cur[2], p1_cur[3], sa_k[idx1 + 2 * stride], sa_k[idx1 + 3 * stride]);
+    float esum = q4_e4m3_fast_f(s0_cur & 0xffu) * d00;
+    esum = fmaf(q4_e4m3_fast_f(s0_cur >> 8), d01, esum);
+    esum = fmaf(q4_e4m3_fast_f(s1_cur & 0xffu), d10, esum);
+    esum = fmaf(q4_e4m3_fast_f(s1_cur >> 8), d11, esum);
+    lane_acc = fmaf(w_cur, esum, lane_acc);
+  };
+
+  if constexpr (Fast) {
+#pragma unroll 1
+    for (int it = 0; it < 8; ++it) {
+      const int k = (turn_early + it) & 7;
+      ExpertTile next{};
+      if (it + 1 < 8) next = issue((k + 1) & 7);
+      consume(k, current.a, current.b, current.sa, current.sb, ts_shfl(local_weight, k));
+      current = next;
+    }
+  } else if (moe_ffn == 512 && top_k > 0) {
     // Fast path: 16 pairs = 2x 128-bit loads per lane, 2-stage prefetch across top_k experts.
     constexpr bool kTurned = q4_turned();
     const int turn = (kTurned && top_k > 1) ? q4_first_step(d, top_k) : 0;
@@ -752,6 +855,111 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_down_combine_nvfp4_subwave_rocm_kernel(
     uint16_t s0_cur = ws2[slane];
     uint16_t s1_cur = ws2[slane + 8];
 
+    for (int it = 0; it < top_k; ++it) {
+      int k_nxt = k_cur;
+      dev::u32x4 p0_nxt = {};
+      dev::u32x4 p1_nxt = {};
+      uint16_t s0_nxt = 0;
+      uint16_t s1_nxt = 0;
+      float w_nxt = 0.0f;
+      if (it + 1 < top_k) {
+        k_nxt = step_k(it + 1);
+        const int e_n = topk_ids[t * top_k + k_nxt];
+        w_nxt = topk_weights[t * top_k + k_nxt] * w_gscales[e_n] * 4194304.0f;
+        const size_t r_n = static_cast<size_t>(e_n) * width + d;
+        const dev::u32x4* wc4_n = reinterpret_cast<const dev::u32x4*>(w_codes + r_n * row_cbytes);
+        const uint16_t* ws2_n = reinterpret_cast<const uint16_t*>(w_scales + r_n * row_sbytes);
+        p0_nxt = q4_load_w4(wc4_n + slane);
+        p1_nxt = q4_load_w4(wc4_n + slane + 8);
+        s0_nxt = ws2_n[slane];
+        s1_nxt = ws2_n[slane + 8];
+      }
+      consume(k_cur, p0_cur, p1_cur, s0_cur, s1_cur, w_cur);
+      k_cur = k_nxt;
+      p0_cur = p0_nxt;
+      p1_cur = p1_nxt;
+      s0_cur = s0_nxt;
+      s1_cur = s1_nxt;
+      w_cur = w_nxt;
+    }
+  } else {
+    for (int k = 0; k < top_k; ++k) {
+      const int tk = t * top_k + k;
+      const int e = topk_ids[tk];
+      const float w_tok = topk_weights[tk] * w_gscales[e] * 4194304.0f;
+      const size_t row_idx = static_cast<size_t>(e) * width + d;
+      const dev::u32x4* wc4 = reinterpret_cast<const dev::u32x4*>(w_codes + row_idx * row_cbytes);
+      const uint16_t* ws2 = reinterpret_cast<const uint16_t*>(w_scales + row_idx * row_sbytes);
+      const dev::u32x4* sa_k = sa4 + k * (moe_ffn >> 3);
+      for (int p = slane; p < n_pairs; p += 8) {
+        const dev::u32x4 pd = q4_load_w4(wc4 + p);
+        const uint16_t sd = ws2[p];
+        const float d0 = nvfp4_u32x2_dot_h2x8(pd[0], pd[1], sa_k[p * 4], sa_k[p * 4 + 1]);
+        const float d1 = nvfp4_u32x2_dot_h2x8(pd[2], pd[3], sa_k[p * 4 + 2], sa_k[p * 4 + 3]);
+        const float bs0 = q4_e4m3_fast_f(sd & 0xffu) * w_tok;
+        const float bs1 = q4_e4m3_fast_f(sd >> 8) * w_tok;
+        lane_acc = fmaf(bs0, d0, fmaf(bs1, d1, lane_acc));
+      }
+    }
+  }
+
+  float acc = subwave8_sum(lane_acc);
+  if (slane == 0) {
+    if (shared_out) {
+      const float sg = shared_gate_logit ? sigmoid_f(load_bf16(shared_gate_logit[static_cast<size_t>(t) * ld_sgate])) : 1.0f;
+      acc = fmaf(sg, load_bf16(shared_out[static_cast<size_t>(t) * ld_shared + d]), acc);
+    }
+    out[static_cast<size_t>(t) * ld_out + d] = static_cast<uint16_t>(dev::to_bf16(acc));
+  }
+}
+
+#if defined(TS_DEVICE_HIP)
+// Single-token gfx1201 path. Fetch the first expert before staging activations.
+TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_down_combine_nvfp4_t1_rocm_kernel(
+    const uint16_t* act, const uint8_t* w_codes, const uint8_t* w_scales, const float* w_gscales, int width,
+    int moe_ffn, const int32_t* topk_ids, const float* topk_weights, const uint16_t* shared_out, int ld_shared,
+    const uint16_t* shared_gate_logit, int ld_sgate, uint16_t* out, int ld_out, int tokens, int top_k) {
+  static_assert(TS_WARP_SIZE == 32);
+  width = 2048;
+  moe_ffn = 512;
+  top_k = 8;
+  (void)tokens;
+  constexpr int t = 0;
+  TS_SHARED __attribute__((aligned(16))) uint16_t s_act[4096];
+  const int tid = static_cast<int>(ts_thread_x());
+  const dev::u32x4* ap4 = reinterpret_cast<const dev::u32x4*>(act);
+  dev::u32x4* sa4 = reinterpret_cast<dev::u32x4*>(s_act);
+  const int slane = tid & 7;
+  const int d = static_cast<int>(ts_block_x()) * 16 + (tid >> 3);
+  constexpr size_t row_cbytes = 256, row_sbytes = 32;
+  float lane_acc = 0.0f;
+  {
+    constexpr bool kTurned = q4_turned();
+    const int turn = (kTurned && top_k > 1) ? q4_first_step(d, top_k) : 0;
+    auto step_k = [&](int it) -> int {
+      int k = it;
+      if constexpr (kTurned) {
+        k += turn;
+        if (k >= top_k) k -= top_k;
+      }
+      return k;
+    };
+    int k_cur = step_k(0);
+    int e_cur = topk_ids[t * top_k + k_cur];
+    float w_cur = topk_weights[t * top_k + k_cur] * w_gscales[e_cur] * 4194304.0f;
+    size_t r_cur = static_cast<size_t>(e_cur) * width + d;
+    const dev::u32x4* wc4 = reinterpret_cast<const dev::u32x4*>(w_codes + r_cur * row_cbytes);
+    const uint16_t* ws2 = reinterpret_cast<const uint16_t*>(w_scales + r_cur * row_sbytes);
+    dev::u32x4 p0_cur = q4_load_w4(wc4 + slane);
+    dev::u32x4 p1_cur = q4_load_w4(wc4 + slane + 8);
+    uint16_t s0_cur = ws2[slane];
+    uint16_t s1_cur = ws2[slane + 8];
+
+#pragma unroll
+    for (int c = tid; c < 512; c += 128) sa4[c] = q4_bf16x8_to_h2x4(ap4[c]);
+    ts_barrier();
+
+#pragma unroll 2
     for (int it = 0; it < top_k; ++it) {
       int k_nxt = k_cur;
       dev::u32x4 p0_nxt = {};
@@ -793,25 +1001,6 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_down_combine_nvfp4_subwave_rocm_kernel(
       s1_cur = s1_nxt;
       w_cur = w_nxt;
     }
-  } else {
-    for (int k = 0; k < top_k; ++k) {
-      const int tk = t * top_k + k;
-      const int e = topk_ids[tk];
-      const float w_tok = topk_weights[tk] * w_gscales[e] * 4194304.0f;
-      const size_t row_idx = static_cast<size_t>(e) * width + d;
-      const dev::u32x4* wc4 = reinterpret_cast<const dev::u32x4*>(w_codes + row_idx * row_cbytes);
-      const uint16_t* ws2 = reinterpret_cast<const uint16_t*>(w_scales + row_idx * row_sbytes);
-      const dev::u32x4* sa_k = sa4 + k * (moe_ffn >> 3);
-      for (int p = slane; p < n_pairs; p += 8) {
-        const dev::u32x4 pd = q4_load_w4(wc4 + p);
-        const uint16_t sd = ws2[p];
-        const float d0 = nvfp4_u32x2_dot_h2x8(pd[0], pd[1], sa_k[p * 4], sa_k[p * 4 + 1]);
-        const float d1 = nvfp4_u32x2_dot_h2x8(pd[2], pd[3], sa_k[p * 4 + 2], sa_k[p * 4 + 3]);
-        const float bs0 = q4_e4m3_fast_f(sd & 0xffu) * w_tok;
-        const float bs1 = q4_e4m3_fast_f(sd >> 8) * w_tok;
-        lane_acc = fmaf(bs0, d0, fmaf(bs1, d1, lane_acc));
-      }
-    }
   }
 
   float acc = subwave8_sum(lane_acc);
@@ -823,6 +1012,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_down_combine_nvfp4_subwave_rocm_kernel(
     out[static_cast<size_t>(t) * ld_out + d] = static_cast<uint16_t>(dev::to_bf16(acc));
   }
 }
+#endif
 
 // Compact single-block expert packer for small-B verify (tokens in 2..16, total_tk < 256, total_tk <= num_experts):
 // Writes expert_offsets[0] = n_active, expert_offsets[1 + idx] = (e << 16) | (start << 8) | count,
@@ -869,6 +1059,8 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) moe_pack_smallb_rocm_kernel(const int32_t* 
 // Small-B (B = 2..16) expert-grouped NVFP4 gate_up + SiLU:
 // Reuses each active expert's weight loads across up to 4 tokens sharing that expert.
 // Grid: (div_up(moe_ffn, 8), total_tk), Block: 128 (8 sub-waves of 16 lanes).
+// The packed T4 variant distributes the row tiles over x and z, keeping y in expert order.
+template <int TilesPerGroup = 0>
 TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_gate_up_silu_smallb_rocm_kernel(
     const uint16_t* x, int ldx, const uint8_t* w_codes, const uint8_t* w_scales, const float* w_gscales, int moe_ffn,
     int K, int top_k, const int32_t* expert_offsets, const int32_t* expert_tks, uint16_t* act) {
@@ -887,7 +1079,9 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_gate_up_silu_smallb_rocm_kernel(
   const int tid = static_cast<int>(ts_thread_x());
   const int sub = tid >> 4;
   const int slane = tid & 15;
-  const int m = static_cast<int>(ts_block_x()) * 8 + sub;
+  int tile = static_cast<int>(ts_block_x());
+  if constexpr (TilesPerGroup > 0) tile += static_cast<int>(ts_block_z()) * TilesPerGroup;
+  const int m = tile * 8 + sub;
 
   const int N = 2 * moe_ffn;
   const int n_blocks = K >> 4;
@@ -1027,6 +1221,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_gate_up_silu_smallb_rocm_kernel(
 // Small-B (B = 2..16) expert-grouped NVFP4 down_proj:
 // Reuses each active expert's down weight loads across up to 4 tokens sharing that expert.
 // Grid: (div_up(width, 16), total_tk), Block: 128 (16 sub-waves of 8 lanes).
+template <bool Ordered>
 TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_down_smallb_rocm_kernel(
     const uint16_t* act, const uint8_t* w_codes, const uint8_t* w_scales, const float* w_gscales, int width,
     int moe_ffn, int top_k, const float* topk_weights, const int32_t* expert_offsets, const int32_t* expert_tks,
@@ -1064,7 +1259,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_down_smallb_rocm_kernel(
     if (tid < nc) {
       const int tk = expert_tks[start + c0 + tid];
       s_tk[tid] = tk;
-      s_tok[tid] = tk / top_k;
+      if constexpr (!Ordered) s_tok[tid] = tk / top_k;
       s_wt[tid] = topk_weights[tk] * gs;
     }
     ts_barrier();
@@ -1095,8 +1290,8 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_down_smallb_rocm_kernel(
           const float s1 = q4_e4m3_fast_f(sd_cur >> 8);
           for (int c = 0; c < nc; ++c) {
             const dev::u32x4* sa4 = reinterpret_cast<const dev::u32x4*>(s_act[c]);
-            const float d0 = nvfp4_u32x2_dot_h2x8(pd_cur[0], pd_cur[1], sa4[p * 4], sa4[p * 4 + 1]);
-            const float d1 = nvfp4_u32x2_dot_h2x8(pd_cur[2], pd_cur[3], sa4[p * 4 + 2], sa4[p * 4 + 3]);
+            const float d0 = nvfp4_u32x2_dot_h2x8<Ordered>(pd_cur[0], pd_cur[1], sa4[p * 4], sa4[p * 4 + 1]);
+            const float d1 = nvfp4_u32x2_dot_h2x8<Ordered>(pd_cur[2], pd_cur[3], sa4[p * 4 + 2], sa4[p * 4 + 3]);
             acc[c] = fmaf(s0, d0, fmaf(s1, d1, acc[c]));
           }
           pd_cur = pd_nxt;
@@ -1106,13 +1301,143 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_down_smallb_rocm_kernel(
       for (int c = 0; c < nc; ++c) {
         const float v = subwave8_sum(acc[c]);
         if (slane == 0) {
-          atomicAdd(&down_accum[static_cast<size_t>(s_tok[c]) * width + d], s_wt[c] * v);
+          if constexpr (Ordered) {
+            // Each packed route owns one row, including repeated experts.
+            down_accum[static_cast<size_t>(s_tk[c]) * width + d] = s_wt[c] * v;
+          } else {
+            atomicAdd(&down_accum[static_cast<size_t>(s_tok[c]) * width + d], s_wt[c] * v);
+          }
         }
       }
     }
     if (c0 + 4 < count) ts_barrier();
   }
 }
+
+#if defined(TS_DEVICE_HIP)
+// Scaled E2M1 half values have zero low bytes. Interleave both high bytes
+// with zeros, preserving the signs including negative zero.
+TS_DEVICE ts_half2_v down_pair_h2(uint32_t word, int j) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1151__)
+  const unsigned even = ((word << 1) & 0x0e0e0e0eu) | ((word << 4) & 0x80808080u);
+  const unsigned odd = ((word >> 3) & 0x0e0e0e0eu) | (word & 0x80808080u);
+  return ts_bit_cast<ts_half2_v>(__builtin_amdgcn_perm(odd, even, 0x040c000cu + j * 0x01000100u));
+#else
+  return q4_e2m1_pair_h2(word, j);
+#endif
+}
+
+// Two output rows reuse the activation vectors. Decode each weight pair
+// once for all routes, keeping the original two independent dot chains.
+template <bool Ordered, int Routes>
+TS_DEVICE void down_route_pairs(const dev::u32x4 (*tile)[64], const dev::u32x4 (*w)[2], const uint16_t (*sc)[2],
+                                const int32_t* routes, int nc, const float* topk_weights, float gs, int d, float* down) {
+  const int slane = ts_thread_x() & 7;
+  float acc[2][Routes]{};
+#pragma unroll
+  for (int step = 0; step < 2; ++step) {
+    const int p = slane + 8 * step;
+    float dots[2][2][Routes];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      dev::u32x4 x0[Routes], x1[Routes];
+#pragma unroll
+      for (int c = 0; c < Routes; ++c) {
+        x0[c] = tile[c][32 * h + p];
+        x1[c] = tile[c][32 * h + 16 + p];
+      }
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        float a[Routes]{}, b[Routes]{};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const auto w0 = down_pair_h2(w[r][step][2 * h], j);
+          const auto w1 = down_pair_h2(w[r][step][2 * h + 1], j);
+#pragma unroll
+          for (int c = 0; c < Routes; ++c) {
+            a[c] = nvfp4_dot2<Ordered>(ts_bit_cast<ts_half2_v>(x0[c][j]), w0, a[c]);
+            b[c] = nvfp4_dot2<Ordered>(ts_bit_cast<ts_half2_v>(x1[c][j]), w1, b[c]);
+          }
+        }
+#pragma unroll
+        for (int c = 0; c < Routes; ++c) dots[r][h][c] = a[c] + b[c];
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      const float s0 = q4_e4m3_fast_f(sc[r][step] & 255u);
+      const float s1 = q4_e4m3_fast_f(sc[r][step] >> 8);
+#pragma unroll
+      for (int c = 0; c < Routes; ++c)
+        acc[r][c] = fmaf(s0, dots[r][0][c], fmaf(s1, dots[r][1][c], acc[r][c]));
+    }
+  }
+#pragma unroll
+  for (int c = 0; c < Routes; ++c) {
+    if (c < nc) {
+      const int tk = routes[c];
+      const float wt = topk_weights[tk] * gs;
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        const float v = subwave8_sum(acc[r][c]);
+        if (!slane) {
+          const int col = d + 16 * r;
+          if constexpr (Ordered) down[tk * 2048 + col] = wt * v;
+          else atomicAdd(&down[(tk >> 3) * 2048 + col], wt * v);
+        }
+      }
+    }
+  }
+}
+
+template <bool Ordered>
+TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_down_paired_kernel(
+    const uint16_t* act, const uint8_t* codes, const uint8_t* scales, const float* global_scales,
+    const float* topk_weights, const int32_t* offsets, const int32_t* tks, float* down) {
+  static_assert(TS_WARP_SIZE == 32);
+  const int by = ts_block_y();
+  if (by >= offsets[0]) return;
+  const int desc = offsets[1 + by];
+  const int expert = (desc >> 16) & 65535, first = (desc >> 8) & 255, count = desc & 255;
+  const int tid = ts_thread_x(), d = ts_block_x() * 32 + (tid >> 3);
+  dev::u32x4 w[2][2];
+  uint16_t sc[2][2];
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const int idx = (expert * 2048 + d + 16 * r) * 16 + (tid & 7) + 8 * j;
+      w[r][j] = q4_load_w4(reinterpret_cast<const dev::u32x4*>(codes) + idx);
+      sc[r][j] = reinterpret_cast<const uint16_t*>(scales)[idx];
+    }
+  }
+  const float gs = global_scales[expert] * 4194304.0f;
+  TS_SHARED dev::u32x4 tile[4][64];
+  for (int base = 0; base < count; base += 4) {
+    const int nc = count - base < 4 ? count - base : 4;
+    const auto* routes = tks + first + base;
+    // Pad three routes with the last valid input. Only the first nc write.
+    const int slots = nc == 3 ? 4 : nc;
+    for (int i = tid; i < 64 * slots; i += 128) {
+      const int c = i / 64, j = i % 64;
+      const int tk = routes[c < nc ? c : nc - 1];
+      const auto x = reinterpret_cast<const dev::u32x4*>(act)[tk * 64 + j];
+      tile[c][(j & 3) * 16 + j / 4] = q4_bf16x8_to_h2x4(x);
+    }
+    ts_barrier();
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      q4_issue_before(w[r][0]);
+      q4_issue_before(w[r][1]);
+    }
+    if (nc == 1) down_route_pairs<Ordered, 1>(tile, w, sc, routes, nc, topk_weights, gs, d, down);
+    else if (nc == 2) down_route_pairs<Ordered, 2>(tile, w, sc, routes, nc, topk_weights, gs, d, down);
+    else down_route_pairs<Ordered, 4>(tile, w, sc, routes, nc, topk_weights, gs, d, down);
+    if (base + 4 < count) ts_barrier();
+  }
+}
+#endif
+
 #endif  // !defined(__CUDACC__)
 
 // Fast NVFP4 decode gate_up + SiLU: 8 warps/block sharing BF16 s_x[K] (4 KB LDS for K=2048 -> max occupancy).
@@ -1298,23 +1623,90 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) moe_group_tokens_kernel(const int32_t* topk
   }
 }
 
+// Each E2M1 magnitude maps to an FP16 value with a zero low byte. Select
+// four high bytes per permute, restore signs, then interleave with zeros.
+#if defined(__HIP_DEVICE_COMPILE__)
+TS_DEVICE void unpack_nvfp4_scaled(uint64_t codes, ts_half2_v scale, ts_half2_v* dst) {
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    const uint32_t v = static_cast<uint32_t>(codes >> (32 * j));
+    constexpr uint32_t hi = 0x46444240u, lo = 0x3e3c3800u;
+    const uint32_t even = __builtin_amdgcn_perm(hi, lo, v & 0x07070707u) | ((v << 4) & 0x80808080u);
+    const uint32_t odd = __builtin_amdgcn_perm(hi, lo, (v >> 4) & 0x07070707u) | (v & 0x80808080u);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const uint32_t bits = __builtin_amdgcn_perm(odd, even, 0x040c000cu + 0x01000100u * k);
+      dst[j * 4 + k] = ts_bit_cast<ts_half2_v>(bits) * scale;
+    }
+  }
+}
+#endif
+
+#if defined(TS_DEVICE_HIP)
+// Four threads load one aligned row of 32 BF16 values. A 128-thread
+// workgroup covers two 32-row halves of the routed activation tile.
+TS_DEVICE void load_split_activations(ts_f16 (*tile)[40], const uint16_t* const* rows, int tid, int k0, int n_mtiles) {
+  const int col = (tid & 3) * 8;
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const int r = 32 * h + tid / 4;
+    if (r < 16 * n_mtiles) {
+      dev::u32x4 packed = {};
+      if (rows[h]) packed = q4_bf16x8_to_h2x4(*reinterpret_cast<const dev::u32x4*>(rows[h] + k0));
+      *reinterpret_cast<dev::u32x4*>(&tile[r][col]) = packed;
+    }
+  }
+}
+#endif
+
+#if defined(TS_DEVICE_HIP)
+// 32768 routes / 128 rows plus one partial tile per expert fit in 512 slots.
+// Adjacent experts share a boundary even when an expert receives no routes.
+// Borrow 4 KiB from down_accum before the down projection clears it. All
+// packed indices fit in 23 bits, so the FP32 scratch holds them exactly.
+TS_GLOBAL void TS_LAUNCH_BOUNDS(256) gate_plan_4096(const int32_t* offsets, float* plan) {
+  const int e = ts_thread_x();
+  const int first = offsets[e], end = offsets[e + 1];
+  const int base = (first >> 7) + e;
+  const int limit = e == 255 ? 512 : (end >> 7) + e + 1;
+  for (int slot = base; slot < limit; ++slot) {
+    const int route = first + (slot - base) * 128;
+    plan[2 * slot] = route < end ? static_cast<float>(e * 32768 + route) : -1.0f;
+    plan[2 * slot + 1] = static_cast<float>(min(128, end - route));
+  }
+}
+#endif
+
 // WMMA tensor-core grouped gate_up + SiLU (NVFP4, BM=64 (4x16), BN=64, BK=32, 2-stage double-buffered LDS).
 // Hides global memory latency behind WMMA compute and cuts barriers from 2 -> 1 per K-step.
-// Grid: (div_up(moe_ffn, 64), num_experts), Block: 4 * 32 = 128 threads.
-template <bool kIsNF4 = false>
-TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_gate_up_silu_grouped_wmma_nvfp4_kernel(
+// Grid: (div_up(moe_ffn, 64), num_experts, route splits), Block: 128 threads per 64 routes, one or two groups.
+template <bool kIsNF4 = false, bool kSplit = false, bool kReuse = false, bool kCompact = false>
+TS_GLOBAL void TS_LAUNCH_BOUNDS(kReuse ? 256 : 128) moe_gate_up_silu_grouped_wmma_nvfp4_kernel(
     const uint16_t* x, int ldx, const uint8_t* w_codes, const uint8_t* w_scales, const float* w_gscales, int moe_ffn,
-    int K, int top_k, const int32_t* expert_offsets, const int32_t* expert_tks, uint16_t* act) {
-  const int e = static_cast<int>(ts_block_y());
-  const int start = expert_offsets[e];
-  const int end = expert_offsets[e + 1];
-  if (start >= end) return;
+    int K, int top_k, const void* schedule, const int32_t* expert_tks, uint16_t* act) {
+  static_assert(!kReuse || (kSplit && !kIsNF4));
+  static_assert(!kCompact || kReuse);
+  constexpr int kBM = kReuse ? 128 : 64;
+  int e, start, end;
+  if constexpr (kCompact) {
+    const float* entry = static_cast<const float*>(schedule) + 2 * ts_block_y();
+    const int packed = static_cast<int>(entry[0]);
+    if (packed < 0) return;
+    e = packed >> 15;
+    start = packed & 32767;
+    end = start + static_cast<int>(entry[1]);
+  } else {
+    const auto* expert_offsets = static_cast<const int32_t*>(schedule);
+    e = static_cast<int>(ts_block_y());
+    start = expert_offsets[e] + (kSplit ? static_cast<int>(ts_block_z()) * kBM : 0);
+    end = expert_offsets[e + 1];
+    if (start >= end) return;
+  }
 
-  constexpr int kBM = 64;
   constexpr int kMTiles = 4;   // 4 * 16 = 64 tokens per pass
   constexpr int kStride = 40;  // 32 + 8 ts_f16 bank-conflict padding
 #if defined(TS_TILE_GFX11)
-  constexpr int kStages = 1;   // gfx11 (Strix Halo): 15 KB LDS preserves higher CU occupancy
+  constexpr int kStages = kSplit ? 2 : 1;  // Double buffer the opt-in striped gate on Strix.
 #else
   constexpr int kStages = 2;   // gfx12 (R9700) / CUDA: 2-stage double-buffered LDS (+9% 8K prefill)
 #endif
@@ -1325,12 +1717,14 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_gate_up_silu_grouped_wmma_nvfp4_kernel(
   TS_SHARED int32_t s_tok[kBM];
 
   const int tid = static_cast<int>(ts_thread_x());
-  const int warp = tid >> 5;
+  const int group = kReuse ? tid >> 7 : 0;
+  const int warp = (tid & 127) >> 5;
+  const int route0 = group * 64;
   const int lane = tid & 31;
   const int m0 = static_cast<int>(ts_block_x()) * 64 + warp * 16;
   const int N = 2 * moe_ffn;
   const int n_blocks = kIsNF4 ? (K / 64) : (K / 16);
-  const int n_steps = K / 32;
+  const int n_steps = kCompact ? 64 : K / 32;
   const uint8_t* wc_base = w_codes + static_cast<size_t>(e) * N * (K / 2);
   const uint8_t* ws_base = w_scales + static_cast<size_t>(e) * N * n_blocks;
   const float gs = w_gscales[e];
@@ -1347,35 +1741,92 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_gate_up_silu_grouped_wmma_nvfp4_kernel(
   const int x_col = (tid & 7) << 2;  // 0,4,8,...,28
   const int base_row = tid >> 3;     // 0..15
 
-  auto load_stage = [&](int stage, int k0, int n_mtiles) {
-    for (int mt = 0; mt < n_mtiles; ++mt) {
-      const int x_row = mt * 16 + base_row;
-      const int tok = s_tok[x_row];
-      uint32_t* dx32 = reinterpret_cast<uint32_t*>(&s_x[stage][x_row][x_col]);
-      if (tok >= 0) {
-        const uint32_t* xp32 = reinterpret_cast<const uint32_t*>(x + static_cast<size_t>(tok) * ldx + k0 + x_col);
-        const uint32_t v0 = xp32[0];
-        const uint32_t v1 = xp32[1];
-#if !defined(__CUDACC__)
-        dx32[0] = ts_bit_cast<uint32_t>(q4_bf16x2_to_h2(v0));
-        dx32[1] = ts_bit_cast<uint32_t>(q4_bf16x2_to_h2(v1));
-#else
-        const ts_f16 h0 = ts_float_to_half(__uint_as_float(v0 << 16));
-        const ts_f16 h1 = ts_float_to_half(__uint_as_float(v0 & 0xffff0000u));
-        const ts_f16 h2 = ts_float_to_half(__uint_as_float(v1 << 16));
-        const ts_f16 h3 = ts_float_to_half(__uint_as_float(v1 & 0xffff0000u));
-        dx32[0] = static_cast<uint32_t>(ts_bit_cast<uint16_t>(h0)) |
-                  (static_cast<uint32_t>(ts_bit_cast<uint16_t>(h1)) << 16);
-        dx32[1] = static_cast<uint32_t>(ts_bit_cast<uint16_t>(h2)) |
-                  (static_cast<uint32_t>(ts_bit_cast<uint16_t>(h3)) << 16);
+  const uint16_t* rows[2];
+#if defined(TS_DEVICE_HIP)
+  static_assert(!kCompact || kStages == 2);
+  // Keep the compact plan and both 128x32 activation and 64x32 weight stages.
+  // Fetch raw inputs into registers before the WMMA loop, then publish into
+  // the inactive LDS stage. Both groups load weights even with zero local rows.
+  struct Packet {
+    dev::u32x4 x[2];
+    uint64_t codes;
+    uint8_t scale;
+  };
+  auto fetch = [&](int step) -> Packet {
+    const int idx = 2 * step + blk;
+    Packet packet{};
+    packet.codes = (group ? wc_u : wc_g)[idx];
+    packet.scale = (group ? ws_u : ws_g)[idx];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      if (rows[h]) packet.x[h] = *reinterpret_cast<const dev::u32x4*>(rows[h] + step * 32);
+    }
+    return packet;
+  };
+  auto publish = [&](int stage, const Packet& packet, int n_mtiles) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    ts_f16* out = group ? &s_wu[stage][warp][r][blk * 16] : &s_wg[stage][warp][r][blk * 16];
+    unpack_nvfp4_scaled(packet.codes, splat_h2(q4_e4m3_fast_f(packet.scale) * 256.0f),
+                       reinterpret_cast<ts_half2_v*>(out));
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int local = 32 * h + (tid & 127) / 4;
+      if (local < 16 * n_mtiles) {
+        auto* dst = &s_x[stage][route0 + local][(tid & 3) * 8];
+        *reinterpret_cast<dev::u32x4*>(dst) = q4_bf16x8_to_h2x4(packet.x[h]);
+      }
+    }
 #endif
-      } else {
-        dx32[0] = 0u;
-        dx32[1] = 0u;
+  };
+
+#endif
+  auto load_stage = [&](int stage, int k0, int n_mtiles) {
+#if defined(TS_DEVICE_HIP)
+    if constexpr (kSplit) {
+      load_split_activations(s_x[stage] + route0, rows, tid & 127, k0, n_mtiles);
+    } else
+#endif
+    {
+      for (int mt = 0; mt < n_mtiles; ++mt) {
+        const int x_row = mt * 16 + base_row;
+        const int tok = s_tok[x_row];
+        uint32_t* dx32 = reinterpret_cast<uint32_t*>(&s_x[stage][x_row][x_col]);
+        if (tok >= 0) {
+          const uint32_t* xp32 = reinterpret_cast<const uint32_t*>(x + static_cast<size_t>(tok) * ldx + k0 + x_col);
+          const uint32_t v0 = xp32[0];
+          const uint32_t v1 = xp32[1];
+#if !defined(__CUDACC__)
+          dx32[0] = ts_bit_cast<uint32_t>(q4_bf16x2_to_h2(v0));
+          dx32[1] = ts_bit_cast<uint32_t>(q4_bf16x2_to_h2(v1));
+#else
+          const ts_f16 h0 = ts_float_to_half(__uint_as_float(v0 << 16));
+          const ts_f16 h1 = ts_float_to_half(__uint_as_float(v0 & 0xffff0000u));
+          const ts_f16 h2 = ts_float_to_half(__uint_as_float(v1 << 16));
+          const ts_f16 h3 = ts_float_to_half(__uint_as_float(v1 & 0xffff0000u));
+          dx32[0] = static_cast<uint32_t>(ts_bit_cast<uint16_t>(h0)) |
+                    (static_cast<uint32_t>(ts_bit_cast<uint16_t>(h1)) << 16);
+          dx32[1] = static_cast<uint32_t>(ts_bit_cast<uint16_t>(h2)) |
+                    (static_cast<uint32_t>(ts_bit_cast<uint16_t>(h3)) << 16);
+#endif
+        } else {
+          dx32[0] = 0u;
+          dx32[1] = 0u;
+        }
       }
     }
     const int b_idx = (k0 >> 4) + blk;
     const int s_idx = kIsNF4 ? (k0 >> 6) : b_idx;
+#if defined(__HIP_DEVICE_COMPILE__)
+    // The first four waves expand gate weights and the other four expand up weights.
+    // Both groups consume both operands after the existing workgroup barrier.
+    if constexpr (kReuse) {
+      const uint64_t codes = (group ? wc_u : wc_g)[b_idx];
+      const uint8_t scale = (group ? ws_u : ws_g)[s_idx];
+      ts_f16* out = group ? &s_wu[stage][warp][r][blk * 16] : &s_wg[stage][warp][r][blk * 16];
+      unpack_nvfp4_scaled(codes, splat_h2(q4_e4m3_fast_f(scale) * 256.0f), reinterpret_cast<ts_half2_v*>(out));
+      return;
+    }
+#endif
 #if !defined(__CUDACC__)
     const ts_half2_v h2_sg = splat_h2(q4_e4m3_fast_f(ws_g[s_idx]) * 256.0f);
     const ts_half2_v h2_su = splat_h2(q4_e4m3_fast_f(ws_u[s_idx]) * 256.0f);
@@ -1387,6 +1838,13 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_gate_up_silu_grouped_wmma_nvfp4_kernel(
     const uint64_t pu = wc_u[b_idx];
     ts_half2_v* dg2 = reinterpret_cast<ts_half2_v*>(&s_wg[stage][warp][r][blk * 16]);
     ts_half2_v* du2 = reinterpret_cast<ts_half2_v*>(&s_wu[stage][warp][r][blk * 16]);
+#if defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (kSplit && !kIsNF4) {
+      unpack_nvfp4_scaled(pg, h2_sg, dg2);
+      unpack_nvfp4_scaled(pu, h2_su, du2);
+      return;
+    }
+#endif
 #pragma unroll
     for (int p = 0; p < 8; ++p) {
       const uint32_t bg_byte = static_cast<uint32_t>((pg >> (p * 8)) & 0xffu);
@@ -1396,20 +1854,31 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_gate_up_silu_grouped_wmma_nvfp4_kernel(
     }
   };
 
-  for (int i = start; i < end; i += kBM) {
+  const int stride = kSplit ? kBM * static_cast<int>(gridDim.z) : kBM;
+  for (int i = start; i < end; i += stride) {
     const int nt = (end - i < kBM) ? (end - i) : kBM;
-    const int n_mtiles = (nt + 15) >> 4;
+    // Both groups must stage their weight plane even when the second has no routes.
+    const int n_mtiles = nt <= route0 ? 0 : (nt >= route0 + 64 ? 4 : ((nt - route0 + 15) >> 4));
     if (tid < kBM) {
       if (tid < nt) {
         const int tk = expert_tks[i + tid];
         s_tk[tid] = tk;
-        s_tok[tid] = tk / top_k;
+        if constexpr (!kSplit) s_tok[tid] = tk / top_k;
       } else {
         s_tk[tid] = -1;
-        s_tok[tid] = -1;
+        if constexpr (!kSplit) s_tok[tid] = -1;
       }
     }
     ts_barrier();
+
+    // Cache both row addresses across K stages. Padding never forms a pointer.
+    if constexpr (kSplit) {
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int tk = s_tk[route0 + 32 * h + (tid & 127) / 4];
+        rows[h] = tk >= 0 ? x + static_cast<size_t>(tk >> 3) * ldx + (tid & 3) * 8 : nullptr;
+      }
+    }
 
     wmma16::float8 acc_g[kMTiles];
     wmma16::float8 acc_u[kMTiles];
@@ -1420,13 +1889,32 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_gate_up_silu_grouped_wmma_nvfp4_kernel(
     }
 
     // Prologue: fill stage 0.
-    load_stage(0, 0, n_mtiles);
+#if defined(TS_DEVICE_HIP)
+    Packet waiting{};
+    if constexpr (kCompact) {
+      const Packet first = fetch(0);
+      waiting = fetch(1);
+      publish(0, first, n_mtiles);
+    } else
+#endif
+    {
+      load_stage(0, 0, n_mtiles);
+    }
     ts_barrier();
 
     for (int step = 0; step < n_steps; ++step) {
       const int cur = (kStages == 2) ? (step & 1) : 0;
       const int nxt = (kStages == 2) ? (cur ^ 1) : 0;
 
+#if defined(TS_DEVICE_HIP)
+      Packet incoming{};
+      if constexpr (kCompact) {
+        if (step + 2 < n_steps) incoming = fetch(step + 2);
+#if defined(__HIP_DEVICE_COMPILE__)
+        __asm__ volatile("" ::: "memory");
+#endif
+      }
+#endif
 #pragma unroll
       for (int sub = 0; sub < 2; ++sub) {
         const int off = sub * 16;
@@ -1435,15 +1923,23 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_gate_up_silu_grouped_wmma_nvfp4_kernel(
 #pragma unroll
         for (int mt = 0; mt < kMTiles; ++mt) {
           if (mt < n_mtiles) {
-            const auto a = wmma16::load_a(&s_x[cur][mt * 16][off], kStride, lane);
+            const auto a = wmma16::load_a(&s_x[cur][route0 + mt * 16][off], kStride, lane);
             acc_g[mt] = wmma16::mul_add(a, bg, acc_g[mt]);
             acc_u[mt] = wmma16::mul_add(a, bu, acc_u[mt]);
           }
         }
       }
       if (step + 1 < n_steps) {
-        if (kStages == 1) ts_barrier();
-        load_stage(nxt, (step + 1) * 32, n_mtiles);
+#if defined(TS_DEVICE_HIP)
+        if constexpr (kCompact) {
+          publish(nxt, waiting, n_mtiles);
+          waiting = incoming;
+        } else
+#endif
+        {
+          if (kStages == 1) ts_barrier();
+          load_stage(nxt, (step + 1) * 32, n_mtiles);
+        }
         ts_barrier();
       }
     }
@@ -1453,7 +1949,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_gate_up_silu_grouped_wmma_nvfp4_kernel(
       if (mt < n_mtiles) {
 #pragma unroll
         for (int el = 0; el < 8; ++el) {
-          const int j = mt * 16 + wmma16::result_row(lane, el);
+          const int j = route0 + mt * 16 + wmma16::result_row(lane, el);
           const int mr = wmma16::result_col(lane, el);
           if (j < nt && m0 + mr < moe_ffn) {
             const float gv = acc_g[mt][el] * gs;
@@ -1468,19 +1964,52 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_gate_up_silu_grouped_wmma_nvfp4_kernel(
   }
 }
 
+#if defined(TS_DEVICE_HIP)
+// As with the gate plan, reserve one partial tile per expert plus 32768 / 64
+// full tiles. The first output row holds 768 pairs until finalize writes it.
+TS_GLOBAL void TS_LAUNCH_BOUNDS(256) down_plan_4096(const int32_t* offsets, uint16_t* plan) {
+  const int e = ts_thread_x();
+  const int first = offsets[e], end = offsets[e + 1];
+  const int base = (first >> 6) + e;
+  const int limit = e == 255 ? 768 : (end >> 6) + e + 1;
+  for (int slot = base; slot < limit; ++slot) {
+    const int route = first + (slot - base) * 64;
+    const int nt = min(64, end - route);
+    plan[2 * slot] = nt > 0 ? (e << 7) | nt : 0;
+    plan[2 * slot + 1] = nt > 0 ? route : 0;
+  }
+}
+#endif
+
 // WMMA tensor-core grouped down_proj (NVFP4, BM=64 (4x16), BN=64, BK=32, 2-stage double-buffered LDS).
-// Grid: (div_up(width, 64), num_experts), Block: 4 * 32 = 128 threads.
-template <bool kIsNF4 = false>
+// Grid: (div_up(width, 64), num_experts, route splits), Block: 4 * 32 = 128 threads.
+template <bool kIsNF4 = false, bool kSplit = false, bool kCompact = false>
 TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_down_grouped_wmma_nvfp4_kernel(
     const uint16_t* act, const uint8_t* w_codes, const uint8_t* w_scales, const float* w_gscales, int width,
-    int moe_ffn, int top_k, const float* topk_weights, const int32_t* expert_offsets, const int32_t* expert_tks,
+    int moe_ffn, int top_k, const float* topk_weights, const void* schedule, const int32_t* expert_tks,
     float* down_accum) {
-  const int e = static_cast<int>(ts_block_y());
-  const int start = expert_offsets[e];
-  const int end = expert_offsets[e + 1];
-  if (start >= end) return;
-
+  static_assert(!kCompact || kSplit);
   constexpr int kBM = 64;
+  int e, start, end;
+  if constexpr (kCompact) {
+    static_assert(kSplit && !kIsNF4);
+    const auto* entry = static_cast<const uint16_t*>(schedule) + 2 * ts_block_y();
+    const int packed = entry[0];
+    if (!packed) return;
+    e = packed >> 7;
+    start = entry[1];
+    end = start + (packed & 127);
+    width = 2048;
+    moe_ffn = 512;
+    top_k = 8;
+  } else {
+    const auto* expert_offsets = static_cast<const int32_t*>(schedule);
+    e = static_cast<int>(ts_block_y());
+    start = expert_offsets[e] + (kSplit ? static_cast<int>(ts_block_z()) * kBM : 0);
+    end = expert_offsets[e + 1];
+    if (start >= end) return;
+  }
+
   constexpr int kMTiles = 4;
   constexpr int kStride = 40;
 #if defined(TS_TILE_GFX11)
@@ -1512,31 +2041,72 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_down_grouped_wmma_nvfp4_kernel(
   const int a_col = (tid & 7) << 2;
   const int base_row = tid >> 3;
 
-  auto load_stage = [&](int stage, int k0, int n_mtiles) {
-    for (int mt = 0; mt < n_mtiles; ++mt) {
-      const int a_row = mt * 16 + base_row;
-      const int tk = s_tk[a_row];
-      uint32_t* da32 = reinterpret_cast<uint32_t*>(&s_a[stage][a_row][a_col]);
-      if (tk >= 0) {
-        const uint32_t* ap32 = reinterpret_cast<const uint32_t*>(act + static_cast<size_t>(tk) * moe_ffn + k0 + a_col);
-        const uint32_t v0 = ap32[0];
-        const uint32_t v1 = ap32[1];
-#if !defined(__CUDACC__)
-        da32[0] = ts_bit_cast<uint32_t>(q4_bf16x2_to_h2(v0));
-        da32[1] = ts_bit_cast<uint32_t>(q4_bf16x2_to_h2(v1));
-#else
-        const ts_f16 h0 = ts_float_to_half(__uint_as_float(v0 << 16));
-        const ts_f16 h1 = ts_float_to_half(__uint_as_float(v0 & 0xffff0000u));
-        const ts_f16 h2 = ts_float_to_half(__uint_as_float(v1 << 16));
-        const ts_f16 h3 = ts_float_to_half(__uint_as_float(v1 & 0xffff0000u));
-        da32[0] = static_cast<uint32_t>(ts_bit_cast<uint16_t>(h0)) |
-                  (static_cast<uint32_t>(ts_bit_cast<uint16_t>(h1)) << 16);
-        da32[1] = static_cast<uint32_t>(ts_bit_cast<uint16_t>(h2)) |
-                  (static_cast<uint32_t>(ts_bit_cast<uint16_t>(h3)) << 16);
+  const uint16_t* rows[2];
+#if defined(TS_DEVICE_HIP)
+  // Fetch the next raw tile while WMMA still reads this one. Delay conversion
+  // and publication until all waves have finished reading the shared tile.
+  struct Packet {
+    dev::u32x4 x[2];
+    uint64_t codes;
+    uint8_t scale;
+  };
+  auto fetch = [&](int step) {
+    Packet pkt{};
+    const int idx = 2 * step + blk;
+    pkt.codes = wc[idx];
+    pkt.scale = ws[idx];
+#pragma unroll
+    for (int h = 0; h < 2; ++h)
+      if (rows[h]) pkt.x[h] = *reinterpret_cast<const dev::u32x4*>(rows[h] + step * 32);
+    return pkt;
+  };
+  auto publish = [&](int stage, const Packet& pkt, int n_mtiles) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    unpack_nvfp4_scaled(pkt.codes, splat_h2(q4_e4m3_fast_f(pkt.scale) * 256.0f),
+                        reinterpret_cast<ts_half2_v*>(&s_wd[stage][warp][r][blk * 16]));
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int row = 32 * h + tid / 4;
+      if (row < n_mtiles * 16) {
+        auto* dst = &s_a[stage][row][(tid & 3) * 8];
+        *reinterpret_cast<dev::u32x4*>(dst) = q4_bf16x8_to_h2x4(pkt.x[h]);
+      }
+    }
 #endif
-      } else {
-        da32[0] = 0u;
-        da32[1] = 0u;
+  };
+#endif
+  auto load_stage = [&](int stage, int k0, int n_mtiles) {
+#if defined(TS_DEVICE_HIP)
+    if constexpr (kSplit) {
+      load_split_activations(s_a[stage], rows, tid, k0, n_mtiles);
+    } else
+#endif
+    {
+      for (int mt = 0; mt < n_mtiles; ++mt) {
+        const int a_row = mt * 16 + base_row;
+        const int tk = s_tk[a_row];
+        uint32_t* da32 = reinterpret_cast<uint32_t*>(&s_a[stage][a_row][a_col]);
+        if (tk >= 0) {
+          const uint32_t* ap32 = reinterpret_cast<const uint32_t*>(act + static_cast<size_t>(tk) * moe_ffn + k0 + a_col);
+          const uint32_t v0 = ap32[0];
+          const uint32_t v1 = ap32[1];
+#if !defined(__CUDACC__)
+          da32[0] = ts_bit_cast<uint32_t>(q4_bf16x2_to_h2(v0));
+          da32[1] = ts_bit_cast<uint32_t>(q4_bf16x2_to_h2(v1));
+#else
+          const ts_f16 h0 = ts_float_to_half(__uint_as_float(v0 << 16));
+          const ts_f16 h1 = ts_float_to_half(__uint_as_float(v0 & 0xffff0000u));
+          const ts_f16 h2 = ts_float_to_half(__uint_as_float(v1 << 16));
+          const ts_f16 h3 = ts_float_to_half(__uint_as_float(v1 & 0xffff0000u));
+          da32[0] = static_cast<uint32_t>(ts_bit_cast<uint16_t>(h0)) |
+                    (static_cast<uint32_t>(ts_bit_cast<uint16_t>(h1)) << 16);
+          da32[1] = static_cast<uint32_t>(ts_bit_cast<uint16_t>(h2)) |
+                    (static_cast<uint32_t>(ts_bit_cast<uint16_t>(h3)) << 16);
+#endif
+        } else {
+          da32[0] = 0u;
+          da32[1] = 0u;
+        }
       }
     }
     const int b_idx = (k0 >> 4) + blk;
@@ -1548,6 +2118,12 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_down_grouped_wmma_nvfp4_kernel(
 #endif
     const uint64_t pd = wc[b_idx];
     ts_half2_v* dd2 = reinterpret_cast<ts_half2_v*>(&s_wd[stage][warp][r][blk * 16]);
+#if defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (kSplit && !kIsNF4) {
+      unpack_nvfp4_scaled(pd, h2_sd, dd2);
+      return;
+    }
+#endif
 #pragma unroll
     for (int p = 0; p < 8; ++p) {
       const uint32_t bd_byte = static_cast<uint32_t>((pd >> (p * 8)) & 0xffu);
@@ -1555,7 +2131,8 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_down_grouped_wmma_nvfp4_kernel(
     }
   };
 
-  for (int i = start; i < end; i += kBM) {
+  const int stride = kSplit ? kBM * static_cast<int>(gridDim.z) : kBM;
+  for (int i = start; i < end; i += stride) {
     const int nt = (end - i < kBM) ? (end - i) : kBM;
     const int n_mtiles = (nt + 15) >> 4;
     if (tid < kBM) {
@@ -1572,16 +2149,42 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_down_grouped_wmma_nvfp4_kernel(
     }
     ts_barrier();
 
+    // Cache both row addresses across K stages. Padding never forms a pointer.
+    if constexpr (kSplit) {
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int tk = s_tk[32 * h + tid / 4];
+        rows[h] = tk >= 0 ? act + static_cast<size_t>(tk) * moe_ffn + (tid & 3) * 8 : nullptr;
+      }
+    }
+
     wmma16::float8 acc[kMTiles];
 #pragma unroll
     for (int mt = 0; mt < kMTiles; ++mt) acc[mt] = wmma16::zero8();
 
-    load_stage(0, 0, n_mtiles);
+#if defined(TS_DEVICE_HIP)
+    if constexpr (kCompact) {
+      publish(0, fetch(0), n_mtiles);
+    } else
+#endif
+    {
+      load_stage(0, 0, n_mtiles);
+    }
     ts_barrier();
 
     for (int step = 0; step < n_steps; ++step) {
       const int cur = (kStages == 2) ? (step & 1) : 0;
       const int nxt = (kStages == 2) ? (cur ^ 1) : 0;
+
+#if defined(TS_DEVICE_HIP)
+      Packet incoming{};
+      if constexpr (kCompact) {
+        if (step + 1 < n_steps) incoming = fetch(step + 1);
+#if defined(__HIP_DEVICE_COMPILE__)
+        __asm__ volatile("" ::: "memory");
+#endif
+      }
+#endif
 
 #pragma unroll
       for (int sub = 0; sub < 2; ++sub) {
@@ -1597,7 +2200,14 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_down_grouped_wmma_nvfp4_kernel(
       }
       if (step + 1 < n_steps) {
         if (kStages == 1) ts_barrier();
-        load_stage(nxt, (step + 1) * 32, n_mtiles);
+#if defined(TS_DEVICE_HIP)
+        if constexpr (kCompact) {
+          publish(nxt, incoming, n_mtiles);
+        } else
+#endif
+        {
+          load_stage(nxt, (step + 1) * 32, n_mtiles);
+        }
         ts_barrier();
       }
     }
@@ -1662,11 +2272,6 @@ TS_DEVICE void q4_cp_async_16_ca(void* dst_smem, const void* src_gmem) {
 TS_DEVICE void q4_cp_async_8(void* dst_smem, const void* src_gmem) {
   const uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(dst_smem));
   asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(s_addr), "l"(src_gmem) : "memory");
-}
-
-TS_DEVICE void q4_cp_async_4_ca(void* dst_smem, const void* src_gmem) {
-  const uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(dst_smem));
-  asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(s_addr), "l"(src_gmem) : "memory");
 }
 
 TS_DEVICE void q4_cp_async_commit() {
@@ -2454,6 +3059,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) moe_pack_smallb_cuda_kernel(const int32_t* 
 // Loads each unique active expert's NVFP4 weights ONCE with L1::evict_first.L2::256B and multiplies
 // against up to 4 tokens sharing that expert in registers (dequantized once per chunk).
 // Grid: (div_up(moe_ffn, 4), total_tk), Block: 128 (4 warps/block).
+template <bool EarlyGate>
 TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_gate_up_silu_smallb_cuda_kernel(
     const uint16_t* x, int ldx, const uint8_t* w_codes, const uint8_t* w_scales, const float* w_gscales, int moe_ffn,
     int K, int top_k, const int32_t* expert_offsets, const int32_t* expert_tks, uint16_t* act) {
@@ -2488,6 +3094,17 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_gate_up_silu_smallb_cuda_kernel(
   const uint16_t* wsg2 = reinterpret_cast<const uint16_t*>(ws + static_cast<size_t>(mr) * n_blocks);
   const uint16_t* wsu2 = reinterpret_cast<const uint16_t*>(ws + static_cast<size_t>(moe_ffn + mr) * n_blocks);
 
+  // K = 2048 gives 64 pairs per row. Start the single-token path's first
+  // 32 pairs before staging activations, even when the expert is shared.
+  uint4 pg_first, pu_first;
+  uint16_t sg_first, su_first;
+  if constexpr (EarlyGate) {
+    pg_first = q4_ld_evict_u4(wg4 + lane);
+    pu_first = q4_ld_evict_u4(wu4 + lane);
+    sg_first = q4_ld_evict_u16(wsg2 + lane);
+    su_first = q4_ld_evict_u16(wsu2 + lane);
+  }
+
   for (int c0 = 0; c0 < count; c0 += 4) {
     const int nc = (count - c0 < 4) ? (count - c0) : 4;
     if (tid < nc) s_tk[tid] = expert_tks[start + c0 + tid];
@@ -2508,10 +3125,10 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_gate_up_silu_smallb_cuda_kernel(
         float acc_u = 0.0f;
         int p = lane;
         if (p < n_pairs) {
-          uint4 pg_cur = q4_ld_evict_u4(wg4 + p);
-          uint4 pu_cur = q4_ld_evict_u4(wu4 + p);
-          uint16_t sg_cur = q4_ld_evict_u16(wsg2 + p);
-          uint16_t su_cur = q4_ld_evict_u16(wsu2 + p);
+          uint4 pg_cur = EarlyGate ? pg_first : q4_ld_evict_u4(wg4 + p);
+          uint4 pu_cur = EarlyGate ? pu_first : q4_ld_evict_u4(wu4 + p);
+          uint16_t sg_cur = EarlyGate ? sg_first : q4_ld_evict_u16(wsg2 + p);
+          uint16_t su_cur = EarlyGate ? su_first : q4_ld_evict_u16(wsu2 + p);
           for (; p < n_pairs; p += 32) {
             const int pn = p + 32;
             uint4 pg_nxt = make_uint4(0, 0, 0, 0);
@@ -2629,11 +3246,17 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_gate_up_silu_smallb_cuda_kernel(
 // Loads each unique active expert's down weights ONCE with L1::evict_first.L2::256B and multiplies
 // against up to 4 tokens sharing that expert in registers.
 // Grid: (div_up(width, 8), total_tk), Block: 128.
+template <bool Compact>
 TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_down_smallb_cuda_kernel(
     const uint16_t* act, const uint8_t* w_codes, const uint8_t* w_scales, const float* w_gscales, int width,
     int moe_ffn, int top_k, const float* topk_weights, const int32_t* expert_offsets, const int32_t* expert_tks,
     float* down_accum) {
 #if TS_QWEN4_FP4_MMA
+  if constexpr (Compact) {
+    width = 2048;
+    moe_ffn = 512;
+    top_k = 8;
+  }
   const int by = static_cast<int>(ts_block_y());
   const int n_active = expert_offsets[0];
   if (by >= n_active) return;
@@ -2643,7 +3266,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_down_smallb_cuda_kernel(
   const int start = (desc >> 8) & 0xff;
   const int count = desc & 0xff;
 
-  TS_SHARED alignas(16) uint32_t s_act[4][512];  // 4 tokens x 1024 FP16 = 8 KiB
+  TS_SHARED alignas(16) uint32_t s_act[4][Compact ? 256 : 512];  // Four rows of 512 or 1024 FP16 values.
   TS_SHARED int32_t s_tk[4];
   TS_SHARED int32_t s_tok[4];
   TS_SHARED float s_wt[4];
@@ -2662,18 +3285,29 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_down_smallb_cuda_kernel(
   const uint4* wc4 = reinterpret_cast<const uint4*>(w_codes + row_idx * static_cast<size_t>(moe_ffn >> 1));
   const uint16_t* ws2 = reinterpret_cast<const uint16_t*>(w_scales + row_idx * static_cast<size_t>(n_blocks));
 
+  // K=512 gives exactly 16 pairs, so every sublane can fetch its pair
+  // before the block stages activations, even for a single selected token.
+  uint4 first_codes{};
+  uint16_t first_scales = 0;
+  if constexpr (Compact) {
+    first_codes = q4_ld_evict_u4(wc4 + slane);
+    first_scales = q4_ld_evict_u16(ws2 + slane);
+  }
+
   for (int c0 = 0; c0 < count; c0 += 4) {
     const int nc = (count - c0 < 4) ? (count - c0) : 4;
     if (tid < nc) {
       const int tk = expert_tks[start + c0 + tid];
-      s_tk[tid] = tk;
+      if constexpr (!Compact) s_tk[tid] = tk;
       s_tok[tid] = tk / top_k;
       s_wt[tid] = topk_weights[tk] * gs;
     }
-    ts_barrier();
+    // Compact reads immutable route IDs directly. The barrier after staging also protects s_tok and s_wt.
+    if constexpr (!Compact) ts_barrier();
 
     for (int c = 0; c < nc; ++c) {
-      const uint4* ap4 = reinterpret_cast<const uint4*>(act + static_cast<size_t>(s_tk[c]) * moe_ffn);
+      const uint4* ap4 = reinterpret_cast<const uint4*>(
+          act + static_cast<size_t>(Compact ? expert_tks[start + c0 + c] : s_tk[c]) * moe_ffn);
       uint4* sa4 = reinterpret_cast<uint4*>(s_act[c]);
       for (int i = tid; i < M8; i += 128) sa4[i] = q4_bf16x8_to_h2x4(ap4[i]);
     }
@@ -2682,8 +3316,8 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_down_smallb_cuda_kernel(
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     int p = slane;
     if (p < n_pairs) {
-      uint4 pd_cur = q4_ld_evict_u4(wc4 + p);
-      uint16_t sd_cur = q4_ld_evict_u16(ws2 + p);
+      uint4 pd_cur = Compact ? first_codes : q4_ld_evict_u4(wc4 + p);
+      uint16_t sd_cur = Compact ? first_scales : q4_ld_evict_u16(ws2 + p);
       for (; p < n_pairs; p += 16) {
         const int pn = p + 16;
         uint4 pd_nxt = make_uint4(0, 0, 0, 0);
@@ -2731,13 +3365,19 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_down_smallb_cuda_kernel(
 #endif
 }
 
-// Blackwell sm_120a NVFP4 decode gate_up + SiLU: 4 warps/block (1024 blocks for 512x8),
+// Blackwell sm_120a NVFP4 decode gate_up + SiLU: 4 warps/block or 8 for the fixed T1 shape,
 // PTX cvt.rn.f16x2.e2m1x2 + cvt.rn.f16x2.e4m3x2, __hfma2, L1::evict_first.L2::256B loads, hoisted gs, 2-stage prefetch.
-TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_gate_up_silu_nvfp4_decode_cuda_kernel(
-    const uint16_t* x, int ldx, const uint8_t* w_codes, const uint8_t* w_scales, const float* w_gscales, int moe_ffn,
-    int K, const int32_t* topk_ids, uint16_t* act, int tokens, int top_k) {
+template <int Warps, bool Early = false>
+TS_GLOBAL void TS_LAUNCH_BOUNDS(Warps * 32) moe_gate_up_silu_nvfp4_decode_cuda_kernel(
+    const uint16_t* x, int ldx, const uint8_t* w_codes, const uint8_t* w_scales, const float* w_gscales,
+    int arg_moe_ffn, int arg_K, const int32_t* topk_ids, uint16_t* act, int arg_tokens, int arg_top_k) {
+  static_assert(Warps == 4 || Warps == 8);
+  const int moe_ffn = Warps == 8 ? 512 : arg_moe_ffn;
+  const int K = Warps == 8 ? 2048 : arg_K;
+  const int tokens = Warps == 8 ? 1 : arg_tokens;
+  const int top_k = Warps == 8 ? 8 : arg_top_k;
 #if TS_QWEN4_FP4_MMA
-  TS_SHARED alignas(16) uint32_t s_x[2048];  // up to 4096 FP16
+  TS_SHARED alignas(16) uint32_t s_x[Warps == 8 ? 1024 : 2048];
   const int tid = static_cast<int>(ts_thread_x());
   const int tk = static_cast<int>(ts_block_y());
   if (tk >= tokens * top_k) return;
@@ -2745,12 +3385,18 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_gate_up_silu_nvfp4_decode_cuda_kernel(
   const uint4* xp4 = reinterpret_cast<const uint4*>(x + static_cast<size_t>(t) * ldx);
   uint4* sx4 = reinterpret_cast<uint4*>(s_x);
   const int K8 = K >> 3;
-  for (int c = tid; c < K8; c += 128) sx4[c] = q4_bf16x8_to_h2x4(xp4[c]);
-  ts_barrier();
+  uint4 first_x{};
+  if constexpr (Early) {
+    static_assert(Warps == 8);
+    first_x = xp4[tid];
+  } else {
+    for (int c = tid; c < K8; c += Warps * 32) sx4[c] = q4_bf16x8_to_h2x4(xp4[c]);
+    ts_barrier();
+  }
 
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  const int m = static_cast<int>(ts_block_x()) * 4 + warp;
+  const int m = static_cast<int>(ts_block_x()) * Warps + warp;
   if (m >= moe_ffn) return;
 
   const int e = topk_ids[tk];
@@ -2781,6 +3427,12 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_gate_up_silu_nvfp4_decode_cuda_kernel(
       uint4 pu_cur = q4_ld_evict_u4(wu4 + p);
       uint16_t sg_cur = q4_ld_evict_u16(wsg2 + p);
       uint16_t su_cur = q4_ld_evict_u16(wsu2 + p);
+      if constexpr (Early) {
+        // Aligned K=2048 and 512 rows give every lane a pair and every warp a row.
+        sx4[tid] = q4_bf16x8_to_h2x4(first_x);
+        ts_barrier();
+      }
+#pragma unroll (Warps == 8 ? 2 : 0)
       for (; p < n_pairs; p += 32) {
         const int pn = p + 32;
         uint4 pg_nxt = make_uint4(0, 0, 0, 0);
@@ -2857,25 +3509,36 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) moe_gate_up_silu_nvfp4_decode_cuda_kernel(
 }
 
 // Blackwell sm_120a NVFP4 decode down_proj + top_k combine + shared_expert_gate:
-// 2 warps/block (64 threads) -> 1024 blocks for width=2048,
+// 2 or 4 warps/block, sharing one staged activation tile across the output rows,
 // PTX cvt.rn.f16x2.e2m1x2 + cvt.rn.f16x2.e4m3x2, __hfma2, L1::evict_first.L2::256B loads + 2-stage prefetch.
-TS_GLOBAL void TS_LAUNCH_BOUNDS(64) moe_down_combine_nvfp4_decode_cuda_kernel(
-    const uint16_t* act, const uint8_t* w_codes, const uint8_t* w_scales, const float* w_gscales, int width,
-    int moe_ffn, const int32_t* topk_ids, const float* topk_weights, const uint16_t* shared_out, int ld_shared,
-    const uint16_t* shared_gate_logit, int ld_sgate, uint16_t* out, int ld_out, int tokens, int top_k) {
+template <int Warps>
+TS_GLOBAL void TS_LAUNCH_BOUNDS(Warps * 32) moe_down_combine_nvfp4_decode_cuda_kernel(
+    const uint16_t* act, const uint8_t* w_codes, const uint8_t* w_scales, const float* w_gscales, int arg_width,
+    int arg_moe_ffn, const int32_t* topk_ids, const float* topk_weights, const uint16_t* shared_out, int ld_shared,
+    const uint16_t* shared_gate_logit, int ld_sgate, uint16_t* out, int ld_out, int arg_tokens, int arg_top_k) {
+  constexpr bool Unroll = (Warps == 4);
+  const int width = Unroll ? 2048 : arg_width;
+  const int moe_ffn = Unroll ? 512 : arg_moe_ffn;
+  const int tokens = Unroll ? 1 : arg_tokens;
+  const int top_k = Unroll ? 8 : arg_top_k;
 #if TS_QWEN4_FP4_MMA
   TS_SHARED alignas(16) uint32_t s_act[2048];  // up to 4096 FP16
   const int tid = static_cast<int>(ts_thread_x());
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  const int d = static_cast<int>(ts_block_x()) * 2 + warp;
+  const int d = static_cast<int>(ts_block_x()) * Warps + warp;
   const int t = static_cast<int>(ts_block_y());
   if (t >= tokens) return;
 
   const uint4* ap4 = reinterpret_cast<const uint4*>(act + static_cast<size_t>(t) * top_k * moe_ffn);
   uint4* sa4 = reinterpret_cast<uint4*>(s_act);
   const int tot8 = (top_k * moe_ffn) >> 3;
-  for (int c = tid; c < tot8; c += 64) sa4[c] = q4_bf16x8_to_h2x4(ap4[c]);
+  if constexpr (Unroll) {
+#pragma unroll
+    for (int c = tid; c < tot8; c += Warps * 32) sa4[c] = q4_bf16x8_to_h2x4(ap4[c]);
+  } else {
+    for (int c = tid; c < tot8; c += Warps * 32) sa4[c] = q4_bf16x8_to_h2x4(ap4[c]);
+  }
   ts_barrier();
 
   if (d >= width) return;
@@ -2893,7 +3556,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(64) moe_down_combine_nvfp4_decode_cuda_kernel(
     uint2 p_cur = q4_ld_evict_u2(reinterpret_cast<const uint2*>(w_codes + r_cur * row_cbytes) + lane);
     uint8_t s_cur = q4_ld_evict_u8(w_scales + r_cur * row_sbytes + lane);
 
-#pragma unroll 1
+#pragma unroll (Unroll ? 8 : 1)
     for (int k = 0; k < top_k; ++k) {
       uint2 p_nxt = make_uint2(0, 0);
       uint8_t s_nxt = 0;
@@ -2968,6 +3631,29 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) moe_finalize_shared_kernel(const float* dow
   }
   out[static_cast<size_t>(t) * ld_out + d] = static_cast<uint16_t>(dev::to_bf16(acc));
 }
+
+#if defined(TS_DEVICE_HIP)
+TS_GLOBAL void TS_LAUNCH_BOUNDS(256) moe_finalize_ordered8_kernel(
+    const float* down_accum, const int32_t* topk_ids, const uint16_t* shared_out, int ld_shared,
+    const uint16_t* shared_gate_logit, int ld_sgate, uint16_t* out, int ld_out, int tokens, int width) {
+  const int d = static_cast<int>(ts_block_x()) * 256 + static_cast<int>(ts_thread_x());
+  const int t = static_cast<int>(ts_block_y());
+  if (d >= width || t >= tokens) return;
+  float acc = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    const int tk = t * 8 + k;
+    // The packer omits invalid IDs. Never consume an unwritten partial from a previous step.
+    if (static_cast<unsigned>(topk_ids[tk]) < 256u)
+      acc += down_accum[static_cast<size_t>(tk) * width + d];
+  }
+  if (shared_out) {
+    const float sg = shared_gate_logit ? sigmoid_f(load_bf16(shared_gate_logit[static_cast<size_t>(t) * ld_sgate])) : 1.0f;
+    acc = fmaf(sg, load_bf16(shared_out[static_cast<size_t>(t) * ld_shared + d]), acc);
+  }
+  out[static_cast<size_t>(t) * ld_out + d] = static_cast<uint16_t>(dev::to_bf16(acc));
+}
+#endif
 
 TS_DEVICE float nf4_f(uint32_t code) {
   static constexpr float kNF4[16] = {
@@ -3367,7 +4053,90 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) moe_down_combine_nf4_g64_decode_kernel(
   }
 }
 
+#if defined(TS_DEVICE_HIP)
+// Implemented in fp8.hip alongside the shared down projection.
+Status prepare_verify_router_gate(backend::Stream& s, const Fp8Args& a, const uint16_t* logits, int ld,
+                                  int32_t* ids, float* weights, bool norm, int32_t* offsets, int32_t* slots);
+Status prepare_router_gate(backend::Stream& s, const Fp8Args& a, const uint16_t* logits, int32_t* ids,
+                           float* weights, bool norm, const uint16_t* input, uint16_t* planes, bool& launched);
+#endif
 }  // namespace moe_detail
+
+#if defined(TS_DEVICE_HIP)
+Status try_moe_verify_router_gate(backend::Stream& s, const Fp8Args& down, const uint16_t* logits, int ld_logits,
+                                  int32_t* ids, float* weights, bool norm, const uint16_t* x, int ldx,
+                                  const MoeExpertsDesc& gate, uint16_t* act, MoeScratch& scratch, bool& launched) {
+  launched = false;
+  if (std::strcmp(device_arch(s), "gfx1151") != 0 || down.tokens != 4 || !fp8_router_down_tokens(4, device_arch(s)) ||
+      !scratch.expert_offsets || !scratch.expert_tks || !ids || !weights || !logits || ld_logits < 257 ||
+      !x || !act || gate.format != MoeExpertFormat::kNVFP4 || gate.k != 2048 || gate.n != 1024 ||
+      gate.num_experts != 256 || !gate.data || !gate.scales || !gate.global_scales || ldx < 2048 || (ldx & 7) ||
+      ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(gate.data)) & 15u) ||
+      (reinterpret_cast<uintptr_t>(gate.scales) & 1u) || down.w.format != MatrixFormat::kFP8 ||
+      down.w.n != 2048 || down.w.k != 512 || down.glu || down.residual || !down.x || !down.y || down.ldy < 2048 ||
+      down.y_type != kernels::dense::DType::kBF16)
+    return Status::ok();
+
+  scratch.smallb_packed = false;
+  TS_RETURN_IF_ERROR(moe_detail::prepare_verify_router_gate(s, down, logits, ld_logits, ids, weights, norm,
+                                                            scratch.expert_offsets, scratch.expert_tks));
+  constexpr int tiles = 4;
+  TS_RETURN_IF_ERROR(TS_LAUNCH((moe_detail::moe_gate_up_silu_smallb_rocm_kernel<tiles>),
+                               dim3(tiles, 32, 64 / tiles), dim3(128), 0, s, x, ldx,
+                               static_cast<const uint8_t*>(gate.data), static_cast<const uint8_t*>(gate.scales),
+                               gate.global_scales, 512, 2048, 8, scratch.expert_offsets, scratch.expert_tks, act));
+  scratch.smallb_packed = true;
+  launched = true;
+  return Status::ok();
+}
+
+Status try_moe_router_gate(backend::Stream& s, const Fp8Args& down, const uint16_t* logits, int ld_logits,
+                           int32_t* ids, float* weights, bool norm, const uint16_t* x, const MoeExpertsDesc& gate,
+                           uint16_t* act, uint16_t* planes, bool& launched) {
+  launched = false;
+  if (down.tokens != 1 || down.glu || down.residual ||
+      down.w.format != MatrixFormat::kFP8 || down.w.n != 2048 || down.w.k != 512 ||
+      down.y_type != kernels::dense::DType::kBF16 || !logits || ld_logits < 256 || !ids || !weights ||
+      gate.format != MoeExpertFormat::kNVFP4 || gate.num_experts != 256 || gate.n != 1024 || gate.k != 2048 ||
+      !down.w.data || !down.x || !down.y || !gate.data || !gate.scales || !gate.global_scales ||
+      !x || !act || !planes || (reinterpret_cast<uintptr_t>(down.w.data) & 15u) ||
+      ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(planes) |
+        reinterpret_cast<uintptr_t>(gate.data)) & 15u) || (reinterpret_cast<uintptr_t>(gate.scales) & 7u) ||
+      std::strcmp(device_arch(s), "gfx1151") != 0)
+    return Status::ok();
+
+  // Validate both launches before either can write. The shared gate logit may follow the 256 router logits.
+  struct Range {
+    const void* data;
+    size_t bytes;
+  };
+  const Range inputs[] = {
+      {x, 2048 * sizeof(uint16_t)}, {logits, static_cast<size_t>(ld_logits) * sizeof(uint16_t)},
+      {down.x, 512 * sizeof(uint16_t)}, {down.w.data, 2048 * 512},
+      {down.w.scales, down.w.scales ? 2048 * sizeof(float) : 0},
+      {gate.data, 256 * 1024 * (2048 / 2)}, {gate.scales, 256 * 1024 * (2048 / 16)},
+      {gate.global_scales, 256 * sizeof(float)}};
+  const Range outputs[] = {
+      {planes, 2048 * sizeof(uint16_t)}, {act, 8 * 512 * sizeof(uint16_t)}, {down.y, 2048 * sizeof(uint16_t)},
+      {ids, 8 * sizeof(int32_t)}, {weights, 8 * sizeof(float)}};
+  auto overlap = [](Range a, Range b) {
+    const auto x0 = reinterpret_cast<uintptr_t>(a.data), x1 = reinterpret_cast<uintptr_t>(b.data);
+    return x0 <= x1 ? x1 - x0 < a.bytes : x0 - x1 < b.bytes;
+  };
+  for (const auto& dst : outputs) {
+    for (const auto& src : inputs)
+      if (src.bytes && overlap(dst, src)) return Status::ok();
+    for (const auto& other : outputs)
+      if (&other != &dst && overlap(dst, other)) return Status::ok();
+  }
+
+  TS_RETURN_IF_ERROR(moe_detail::prepare_router_gate(s, down, logits, ids, weights, norm, x, planes, launched));
+  if (!launched) return Status::ok();
+  return TS_LAUNCH((moe_detail::moe_gate_up_silu_nvfp4_subwave_rocm_kernel<true, true>), dim3(32, 8),
+                   dim3(256), 0, s, planes, 2048, static_cast<const uint8_t*>(gate.data),
+                   static_cast<const uint8_t*>(gate.scales), gate.global_scales, 512, 2048, ids, act, 1, 8);
+}
+#endif
 
 Status moe_topk(backend::Stream& stream, const uint16_t* router_logits, int ld_logits, int32_t* topk_ids,
                       float* topk_weights, int tokens, int num_experts, int top_k, bool norm_topk_prob) {
@@ -3376,7 +4145,14 @@ Status moe_topk(backend::Stream& stream, const uint16_t* router_logits, int ld_l
     return unimplemented("moe_topk: num_experts=%d top_k=%d exceeds limits (512, 16)", num_experts, top_k);
   if (num_experts <= 256) {
 #if defined(TS_DEVICE_CUDA)
-    return TS_LAUNCH(moe_detail::moe_topk_256_cuda_kernel, dim3(static_cast<unsigned>(tokens)), dim3(256), 0, stream,
+    if (tokens == 1 && num_experts == 256 && top_k == 8) {
+      return TS_LAUNCH((moe_detail::moe_topk_256_cuda_kernel<true>), dim3(static_cast<unsigned>(tokens)),
+                       dim3(256), 0, stream,
+                       router_logits, ld_logits, topk_ids, topk_weights, tokens, num_experts, top_k,
+                       norm_topk_prob ? 1 : 0);
+    }
+    return TS_LAUNCH((moe_detail::moe_topk_256_cuda_kernel<false>), dim3(static_cast<unsigned>(tokens)),
+                     dim3(256), 0, stream,
                      router_logits, ld_logits, topk_ids, topk_weights, tokens, num_experts, top_k,
                      norm_topk_prob ? 1 : 0);
 #else
@@ -3438,6 +4214,37 @@ Status moe_gate_up_silu(backend::Stream& stream, const uint16_t* x, int ldx, con
         }
       }
 #endif
+#if defined(TS_DEVICE_HIP)
+      constexpr unsigned gate_split = 16;
+      if (tokens >= 2048 && (reinterpret_cast<uintptr_t>(x) & 15u) == 0 &&
+          ldx >= w_gate_up.k && (ldx & 7) == 0 && w_gate_up.k == 2048 && moe_ffn == 512 && top_k == 8 &&
+          w_gate_up.num_experts == 256 &&
+          (std::strcmp(device_arch(stream), "gfx1201") == 0 || std::strcmp(device_arch(stream), "gfx1151") == 0)) {
+        if (tokens == 4096 && w_gate_up.n == 1024 && !(reinterpret_cast<uintptr_t>(w_gate_up.data) & 7u) &&
+            std::strcmp(device_arch(stream), "gfx1151") == 0) {
+          if (scratch->down_accum) {
+            auto* plan = scratch->down_accum;
+            TS_RETURN_IF_ERROR(TS_LAUNCH(moe_detail::gate_plan_4096, dim3(1), dim3(256), 0, stream,
+                                         scratch->expert_offsets, plan));
+            return TS_LAUNCH((moe_detail::moe_gate_up_silu_grouped_wmma_nvfp4_kernel<false, true, true, true>),
+                             dim3(bx, 512), dim3(256), 0, stream, x, ldx,
+                             static_cast<const uint8_t*>(w_gate_up.data),
+                             static_cast<const uint8_t*>(w_gate_up.scales), w_gate_up.global_scales,
+                             moe_ffn, w_gate_up.k, top_k, plan, scratch->expert_tks, act);
+          }
+          return TS_LAUNCH((moe_detail::moe_gate_up_silu_grouped_wmma_nvfp4_kernel<false, true, true>),
+                           dim3(bx, static_cast<unsigned>(w_gate_up.num_experts), gate_split), dim3(256), 0, stream, x, ldx,
+                           static_cast<const uint8_t*>(w_gate_up.data), static_cast<const uint8_t*>(w_gate_up.scales),
+                           w_gate_up.global_scales, moe_ffn, w_gate_up.k, top_k, scratch->expert_offsets,
+                           scratch->expert_tks, act);
+        }
+        return TS_LAUNCH((moe_detail::moe_gate_up_silu_grouped_wmma_nvfp4_kernel<false, true>),
+                         dim3(bx, static_cast<unsigned>(w_gate_up.num_experts), gate_split), dim3(128), 0, stream, x, ldx,
+                         static_cast<const uint8_t*>(w_gate_up.data), static_cast<const uint8_t*>(w_gate_up.scales),
+                         w_gate_up.global_scales, moe_ffn, w_gate_up.k, top_k, scratch->expert_offsets,
+                         scratch->expert_tks, act);
+      }
+#endif
       return TS_LAUNCH((moe_detail::moe_gate_up_silu_grouped_wmma_nvfp4_kernel<false>),
                        dim3(bx, static_cast<unsigned>(w_gate_up.num_experts)), dim3(128), 0, stream, x, ldx,
                        static_cast<const uint8_t*>(w_gate_up.data), static_cast<const uint8_t*>(w_gate_up.scales),
@@ -3452,8 +4259,8 @@ Status moe_gate_up_silu(backend::Stream& stream, const uint16_t* x, int ldx, con
         ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w_gate_up.data)) & 15u) == 0u &&
         (reinterpret_cast<uintptr_t>(w_gate_up.scales) & 1u) == 0u) {
       if (tokens * top_k <= 64) {
-        TS_RETURN_IF_ERROR(TS_LAUNCH(moe_detail::moe_pack_smallb_warp_kernel, dim3(1), dim3(TS_WARP_SIZE), 0, stream,
-                                     topk_ids, tokens * top_k, w_gate_up.num_experts, scratch->expert_offsets,
+        TS_RETURN_IF_ERROR(TS_LAUNCH((moe_detail::moe_pack_smallb_warp_kernel<false>), dim3(1), dim3(TS_WARP_SIZE), 0,
+                                     stream, topk_ids, tokens * top_k, w_gate_up.num_experts, scratch->expert_offsets,
                                      scratch->expert_tks));
       } else {
         TS_RETURN_IF_ERROR(TS_LAUNCH(moe_detail::moe_pack_smallb_rocm_kernel, dim3(1), dim3(256), 0, stream, topk_ids,
@@ -3463,7 +4270,7 @@ Status moe_gate_up_silu(backend::Stream& stream, const uint16_t* x, int ldx, con
       scratch->smallb_packed = true;
       const unsigned bx = static_cast<unsigned>(backend::div_up(moe_ffn, 8));
       const unsigned by = static_cast<unsigned>(tokens * top_k);
-      return TS_LAUNCH(moe_detail::moe_gate_up_silu_smallb_rocm_kernel, dim3(bx, by), dim3(128), 0, stream, x, ldx,
+      return TS_LAUNCH((moe_detail::moe_gate_up_silu_smallb_rocm_kernel<>), dim3(bx, by), dim3(128), 0, stream, x, ldx,
                        static_cast<const uint8_t*>(w_gate_up.data), static_cast<const uint8_t*>(w_gate_up.scales),
                        w_gate_up.global_scales, moe_ffn, w_gate_up.k, top_k, scratch->expert_offsets,
                        scratch->expert_tks, act);
@@ -3473,8 +4280,24 @@ Status moe_gate_up_silu(backend::Stream& stream, const uint16_t* x, int ldx, con
         (reinterpret_cast<uintptr_t>(w_gate_up.scales) & 1u) == 0u) {
       const unsigned bx = static_cast<unsigned>(backend::div_up(moe_ffn, 16));
       const unsigned by = static_cast<unsigned>(tokens * top_k);
-      return TS_LAUNCH(moe_detail::moe_gate_up_silu_nvfp4_subwave_rocm_kernel, dim3(bx, by), dim3(256), 0, stream, x,
-                       ldx, static_cast<const uint8_t*>(w_gate_up.data),
+#if defined(TS_DEVICE_HIP)
+      if (tokens == 1 && top_k == 8 && moe_ffn == 512 && w_gate_up.k == 2048 && ldx >= 2048 &&
+          w_gate_up.num_experts == 256 && std::strcmp(device_arch(stream), "gfx1201") == 0) {
+        return TS_LAUNCH(moe_detail::moe_gate_up_silu_nvfp4_t1_rocm_kernel, dim3(bx, by), dim3(256), 0, stream, x,
+                         static_cast<const uint8_t*>(w_gate_up.data), static_cast<const uint8_t*>(w_gate_up.scales),
+                         w_gate_up.global_scales, topk_ids, act);
+      }
+      if (tokens == 1 && top_k == 8 && moe_ffn == 512 && w_gate_up.k == 2048 &&
+          w_gate_up.n == 1024 && w_gate_up.num_experts == 256 && ldx >= 2048 && act != x &&
+          (reinterpret_cast<uintptr_t>(w_gate_up.scales) & 7u) == 0 && std::strcmp(device_arch(stream), "gfx1151") == 0) {
+        return TS_LAUNCH((moe_detail::moe_gate_up_silu_nvfp4_subwave_rocm_kernel<true>), dim3(bx, by), dim3(256), 0,
+                         stream, x, ldx, static_cast<const uint8_t*>(w_gate_up.data),
+                         static_cast<const uint8_t*>(w_gate_up.scales), w_gate_up.global_scales, moe_ffn, w_gate_up.k,
+                         topk_ids, act, tokens, top_k);
+      }
+#endif
+      return TS_LAUNCH((moe_detail::moe_gate_up_silu_nvfp4_subwave_rocm_kernel<false>), dim3(bx, by), dim3(256), 0,
+                       stream, x, ldx, static_cast<const uint8_t*>(w_gate_up.data),
                        static_cast<const uint8_t*>(w_gate_up.scales), w_gate_up.global_scales, moe_ffn, w_gate_up.k,
                        topk_ids, act, tokens, top_k);
     }
@@ -3487,8 +4310,12 @@ Status moe_gate_up_silu(backend::Stream& stream, const uint16_t* x, int ldx, con
           w_gate_up.k <= 2048 && (w_gate_up.k & 31) == 0 && (ldx & 7) == 0 &&
           ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w_gate_up.data)) & 15u) == 0u &&
           (reinterpret_cast<uintptr_t>(w_gate_up.scales) & 1u) == 0u && moe_detail::is_sm120_device()) {
-        if (tokens * top_k <= 64) {
-          TS_RETURN_IF_ERROR(TS_LAUNCH(moe_detail::moe_pack_smallb_warp_kernel, dim3(1), dim3(TS_WARP_SIZE), 0,
+        if (tokens == 3 && top_k == 8 && w_gate_up.num_experts == 256) {
+          TS_RETURN_IF_ERROR(TS_LAUNCH((moe_detail::moe_pack_smallb_warp_kernel<true>), dim3(1), dim3(TS_WARP_SIZE), 0,
+                                       stream, topk_ids, tokens * top_k, w_gate_up.num_experts, scratch->expert_offsets,
+                                       scratch->expert_tks));
+        } else if (tokens * top_k <= 64) {
+          TS_RETURN_IF_ERROR(TS_LAUNCH((moe_detail::moe_pack_smallb_warp_kernel<false>), dim3(1), dim3(TS_WARP_SIZE), 0,
                                        stream, topk_ids, tokens * top_k, w_gate_up.num_experts, scratch->expert_offsets,
                                        scratch->expert_tks));
         } else {
@@ -3499,17 +4326,37 @@ Status moe_gate_up_silu(backend::Stream& stream, const uint16_t* x, int ldx, con
         scratch->smallb_packed = true;
         const unsigned bx = static_cast<unsigned>(backend::div_up(moe_ffn, 4));
         const unsigned by = static_cast<unsigned>(tokens * top_k);
-        return TS_LAUNCH(moe_detail::moe_gate_up_silu_smallb_cuda_kernel, dim3(bx, by), dim3(128), 0, stream, x, ldx,
-                         static_cast<const uint8_t*>(w_gate_up.data), static_cast<const uint8_t*>(w_gate_up.scales),
-                         w_gate_up.global_scales, moe_ffn, w_gate_up.k, top_k, scratch->expert_offsets,
-                         scratch->expert_tks, act);
+        if (tokens == 3 && top_k == 8 && w_gate_up.num_experts == 256 && moe_ffn == 512 &&
+            w_gate_up.k == 2048) {
+          return TS_LAUNCH((moe_detail::moe_gate_up_silu_smallb_cuda_kernel<true>), dim3(bx, by), dim3(128), 0, stream,
+                           x, ldx, static_cast<const uint8_t*>(w_gate_up.data),
+                           static_cast<const uint8_t*>(w_gate_up.scales), w_gate_up.global_scales, moe_ffn, w_gate_up.k, top_k,
+                           scratch->expert_offsets, scratch->expert_tks, act);
+        }
+        return TS_LAUNCH((moe_detail::moe_gate_up_silu_smallb_cuda_kernel<false>), dim3(bx, by), dim3(128), 0, stream,
+                         x, ldx, static_cast<const uint8_t*>(w_gate_up.data),
+                         static_cast<const uint8_t*>(w_gate_up.scales), w_gate_up.global_scales, moe_ffn, w_gate_up.k, top_k,
+                         scratch->expert_offsets, scratch->expert_tks, act);
       }
       if ((w_gate_up.k & 15) == 0 && (ldx & 7) == 0 && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u &&
           (reinterpret_cast<uintptr_t>(w_gate_up.data) & 7u) == 0u && moe_detail::is_sm120_device()) {
         const unsigned bx = static_cast<unsigned>(backend::div_up(moe_ffn, 4));
         const unsigned by = static_cast<unsigned>(tokens * top_k);
-        return TS_LAUNCH(moe_detail::moe_gate_up_silu_nvfp4_decode_cuda_kernel, dim3(bx, by), dim3(128), 0, stream, x,
-                         ldx, static_cast<const uint8_t*>(w_gate_up.data),
+        if (tokens == 1 && top_k == 8 && w_gate_up.k == 2048 && moe_ffn == 512) {
+          if (!(reinterpret_cast<uintptr_t>(w_gate_up.data) & 15u) &&
+              !(reinterpret_cast<uintptr_t>(w_gate_up.scales) & 1u)) {
+            return TS_LAUNCH((moe_detail::moe_gate_up_silu_nvfp4_decode_cuda_kernel<8, true>), dim3(64, by),
+                             dim3(256), 0, stream, x, ldx, static_cast<const uint8_t*>(w_gate_up.data),
+                             static_cast<const uint8_t*>(w_gate_up.scales), w_gate_up.global_scales, moe_ffn,
+                             w_gate_up.k, topk_ids, act, tokens, top_k);
+          }
+          return TS_LAUNCH((moe_detail::moe_gate_up_silu_nvfp4_decode_cuda_kernel<8>), dim3(64, by), dim3(256), 0, stream,
+                           x, ldx, static_cast<const uint8_t*>(w_gate_up.data),
+                           static_cast<const uint8_t*>(w_gate_up.scales), w_gate_up.global_scales, moe_ffn, w_gate_up.k,
+                           topk_ids, act, tokens, top_k);
+        }
+        return TS_LAUNCH((moe_detail::moe_gate_up_silu_nvfp4_decode_cuda_kernel<4>), dim3(bx, by), dim3(128), 0, stream,
+                         x, ldx, static_cast<const uint8_t*>(w_gate_up.data),
                          static_cast<const uint8_t*>(w_gate_up.scales), w_gate_up.global_scales, moe_ffn, w_gate_up.k,
                          topk_ids, act, tokens, top_k);
       }
@@ -3555,7 +4402,14 @@ Status moe_gate_up_silu(backend::Stream& stream, const uint16_t* x, int ldx, con
 Status moe_down_combine(backend::Stream& stream, const uint16_t* act, const MoeExpertsDesc& w_down,
                               const int32_t* topk_ids, const float* topk_weights, const uint16_t* shared_out,
                               int ld_shared, const uint16_t* shared_gate_logit, int ld_sgate, uint16_t* out,
-                              int ld_out, int tokens, int top_k, const MoeScratch* scratch) {
+                              int ld_out, int tokens, int top_k, const MoeScratch* scratch
+#if defined(TWOSTROKE_HAVE_CUDA)
+                              , bool* deferred_finalize, const float* cleared_accum
+#endif
+                              ) {
+#if defined(TWOSTROKE_HAVE_CUDA)
+  if (deferred_finalize) *deferred_finalize = false;
+#endif
   if (tokens <= 0 || top_k <= 0) return Status::ok();
   if (w_down.format == MoeExpertFormat::kNVFP4) {
     if (tokens > 16 && scratch && scratch->expert_offsets && scratch->expert_tks && scratch->down_accum &&
@@ -3606,12 +4460,53 @@ Status moe_down_combine(backend::Stream& stream, const uint16_t* act, const MoeE
       }
 #endif
       if (!ran_fp4mma) {
-        TS_RETURN_IF_ERROR(TS_LAUNCH((moe_detail::moe_down_grouped_wmma_nvfp4_kernel<false>),
-                                     dim3(bx, static_cast<unsigned>(w_down.num_experts)), dim3(128), 0, stream, act,
-                                     static_cast<const uint8_t*>(w_down.data),
-                                     static_cast<const uint8_t*>(w_down.scales), w_down.global_scales, w_down.n,
-                                     w_down.k, top_k, topk_weights, scratch->expert_offsets, scratch->expert_tks,
-                                     scratch->down_accum));
+#if defined(TS_DEVICE_HIP)
+        constexpr unsigned down_split = 16;
+        if (tokens >= 2048 && (reinterpret_cast<uintptr_t>(act) & 15u) == 0 &&
+            w_down.n == 2048 && w_down.k == 512 && top_k == 8 &&
+            w_down.num_experts == 256 &&
+            (std::strcmp(device_arch(stream), "gfx1201") == 0 || std::strcmp(device_arch(stream), "gfx1151") == 0)) {
+          // An in-place shared residual must survive until finalize. Also allow
+          // callers to recycle activation or routing storage for the result.
+          const auto separate = [out](const void* src, size_t bytes) {
+            const auto a = reinterpret_cast<uintptr_t>(out), b = reinterpret_cast<uintptr_t>(src);
+            return !src || (a < b ? b - a >= 1536 * sizeof(uint16_t) : a - b >= bytes);
+          };
+          if (tokens == 4096 && out && ld_out >= 2048 && std::strcmp(device_arch(stream), "gfx1151") == 0 &&
+              separate(act, 32768 * 512 * sizeof(uint16_t)) && separate(topk_weights, 32768 * sizeof(float)) &&
+              separate(topk_ids, 32768 * sizeof(int32_t)) && separate(scratch->expert_offsets, 257 * sizeof(int32_t)) &&
+              separate(scratch->expert_tks, 32768 * sizeof(int32_t)) &&
+              separate(scratch->down_accum, 4096 * 2048 * sizeof(float)) &&
+              separate(w_down.data, 256 * 2048 * 256) && separate(w_down.scales, 256 * 2048 * 32) &&
+              separate(w_down.global_scales, 256 * sizeof(float)) &&
+              (!shared_out || (ld_shared >= 2048 && separate(shared_out, size_t(4096) * ld_shared * sizeof(uint16_t)))) &&
+              (!shared_gate_logit || (ld_sgate > 0 && separate(shared_gate_logit, size_t(4096) * ld_sgate * sizeof(uint16_t))))) {
+            TS_RETURN_IF_ERROR(TS_LAUNCH(moe_detail::down_plan_4096, dim3(1), dim3(256), 0, stream,
+                                         scratch->expert_offsets, out));
+            TS_RETURN_IF_ERROR(TS_LAUNCH((moe_detail::moe_down_grouped_wmma_nvfp4_kernel<false, true, true>),
+                                         dim3(bx, 768), dim3(128), 0, stream, act,
+                                         static_cast<const uint8_t*>(w_down.data),
+                                         static_cast<const uint8_t*>(w_down.scales), w_down.global_scales, w_down.n,
+                                         w_down.k, top_k, topk_weights, out, scratch->expert_tks,
+                                         scratch->down_accum));
+          } else {
+            TS_RETURN_IF_ERROR(TS_LAUNCH((moe_detail::moe_down_grouped_wmma_nvfp4_kernel<false, true>),
+                                         dim3(bx, static_cast<unsigned>(w_down.num_experts), down_split), dim3(128), 0, stream, act,
+                                         static_cast<const uint8_t*>(w_down.data),
+                                         static_cast<const uint8_t*>(w_down.scales), w_down.global_scales, w_down.n,
+                                         w_down.k, top_k, topk_weights, scratch->expert_offsets, scratch->expert_tks,
+                                         scratch->down_accum));
+          }
+        } else
+#endif
+        {
+          TS_RETURN_IF_ERROR(TS_LAUNCH((moe_detail::moe_down_grouped_wmma_nvfp4_kernel<false>),
+                                       dim3(bx, static_cast<unsigned>(w_down.num_experts)), dim3(128), 0, stream, act,
+                                       static_cast<const uint8_t*>(w_down.data),
+                                       static_cast<const uint8_t*>(w_down.scales), w_down.global_scales, w_down.n,
+                                       w_down.k, top_k, topk_weights, scratch->expert_offsets, scratch->expert_tks,
+                                       scratch->down_accum));
+        }
       }
       return TS_LAUNCH(moe_detail::moe_finalize_shared_kernel,
                        dim3(static_cast<unsigned>(backend::div_up(w_down.n, 256)), static_cast<unsigned>(tokens)),
@@ -3624,17 +4519,55 @@ Status moe_down_combine(backend::Stream& stream, const uint16_t* act, const MoeE
         tokens * top_k <= w_down.num_experts && w_down.n <= 2048 && w_down.k <= 1024 && (w_down.k & 31) == 0 &&
         ((reinterpret_cast<uintptr_t>(act) | reinterpret_cast<uintptr_t>(w_down.data)) & 15u) == 0u &&
         (reinterpret_cast<uintptr_t>(w_down.scales) & 1u) == 0u) {
+      const unsigned bx = static_cast<unsigned>(backend::div_up(w_down.n, 16));
+      const unsigned by = static_cast<unsigned>(tokens * top_k);
+#if defined(TS_DEVICE_HIP)
+      const bool paired = (tokens == 3 || tokens == 4) && top_k == 8 && topk_ids &&
+                          w_down.n == 2048 && w_down.k == 512 && w_down.num_experts == 256 &&
+                          std::strcmp(device_arch(stream), "gfx1151") == 0;
+      if ((tokens == 3 || tokens == 4) && top_k == 8 && scratch->ordered_tokens >= tokens && topk_ids &&
+          w_down.n == 2048 && w_down.k == 512 && w_down.num_experts == 256 &&
+          (std::strcmp(device_arch(stream), "gfx1151") == 0 ||
+           (tokens == 4 && std::strcmp(device_arch(stream), "gfx1201") == 0))) {
+        if (paired) {
+          TS_RETURN_IF_ERROR(TS_LAUNCH((moe_detail::moe_down_paired_kernel<true>), dim3(64, by), dim3(128), 0, stream, act,
+                                       static_cast<const uint8_t*>(w_down.data),
+                                       static_cast<const uint8_t*>(w_down.scales), w_down.global_scales,
+                                       topk_weights, scratch->expert_offsets, scratch->expert_tks,
+                                       scratch->down_accum));
+        } else {
+          TS_RETURN_IF_ERROR(TS_LAUNCH((moe_detail::moe_down_smallb_rocm_kernel<true>), dim3(bx, by), dim3(128), 0, stream, act,
+                                       static_cast<const uint8_t*>(w_down.data),
+                                       static_cast<const uint8_t*>(w_down.scales), w_down.global_scales, w_down.n,
+                                       w_down.k, top_k, topk_weights, scratch->expert_offsets, scratch->expert_tks,
+                                       scratch->down_accum));
+        }
+        return TS_LAUNCH(moe_detail::moe_finalize_ordered8_kernel,
+                         dim3(static_cast<unsigned>(backend::div_up(w_down.n, 256)), static_cast<unsigned>(tokens)),
+                         dim3(256), 0, stream, scratch->down_accum, topk_ids, shared_out, ld_shared, shared_gate_logit, ld_sgate,
+                         out, ld_out, tokens, w_down.n);
+      }
+#endif
       const int total_f = tokens * w_down.n;
       TS_RETURN_IF_ERROR(TS_LAUNCH(moe_detail::moe_zero_f32_kernel,
                                    dim3(static_cast<unsigned>(backend::div_up(total_f, 256))), dim3(256), 0, stream,
                                    scratch->down_accum, total_f));
-      const unsigned bx = static_cast<unsigned>(backend::div_up(w_down.n, 16));
-      const unsigned by = static_cast<unsigned>(tokens * top_k);
-      TS_RETURN_IF_ERROR(TS_LAUNCH(moe_detail::moe_down_smallb_rocm_kernel, dim3(bx, by), dim3(128), 0, stream, act,
-                                   static_cast<const uint8_t*>(w_down.data),
-                                   static_cast<const uint8_t*>(w_down.scales), w_down.global_scales, w_down.n,
-                                   w_down.k, top_k, topk_weights, scratch->expert_offsets, scratch->expert_tks,
-                                   scratch->down_accum));
+#if defined(TS_DEVICE_HIP)
+      if (paired) {
+        TS_RETURN_IF_ERROR(TS_LAUNCH((moe_detail::moe_down_paired_kernel<false>), dim3(64, by), dim3(128), 0, stream, act,
+                                     static_cast<const uint8_t*>(w_down.data),
+                                     static_cast<const uint8_t*>(w_down.scales), w_down.global_scales,
+                                     topk_weights, scratch->expert_offsets, scratch->expert_tks,
+                                     scratch->down_accum));
+      } else
+#endif
+      {
+        TS_RETURN_IF_ERROR(TS_LAUNCH((moe_detail::moe_down_smallb_rocm_kernel<false>), dim3(bx, by), dim3(128), 0, stream, act,
+                                     static_cast<const uint8_t*>(w_down.data),
+                                     static_cast<const uint8_t*>(w_down.scales), w_down.global_scales, w_down.n,
+                                     w_down.k, top_k, topk_weights, scratch->expert_offsets, scratch->expert_tks,
+                                     scratch->down_accum));
+      }
       return TS_LAUNCH(moe_detail::moe_finalize_shared_kernel,
                        dim3(static_cast<unsigned>(backend::div_up(w_down.n, 256)), static_cast<unsigned>(tokens)),
                        dim3(256), 0, stream, scratch->down_accum, shared_out, ld_shared, shared_gate_logit, ld_sgate,
@@ -3645,8 +4578,27 @@ Status moe_down_combine(backend::Stream& stream, const uint16_t* act, const MoeE
         (reinterpret_cast<uintptr_t>(w_down.scales) & 1u) == 0u) {
       const unsigned bx = static_cast<unsigned>(backend::div_up(w_down.n, 16));
       const unsigned by = static_cast<unsigned>(tokens);
-      return TS_LAUNCH(moe_detail::moe_down_combine_nvfp4_subwave_rocm_kernel, dim3(bx, by), dim3(128), 0, stream, act,
-                       static_cast<const uint8_t*>(w_down.data), static_cast<const uint8_t*>(w_down.scales),
+#if defined(TS_DEVICE_HIP)
+      if (tokens == 1 && top_k == 8 && w_down.n == 2048 && w_down.k == 512 &&
+          w_down.num_experts == 256 && shared_out != out && shared_gate_logit != out && act != out &&
+          std::strcmp(device_arch(stream), "gfx1201") == 0) {
+        return TS_LAUNCH(moe_detail::moe_down_combine_nvfp4_t1_rocm_kernel, dim3(bx, by), dim3(128), 0, stream, act,
+                         static_cast<const uint8_t*>(w_down.data), static_cast<const uint8_t*>(w_down.scales),
+                         w_down.global_scales, w_down.n, w_down.k, topk_ids, topk_weights, shared_out, ld_shared,
+                         shared_gate_logit, ld_sgate, out, ld_out, tokens, top_k);
+      }
+      if (tokens == 1 && top_k == 8 && w_down.n == 2048 && w_down.k == 512 &&
+          w_down.num_experts == 256 && ld_out >= 2048 && shared_out != out && shared_gate_logit != out &&
+          act != out && std::strcmp(device_arch(stream), "gfx1151") == 0) {
+        return TS_LAUNCH((moe_detail::moe_down_combine_nvfp4_subwave_rocm_kernel<true>),
+                         dim3(bx, by), dim3(128), 0, stream, act, static_cast<const uint8_t*>(w_down.data),
+                         static_cast<const uint8_t*>(w_down.scales), w_down.global_scales, w_down.n, w_down.k,
+                         topk_ids, topk_weights, shared_out, ld_shared, shared_gate_logit, ld_sgate, out, ld_out,
+                         tokens, top_k);
+      }
+#endif
+      return TS_LAUNCH((moe_detail::moe_down_combine_nvfp4_subwave_rocm_kernel<false>), dim3(bx, by), dim3(128), 0,
+                       stream, act, static_cast<const uint8_t*>(w_down.data), static_cast<const uint8_t*>(w_down.scales),
                        w_down.global_scales, w_down.n, w_down.k, topk_ids, topk_weights, shared_out, ld_shared,
                        shared_gate_logit, ld_sgate, out, ld_out, tokens, top_k);
     }
@@ -3658,17 +4610,37 @@ Status moe_down_combine(backend::Stream& stream, const uint16_t* act, const MoeE
           tokens * top_k <= w_down.num_experts && (w_down.k & 31) == 0 &&
           ((reinterpret_cast<uintptr_t>(act) | reinterpret_cast<uintptr_t>(w_down.data)) & 15u) == 0u &&
           (reinterpret_cast<uintptr_t>(w_down.scales) & 1u) == 0u && moe_detail::is_sm120_device()) {
-        const int total_f = tokens * w_down.n;
-        TS_RETURN_IF_ERROR(TS_LAUNCH(moe_detail::moe_zero_f32_kernel,
-                                     dim3(static_cast<unsigned>(backend::div_up(total_f, 256))), dim3(256), 0, stream,
-                                     scratch->down_accum, total_f));
+        const bool cleared = cleared_accum == scratch->down_accum && tokens == 3 && top_k == 8 &&
+                             w_down.k == 512 && w_down.n == 2048 && w_down.num_experts == 256;
+        if (!cleared) {
+          const int total_f = tokens * w_down.n;
+          TS_RETURN_IF_ERROR(TS_LAUNCH(moe_detail::moe_zero_f32_kernel,
+                                       dim3(static_cast<unsigned>(backend::div_up(total_f, 256))), dim3(256), 0, stream,
+                                       scratch->down_accum, total_f));
+        }
         const unsigned bx = static_cast<unsigned>(backend::div_up(w_down.n, 8));
         const unsigned by = static_cast<unsigned>(tokens * top_k);
-        TS_RETURN_IF_ERROR(TS_LAUNCH(moe_detail::moe_down_smallb_cuda_kernel, dim3(bx, by), dim3(128), 0, stream, act,
-                                     static_cast<const uint8_t*>(w_down.data),
-                                     static_cast<const uint8_t*>(w_down.scales), w_down.global_scales, w_down.n,
-                                     w_down.k, top_k, topk_weights, scratch->expert_offsets, scratch->expert_tks,
-                                     scratch->down_accum));
+        if (tokens == 3 && top_k == 8 && w_down.k == 512 && w_down.n == 2048) {
+          TS_RETURN_IF_ERROR(TS_LAUNCH((moe_detail::moe_down_smallb_cuda_kernel<true>), dim3(bx, by),
+                                       dim3(128), 0, stream, act, static_cast<const uint8_t*>(w_down.data),
+                                       static_cast<const uint8_t*>(w_down.scales), w_down.global_scales, w_down.n,
+                                       w_down.k, top_k, topk_weights, scratch->expert_offsets, scratch->expert_tks,
+                                       scratch->down_accum));
+        } else {
+          TS_RETURN_IF_ERROR(TS_LAUNCH((moe_detail::moe_down_smallb_cuda_kernel<false>), dim3(bx, by),
+                                       dim3(128), 0, stream, act, static_cast<const uint8_t*>(w_down.data),
+                                       static_cast<const uint8_t*>(w_down.scales), w_down.global_scales, w_down.n,
+                                       w_down.k, top_k, topk_weights, scratch->expert_offsets, scratch->expert_tks,
+                                       scratch->down_accum));
+        }
+
+        if (deferred_finalize && tokens == 3 && top_k == 8 && w_down.num_experts == 256 &&
+            w_down.k == 512 && w_down.n == 2048 && shared_out && shared_gate_logit && ld_sgate > 0 &&
+            ld_shared >= 2048 && !(ld_shared & 7) &&
+            !((reinterpret_cast<uintptr_t>(shared_out) | reinterpret_cast<uintptr_t>(scratch->down_accum)) & 15u)) {
+          *deferred_finalize = true;
+          return Status::ok();
+        }
         return TS_LAUNCH(moe_detail::moe_finalize_shared_kernel,
                          dim3(static_cast<unsigned>(backend::div_up(w_down.n, 256)), static_cast<unsigned>(tokens)),
                          dim3(256), 0, stream, scratch->down_accum, shared_out, ld_shared, shared_gate_logit, ld_sgate,
@@ -3676,9 +4648,17 @@ Status moe_down_combine(backend::Stream& stream, const uint16_t* act, const MoeE
       }
       if (top_k * w_down.k <= 4096 && (w_down.k & 15) == 0 && (reinterpret_cast<uintptr_t>(act) & 15u) == 0u &&
           (reinterpret_cast<uintptr_t>(w_down.data) & 7u) == 0u && moe_detail::is_sm120_device()) {
+        if (tokens == 1 && top_k == 8 && w_down.k == 512 && w_down.n == 2048) {
+          const unsigned bx = static_cast<unsigned>(backend::div_up(w_down.n, 4));
+          const unsigned by = static_cast<unsigned>(tokens);
+          return TS_LAUNCH((moe_detail::moe_down_combine_nvfp4_decode_cuda_kernel<4>), dim3(bx, by), dim3(128), 0,
+                           stream, act, static_cast<const uint8_t*>(w_down.data), static_cast<const uint8_t*>(w_down.scales),
+                           w_down.global_scales, w_down.n, w_down.k, topk_ids, topk_weights, shared_out, ld_shared,
+                           shared_gate_logit, ld_sgate, out, ld_out, tokens, top_k);
+        }
         const unsigned bx = static_cast<unsigned>(backend::div_up(w_down.n, 2));
         const unsigned by = static_cast<unsigned>(tokens);
-        return TS_LAUNCH(moe_detail::moe_down_combine_nvfp4_decode_cuda_kernel, dim3(bx, by), dim3(64), 0, stream,
+        return TS_LAUNCH((moe_detail::moe_down_combine_nvfp4_decode_cuda_kernel<2>), dim3(bx, by), dim3(64), 0, stream,
                          act, static_cast<const uint8_t*>(w_down.data), static_cast<const uint8_t*>(w_down.scales),
                          w_down.global_scales, w_down.n, w_down.k, topk_ids, topk_weights, shared_out, ld_shared,
                          shared_gate_logit, ld_sgate, out, ld_out, tokens, top_k);

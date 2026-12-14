@@ -17,6 +17,12 @@
 #pragma once
 
 #include "blocks/block_device.h"
+#if defined(TS_DEVICE_HIP)
+#include <cstdlib>
+#include <cstring>
+
+#include "blocks/decode_copies.h"
+#endif
 #include "blocks/gemm_bf16.h"
 #include "blocks/wmma_tile.h"
 
@@ -35,6 +41,16 @@ struct Tile {
 };
 using BigTile = Tile<4, 2, 2, 4, 64, 1>;
 using SmallTile = Tile<1, 1, 1, 8, 128, 1>;  // needs k % 128 == 0
+
+#if defined(TS_DEVICE_HIP)
+// HC injection and shared gates need only four or one of the usual 128 columns.
+using NarrowTile = Tile<1, 8, 1, 1, 128, 1>;
+template <class P>
+inline bool use_narrow_tile(backend::Stream& s, const P& p) {
+  return !p.glu && !p.residual && p.y_type == dev::DType::kBF16 &&
+         std::strcmp(device_arch(s), "gfx1151") == 0;
+}
+#endif
 
 // Inputs per run of WMMA accumulation. The WMMA loses about 1.4e-10 of relative accuracy per input in one long sum
 // (measured on gfx1201, linear in the length: 5.8e-7 at 4,096 inputs, 2.7e-6 at 17,408; the decode kernel stays at
@@ -65,7 +81,7 @@ struct Params {
 };
 
 // What happens to a finished sum. Options are template parameters, so a kernel's inner epilogue has no branches on them.
-enum class Epi : int { kNone, kResidual, kSwiglu };
+enum class Epi : int { kNone, kResidual, kSwiglu, kHcMix, kHcMixDirect };
 
 // A source's put() writes this thread's share of a step, kWv vectors of 8 BF16 values from row wr(), column wc() of the
 // tile on, and finish() turns a finished sum of output row n (second matrix of SwiGLU: up) into its value.
@@ -95,7 +111,7 @@ struct Bf16Source {
   static TS_DEVICE float finish(const P&, float sum, int, bool) { return sum; }
 };
 
-template <class T, class Src, Epi EPI, bool YF32, class Shape>
+template <class T, class Src, Epi EPI, bool YF32, class Shape, bool Grouped = false>
 TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) gemm_kernel(typename Src::P p) {
   constexpr bool kGlu = EPI == Epi::kSwiglu;
   constexpr dev::DType kY = YF32 ? dev::DType::kF32 : dev::DType::kBF16;
@@ -114,11 +130,14 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) gemm_kernel(typename Src::P p) {
 
   const int t = static_cast<int>(ts_thread_x());
   const int lane = t & 31, warp = t >> 5;
-  constexpr int nout = kGlu ? kBN / 2 : kBN;
-  const int n0 = static_cast<int>(p.m_first ? ts_block_y() : ts_block_x()) * nout;
-  const int m0 = static_cast<int>(p.m_first ? ts_block_x() : ts_block_y()) * kBM;
+  constexpr bool kDirect = EPI == Epi::kHcMixDirect;
+  constexpr int nout = (kDirect || EPI == Epi::kHcMix) ? kBN / 4 : (kGlu ? kBN / 2 : kBN);
+  // A grouped grid keeps adjacent M tiles on the same weight tile before advancing N.
+  const int n0 = static_cast<int>((Grouped || p.m_first) ? ts_block_y() : ts_block_x()) * nout;
+  const int m0 = static_cast<int>(Grouped ? ts_block_z() * ts_grid_dim_x() + ts_block_x()
+                                         : (p.m_first ? ts_block_x() : ts_block_y())) * kBM;
   const int wm = (warp / T::kGN) * kWarpM;
-  const int wn = (warp % T::kGN) * (kTilesN * 16);
+  const int wn = (warp % T::kGN) * (kDirect ? 16 : kTilesN * 16);
 
   // This thread's vectors of a step. Rows past the live ones read the first row of the tile instead (always live);
   // their sums are never stored.
@@ -144,7 +163,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) gemm_kernel(typename Src::P p) {
 #pragma unroll
   for (int i = 0; i < kTilesM * kTilesN; ++i) acc[i] = total[i] = zero8;
 
-  const int steps = p.k / KB;
+  const int steps = kDirect ? 256 / KB : p.k / KB;
   fetch(0);
   put(0);
   ts_barrier();
@@ -160,7 +179,8 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) gemm_kernel(typename Src::P p) {
 #pragma unroll
       for (int i = 0; i < kTilesM; ++i) a[i] = tile::load_a(xb + (wm + i * 16) * kStride + ks, kStride, lane);
 #pragma unroll
-      for (int j = 0; j < kTilesN; ++j) b[j] = tile::load_b(wb + (wn + j * 16) * kStride + ks, kStride, lane);
+      for (int j = 0; j < kTilesN; ++j)
+        b[j] = tile::load_b(wb + (wn + j * (kDirect ? 32 : 16)) * kStride + ks, kStride, lane);
 #pragma unroll
       for (int i = 0; i < kTilesM; ++i)
 #pragma unroll
@@ -182,6 +202,20 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) gemm_kernel(typename Src::P p) {
     ts_barrier();
   }
 
+  if constexpr (kDirect) {
+    // Full 4096 x 8192 x 256 projection. Each lane has all four streams
+    // of one feature, so no LDS exchange is needed before the mix.
+    static_assert(!Grouped && !YF32 && KB == 64 && kBM == 64 && kBN == 128 && kTilesM == 1 && kTilesN == 4);
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int m = m0 + wm + tile::result_row(lane, e);
+      const int n = n0 + wn + tile::result_col(lane, e);
+      const float sums[] = {total[0][e], total[1][e], total[2][e], total[3][e]};
+      dev::store_elem(kY, p.y, static_cast<size_t>(m) * p.ldy + n, Src::template mix<1>(p, sums, m, n));
+    }
+    return;
+  }
+
   // Epilogue, one row of the warp grid at a time: its warps put their sums into LDS, then all threads apply the
   // epilogue and store runs of consecutive columns.
   float* out = reinterpret_cast<float*>(lds);
@@ -201,7 +235,11 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) gemm_kernel(typename Src::P p) {
       const int m = m0 + h * kWarpM + lr;
       const int n = n0 + c;
       if (m < p.m && n < p.n) {
-        float v = Src::finish(p, out[lr * kBN + c], n, false);
+        float v;
+        if constexpr (EPI == Epi::kHcMix)
+          v = Src::mix(p, out + lr * kBN + c, m, n);
+        else
+          v = Src::finish(p, out[lr * kBN + c], n, false);
         if (kGlu) v = dev::silu(v) * Src::finish(p, out[lr * kBN + kBN / 2 + c], n, true);
         if (EPI == Epi::kResidual) v += dev::load_elem(kY, p.residual, static_cast<size_t>(m) * p.ld_residual + n);
         dev::store_elem(kY, p.y, static_cast<size_t>(m) * p.ldy + n, v);

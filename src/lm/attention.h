@@ -49,6 +49,10 @@ struct AttentionArgs {
   uint16_t* out = nullptr;           // [T][out_ld] BF16
   int out_ld = 0;
   blocks::AttnQsaArgs qsa;           // optional QSA block-sparse prefill indexer
+  bool kv_write_only = false;        // Prefill only. Store KV without producing attention output.
+#if defined(TWOSTROKE_HAVE_HIP)
+  blocks::AttnPrefetch* prefetch = nullptr;
+#endif
 };
 
 class Attention {

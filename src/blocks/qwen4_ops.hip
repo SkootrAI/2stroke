@@ -2,12 +2,18 @@
 #include "blocks/qwen4_ops.h"
 
 #include <cmath>
+#include <cstring>
 
 #include "blocks/block_device.h"
+#include "blocks/decode_copies.h"
+#include "blocks/qwen4_router_device.h"
 #include "blocks/wmma_f16.h"
+#include "core/log.h"
 #if defined(TS_DEVICE_CUDA)
 #include <atomic>
 #include <mutex>
+#else
+#include "blocks/fp8.h"
 #endif
 
 namespace ts {
@@ -372,19 +378,115 @@ TS_DEVICE float hc_fp8_seg_scale(const HcFp8Segs& s, int row) {
   return 1.0f;
 }
 
+#if defined(TS_DEVICE_HIP)
+template <int Lane>
+TS_DEVICE float hc_quad_scale(float v) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  constexpr int pattern = 0x55 * Lane;
+  return ts_bit_cast<float>(__builtin_amdgcn_mov_dpp(ts_bit_cast<uint32_t>(v), pattern, 15, 15, false));
+#else
+  return ts_shfl(v, (static_cast<int>(ts_thread_x()) & 28) + Lane);
+#endif
+}
+
+// One 16-lane group per output. Reuse the same two packed activation vectors across all four streams.
+template <bool Rotate, bool Broadcast = false>
+TS_GLOBAL void TS_LAUNCH_BOUNDS(256) hc_mix_packed_kernel(const uint16_t* h_norm, const uint16_t* packed,
+    const uint8_t* up_w, const float* row_scale, HcFp8Segs seg, uint16_t* out) {
+  const int tid = static_cast<int>(ts_thread_x());
+  const int slane = tid & 15;
+  const int d = static_cast<int>(ts_block_x()) * 16 + (tid >> 4);
+  // In each four-lane group, read one scale per lane in the rotated stream order.
+  float local_scale = 0.0f;
+  if constexpr (Broadcast) {
+    static_assert(Rotate && TS_WARP_SIZE == 32);
+    const int c = ((slane & 3) + static_cast<int>(ts_block_x())) & 3;
+    local_scale = row_scale[c * 2048 + d];
+  }
+  const auto* xp = reinterpret_cast<const dev::u32x4*>(packed);
+  const dev::u32x4 x0 = xp[2 * slane], x1 = xp[2 * slane + 1];
+  float scales[4];
+  if constexpr (Broadcast) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __asm__ volatile("" ::: "memory");
+#endif
+    scales[0] = hc_quad_scale<0>(local_scale);
+    scales[1] = hc_quad_scale<1>(local_scale);
+    scales[2] = hc_quad_scale<2>(local_scale);
+    scales[3] = hc_quad_scale<3>(local_scale);
+  }
+  float acc = 0.0f;
+  float gates[4];
+  auto mix_stream = [&](int p) {
+    const int c = Rotate ? ((p + static_cast<int>(ts_block_x())) & 3) : p;
+    const int row = c * 2048 + d;
+    const float sc = 256.0f * (Broadcast ? scales[p] : (row_scale ? row_scale[row] : hc_fp8_seg_scale(seg, row)));
+    const dev::u32x4 wv = ts_nt_load(reinterpret_cast<const dev::u32x4*>(up_w) + row * 16 + slane);
+    ts_half2_v wh[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) hc_e4m3x4_to_h2(wv[i], &wh[2 * i], &wh[2 * i + 1]);
+    float d0 = 0.0f, d1 = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      d0 = ts_fdot2(ts_bit_cast<ts_half2_v>(x0[i]), wh[i], d0);
+      d1 = ts_fdot2(ts_bit_cast<ts_half2_v>(x1[i]), wh[4 + i], d1);
+    }
+    float v = d0 + d1;
+    v += ts_shfl_xor(v, 8);
+    v += ts_shfl_xor(v, 4);
+    v += ts_shfl_xor(v, 2);
+    v += ts_shfl_xor(v, 1);
+    if (slane == 0) {
+      const float up_val = load_bf16(static_cast<uint16_t>(dev::to_bf16(v * sc)));
+      if constexpr (Rotate) {
+        gates[p] = sigmoid_f(up_val);
+      } else {
+        const float hn = load_bf16(h_norm[row]);
+        acc = fmaf(sigmoid_f(up_val), hn, acc);
+      }
+    }
+  };
+  if constexpr (Broadcast) {
+#pragma unroll
+    for (int p = 0; p < 4; ++p) mix_stream(p);
+  } else {
+    for (int p = 0; p < 4; ++p) mix_stream(p);
+  }
+  if (slane == 0) {
+    if constexpr (Rotate) {
+      // Undo the block rotation before accumulating in the original stream order.
+#pragma unroll
+      for (int c = 0; c < 4; ++c) {
+        const int off = (c - static_cast<int>(ts_block_x())) & 3;
+        const float gate = off == 0 ? gates[0] : off == 1 ? gates[1] : off == 2 ? gates[2] : gates[3];
+        acc = fmaf(gate, load_bf16(h_norm[c * 2048 + d]), acc);
+      }
+    }
+    out[d] = static_cast<uint16_t>(dev::to_bf16(acc * 0.25f));
+  }
+}
+#endif
+
 // Fused HC silu_scale + FP8 (E4M3FN) up_proj + hc_mix_streams: 3 launches -> 1 launch.
-// Grid: (div_up(width, 8), 1), Block: 128 (8 sub-warps of 16 lanes -> 8 output d per CTA, weight reused across B tokens).
-template <int B>
-TS_GLOBAL void TS_LAUNCH_BOUNDS(128) hc_silu_up_mix_fp8_kernel(
+// Each group of 16 lanes produces one output column.
+template <int B, bool Fixed = false, int Threads = 128>
+TS_GLOBAL void TS_LAUNCH_BOUNDS(Threads) hc_silu_up_mix_fp8_kernel(
     const uint16_t* h_norm, const uint16_t* hc_down, int ld_down, const uint8_t* up_w, const float* row_scale,
     HcFp8Segs seg, uint16_t* out, int ld_out, int tokens, int hc_count, int width, int hc_lowrank) {
-  TS_SHARED __attribute__((aligned(16))) uint16_t s_x[B][512];
+  // One 16-lane group spans the full rank in a single vector pass for each of four streams.
+  if constexpr (Fixed) {
+    tokens = B;
+    hc_count = 4;
+    width = 2048;
+    hc_lowrank = 256;
+  }
+  TS_SHARED __attribute__((aligned(16))) uint16_t s_x[B][Fixed ? 256 : 512];
   const int tid = static_cast<int>(ts_thread_x());
   const float inv_c = 1.0f / static_cast<float>(hc_count);
 
   for (int b = 0; b < tokens; ++b) {
     const uint16_t* dp = hc_down + static_cast<size_t>(b) * ld_down;
-    for (int k = tid; k < hc_lowrank; k += 128) {
+    for (int k = tid; k < hc_lowrank; k += Threads) {
       const float v = load_bf16(dp[k]) * inv_c;
       const float act = load_bf16(static_cast<uint16_t>(dev::to_bf16(dev::silu(v))));
       s_x[b][k] = ts_bit_cast<uint16_t>(ts_float_to_half(act));
@@ -394,9 +496,15 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) hc_silu_up_mix_fp8_kernel(
 
   const int sub = tid >> 4;
   const int slane = tid & 15;
-  const int d = static_cast<int>(ts_block_x()) * 8 + sub;
+  const int d = static_cast<int>(ts_block_x()) * (Threads / 16) + sub;
   if (d >= width) return;
 
+  // In the fixed T3/T4 kernel each four-lane group mixes one token.
+  constexpr bool Parallel = Fixed && B > 1;
+  static_assert(!Parallel || ((B == 3 || B == 4) && Threads == 256));
+  const int token = slane >> 2;
+  const bool leader = (slane & 3) == 0 && token < B;
+  float mixed = 0.0f;
   float acc[B];
 #pragma unroll
   for (int b = 0; b < B; ++b) acc[b] = 0.0f;
@@ -405,7 +513,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) hc_silu_up_mix_fp8_kernel(
     const int k16_end = hc_lowrank >> 4;
     for (int c = 0; c < hc_count; ++c) {
       const int row = c * width + d;
-      const float sc = 256.0f * (row_scale ? row_scale[row] : hc_fp8_seg_scale(seg, row));
+      const float sc = 256.0f * (((Fixed && B == 1) || row_scale) ? row_scale[row] : hc_fp8_seg_scale(seg, row));
       const uint8_t* wrow = up_w + static_cast<size_t>(row) * hc_lowrank;
       float dot[B];
 #pragma unroll
@@ -438,6 +546,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) hc_silu_up_mix_fp8_kernel(
         }
       }
 
+      float selected = 0.0f;
 #pragma unroll
       for (int b = 0; b < B; ++b) {
         float v = dot[b];
@@ -453,10 +562,21 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) hc_silu_up_mix_fp8_kernel(
         v += ts_shfl_xor(v, 2);
         v += ts_shfl_xor(v, 1);
 #endif
-        if (slane == 0 && b < tokens) {
+        if constexpr (Parallel) {
+          // Every leader reads the original lane-zero sum from its own half-wave.
+          v = ts_shfl(v, (tid & 16) | (slane & 3));
+          if (token == b) selected = v;
+        } else if (slane == 0 && b < tokens) {
           const float up_val = load_bf16(static_cast<uint16_t>(dev::to_bf16(v * sc)));
           const float hn = load_bf16(h_norm[(static_cast<size_t>(b) * hc_count + c) * width + d]);
           acc[b] = fmaf(sigmoid_f(up_val), hn, acc[b]);
+        }
+      }
+      if constexpr (Parallel) {
+        if (leader) {
+          const float up_val = load_bf16(static_cast<uint16_t>(dev::to_bf16(selected * sc)));
+          const float hn = load_bf16(h_norm[(static_cast<size_t>(token) * hc_count + c) * width + d]);
+          mixed = fmaf(sigmoid_f(up_val), hn, mixed);
         }
       }
     }
@@ -499,7 +619,10 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) hc_silu_up_mix_fp8_kernel(
     }
   }
 
-  if (slane == 0) {
+  if constexpr (Parallel) {
+    if (leader)
+      out[static_cast<size_t>(token) * ld_out + d] = static_cast<uint16_t>(dev::to_bf16(mixed * inv_c));
+  } else if (slane == 0) {
 #pragma unroll
     for (int b = 0; b < B; ++b) {
       if (b < tokens) {
@@ -596,31 +719,112 @@ TS_DEVICE void hc_fma_e4m3_16_h2_batch(const uint4& wv, const __half2 xh[B][8], 
   }
 }
 
+// Single packed token, four streams of width 2048. Each half-warp loads its two rows
+// together. Only lanes 0 and 16 read scales and normalized inputs.
+TS_GLOBAL void TS_LAUNCH_BOUNDS(256) hc_mix_packed_t1_cuda_kernel(
+    const uint16_t* h_norm, const uint16_t* hc_down, const uint8_t* up_w,
+    const float* row_scale, HcFp8Segs seg, uint16_t* out) {
+  const int tid = static_cast<int>(ts_thread_x());
+  const int d = static_cast<int>(ts_block_x()) * 8 + (tid >> 5);
+  const int side = (tid >> 4) & 1;
+  const int slane = tid & 15;
+  const int row = side * 2048 + d;
+  const uint4* base = reinterpret_cast<const uint4*>(up_w) + row * 16 + slane;
+  const uint4 w0 = hc_fp8_ld_evict_u4(base);
+  const uint4 w1 = hc_fp8_ld_evict_u4(base + 4096 * 16);
+  float sc0 = 0, sc1 = 0, hn0 = 0, hn1 = 0;
+  if (!slane) {
+    const float r0 = row_scale ? row_scale[row] : hc_fp8_seg_scale(seg, row);
+    const float r1 = row_scale ? row_scale[row + 4096] : hc_fp8_seg_scale(seg, row + 4096);
+    hn0 = load_bf16(h_norm[row]);
+    hn1 = load_bf16(h_norm[row + 4096]);
+    sc0 = r0 * kHcFp8H2Scale;
+    sc1 = r1 * kHcFp8H2Scale;
+  }
+
+  const uint4 x0 = reinterpret_cast<const uint4*>(hc_down)[2 * slane];
+  const uint4 x1 = reinterpret_cast<const uint4*>(hc_down)[2 * slane + 1];
+  __half2 xh[8];
+  xh[0] = *reinterpret_cast<const __half2*>(&x0.x);
+  xh[1] = *reinterpret_cast<const __half2*>(&x0.y);
+  xh[2] = *reinterpret_cast<const __half2*>(&x0.z);
+  xh[3] = *reinterpret_cast<const __half2*>(&x0.w);
+  xh[4] = *reinterpret_cast<const __half2*>(&x1.x);
+  xh[5] = *reinterpret_cast<const __half2*>(&x1.y);
+  xh[6] = *reinterpret_cast<const __half2*>(&x1.z);
+  xh[7] = *reinterpret_cast<const __half2*>(&x1.w);
+  float lo0 = 0, hi0 = 0, lo1 = 0, hi1 = 0;
+  hc_fma_e4m3_16_h2(w0, xh, lo0, hi0);
+  hc_fma_e4m3_16_h2(w1, xh, lo1, hi1);
+  float v0 = lo0 + hi0, v1 = lo1 + hi1;
+#pragma unroll
+  for (int offset = 8; offset; offset >>= 1) {
+    v0 += __shfl_xor_sync(0xffffffffu, v0, offset, 16);
+    v1 += __shfl_xor_sync(0xffffffffu, v1, offset, 16);
+  }
+  if (!slane) {
+    const float gate0 = sigmoid_f(load_bf16(static_cast<uint16_t>(dev::to_bf16(v0 * sc0))));
+    const float gate1 = sigmoid_f(load_bf16(static_cast<uint16_t>(dev::to_bf16(v1 * sc1))));
+    const float odd0 = __shfl_sync(0x00010001u, gate0, 16);
+    const float odd1 = __shfl_sync(0x00010001u, gate1, 16);
+    const float norm0 = __shfl_sync(0x00010001u, hn0, 16);
+    const float norm1 = __shfl_sync(0x00010001u, hn1, 16);
+    // Interleave the two halves to preserve stream order 0, 1, 2, 3.
+    if (!side) {
+      float acc = fmaf(gate0, hn0, 0.0f);
+      acc = fmaf(odd0, norm0, acc);
+      acc = fmaf(gate1, hn1, acc);
+      acc = fmaf(odd1, norm1, acc);
+      out[d] = static_cast<uint16_t>(dev::to_bf16(acc * 0.25f));
+    }
+  }
+}
+
 // CUDA/Blackwell fused HC silu_scale + FP8 (E4M3FN) up_proj + hc_mix_streams.
 // Uses hardware cvt.rn.f16x2.e4m3x2 + __hfma2 + ld.global.L1::evict_first.L2::256B.
-// Grid: (div_up(width, THREADS / 16), 1), Block: THREADS (64 on >=96 SMs -> 512 CTAs; 128 on <96 SMs -> 256 CTAs).
+// Each block computes THREADS / 16 outputs, or THREADS / 32 in paired mode.
 template <int B, int THREADS>
 TS_GLOBAL void TS_LAUNCH_BOUNDS(THREADS) hc_silu_up_mix_fp8_cuda_kernel(
     const uint16_t* h_norm, const uint16_t* hc_down, int ld_down, const uint8_t* up_w, const float* row_scale,
     HcFp8Segs seg, uint16_t* out, int ld_out, int tokens, int hc_count, int width, int hc_lowrank) {
-  constexpr int kSubs = THREADS / 16;
+  constexpr bool Paired = (THREADS == 256);
+  static_assert(!Paired || B == 3);
+  // In paired mode the two half-warps own streams 0/2 and 1/3 of the same output.
+  constexpr int kLanes = Paired ? 32 : 16;
+  constexpr int kSubs = THREADS / kLanes;
+  constexpr int kStreams = Paired ? 2 : 4;
   TS_SHARED __attribute__((aligned(16))) uint16_t s_x[B][512];
   const int tid = static_cast<int>(ts_thread_x());
-  const float inv_c = 1.0f / static_cast<float>(hc_count);
-
-  for (int b = 0; b < tokens; ++b) {
-    const uint16_t* dp = hc_down + static_cast<size_t>(b) * ld_down;
-    for (int k = tid; k < hc_lowrank; k += THREADS) {
-      const float v = load_bf16(dp[k]) * inv_c;
-      const float act = load_bf16(static_cast<uint16_t>(dev::to_bf16(dev::silu(v))));
-      s_x[b][k] = ts_bit_cast<uint16_t>(__float2half_rn(act * kHcFp8H2InvScale));
-    }
-  }
-  ts_barrier();
-
-  const int sub = tid >> 4;
+  const int sub = tid / kLanes;
+  const int side = Paired ? ((tid >> 4) & 1) : 0;
   const int slane = tid & 15;
   const int d = static_cast<int>(ts_block_x()) * kSubs + sub;
+  uint4 wv[kStreams];
+  auto load_weights = [&] {
+#pragma unroll
+    for (int c = 0; c < kStreams; ++c) {
+      const int stream = Paired ? 2 * c + side : c;
+      const int row = stream * width + d;
+      wv[c] = hc_fp8_ld_evict_u4(reinterpret_cast<const uint4*>(up_w + static_cast<size_t>(row) * 256) + slane);
+    }
+  };
+  // The paired T3 launch covers exactly 2048 outputs, with no partial block.
+  if constexpr (Paired) load_weights();
+
+  const float inv_c = 1.0f / static_cast<float>(hc_count);
+
+  if constexpr (!Paired) {
+    for (int b = 0; b < tokens; ++b) {
+      const uint16_t* dp = hc_down + static_cast<size_t>(b) * ld_down;
+      for (int k = tid; k < hc_lowrank; k += THREADS) {
+        const float v = load_bf16(dp[k]) * inv_c;
+        const float act = load_bf16(static_cast<uint16_t>(dev::to_bf16(dev::silu(v))));
+        s_x[b][k] = ts_bit_cast<uint16_t>(__float2half_rn(act * kHcFp8H2InvScale));
+      }
+    }
+    ts_barrier();
+  }
+
   if (d >= width) return;
   const unsigned hmask = (tid & 16) ? 0xffff0000u : 0x0000ffffu;
 
@@ -628,25 +832,20 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(THREADS) hc_silu_up_mix_fp8_cuda_kernel(
 #pragma unroll
   for (int b = 0; b < B; ++b) acc[b] = 0.0f;
 
-  if (hc_count == 4 && hc_lowrank == 256) {
-    // Issue all 4 stream weight loads up front so all 4 global loads overlap in flight.
-    uint4 wv[4];
-#pragma unroll
-    for (int c = 0; c < 4; ++c) {
-      const int row = c * width + d;
-      wv[c] = hc_fp8_ld_evict_u4(reinterpret_cast<const uint4*>(up_w + static_cast<size_t>(row) * 256) + slane);
-    }
+  if (Paired || (hc_count == 4 && hc_lowrank == 256)) {
+    if constexpr (!Paired) load_weights();
 
-    float acc0[4][B];
-    float acc1[4][B];
+    float acc0[kStreams][B];
+    float acc1[kStreams][B];
 #pragma unroll
-    for (int c = 0; c < 4; ++c)
+    for (int c = 0; c < kStreams; ++c)
 #pragma unroll
       for (int b = 0; b < B; ++b) acc0[c][b] = acc1[c][b] = 0.0f;
 
     if constexpr (B == 1) {
-      const uint4 x0 = reinterpret_cast<const uint4*>(s_x[0])[2 * slane];
-      const uint4 x1 = reinterpret_cast<const uint4*>(s_x[0])[2 * slane + 1];
+      const auto* x = reinterpret_cast<const uint4*>(s_x[0]);
+      const uint4 x0 = x[2 * slane];
+      const uint4 x1 = x[2 * slane + 1];
       __half2 xh[8];
       xh[0] = *reinterpret_cast<const __half2*>(&x0.x);
       xh[1] = *reinterpret_cast<const __half2*>(&x0.y);
@@ -657,14 +856,15 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(THREADS) hc_silu_up_mix_fp8_cuda_kernel(
       xh[6] = *reinterpret_cast<const __half2*>(&x1.z);
       xh[7] = *reinterpret_cast<const __half2*>(&x1.w);
 #pragma unroll
-      for (int c = 0; c < 4; ++c) hc_fma_e4m3_16_h2(wv[c], xh, acc0[c][0], acc1[c][0]);
+      for (int c = 0; c < kStreams; ++c) hc_fma_e4m3_16_h2(wv[c], xh, acc0[c][0], acc1[c][0]);
     } else if constexpr (B <= 4) {
       __half2 xh[B][8];
 #pragma unroll
       for (int b = 0; b < B; ++b) {
         const int bb = (b < tokens) ? b : (tokens - 1);
-        const uint4 x0 = reinterpret_cast<const uint4*>(s_x[bb])[2 * slane];
-        const uint4 x1 = reinterpret_cast<const uint4*>(s_x[bb])[2 * slane + 1];
+        const auto* x = reinterpret_cast<const uint4*>(Paired ? hc_down + static_cast<size_t>(bb) * ld_down : s_x[bb]);
+        const uint4 x0 = x[2 * slane];
+        const uint4 x1 = x[2 * slane + 1];
         xh[b][0] = *reinterpret_cast<const __half2*>(&x0.x);
         xh[b][1] = *reinterpret_cast<const __half2*>(&x0.y);
         xh[b][2] = *reinterpret_cast<const __half2*>(&x0.z);
@@ -675,10 +875,10 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(THREADS) hc_silu_up_mix_fp8_cuda_kernel(
         xh[b][7] = *reinterpret_cast<const __half2*>(&x1.w);
       }
 #pragma unroll
-      for (int c = 0; c < 4; ++c) hc_fma_e4m3_16_h2_batch<B>(wv[c], xh, acc0[c], acc1[c]);
+      for (int c = 0; c < kStreams; ++c) hc_fma_e4m3_16_h2_batch<B>(wv[c], xh, acc0[c], acc1[c]);
     } else {
 #pragma unroll
-      for (int c = 0; c < 4; ++c) {
+      for (int c = 0; c < kStreams; ++c) {
         __half2 w0, w1, w2, w3, w4, w5, w6, w7;
         hc_e4m3x4_to_h2x2_cuda(wv[c].x, w0, w1);
         hc_e4m3x4_to_h2x2_cuda(wv[c].y, w2, w3);
@@ -707,8 +907,9 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(THREADS) hc_silu_up_mix_fp8_cuda_kernel(
     }
 
 #pragma unroll
-    for (int c = 0; c < 4; ++c) {
-      const int row = c * width + d;
+    for (int c = 0; c < kStreams; ++c) {
+      const int stream = Paired ? 2 * c + side : c;
+      const int row = stream * width + d;
       const float sc = (row_scale ? row_scale[row] : hc_fp8_seg_scale(seg, row)) * kHcFp8H2Scale;
 #pragma unroll
       for (int b = 0; b < B; ++b) {
@@ -719,8 +920,19 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(THREADS) hc_silu_up_mix_fp8_cuda_kernel(
         v += __shfl_xor_sync(hmask, v, 1, 32);
         if (slane == 0 && b < tokens) {
           const float up_val = load_bf16(static_cast<uint16_t>(dev::to_bf16(v * sc)));
-          const float hn = load_bf16(h_norm[(static_cast<size_t>(b) * 4 + c) * width + d]);
-          acc[b] = fmaf(sigmoid_f(up_val), hn, acc[b]);
+          const float hn = load_bf16(h_norm[(static_cast<size_t>(b) * 4 + stream) * width + d]);
+          const float gate = sigmoid_f(up_val);
+          if constexpr (Paired) {
+            // Lanes 0 and 16 participate. Lane 0 accumulates in stream order 0, 1, 2, 3.
+            const float odd_gate = __shfl_sync(0x00010001u, gate, 16);
+            const float odd_hn = __shfl_sync(0x00010001u, hn, 16);
+            if (side == 0) {
+              acc[b] = fmaf(gate, hn, acc[b]);
+              acc[b] = fmaf(odd_gate, odd_hn, acc[b]);
+            }
+          } else {
+            acc[b] = fmaf(gate, hn, acc[b]);
+          }
         }
       }
     }
@@ -807,7 +1019,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(THREADS) hc_silu_up_mix_fp8_cuda_kernel(
     }
   }
 
-  if (slane == 0) {
+  if (slane == 0 && side == 0) {
 #pragma unroll
     for (int b = 0; b < B; ++b) {
       if (b < tokens) {
@@ -818,18 +1030,73 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(THREADS) hc_silu_up_mix_fp8_cuda_kernel(
 }
 #endif
 
+#if defined(TS_DEVICE_CUDA)
+// Match moe_finalize_shared_kernel, including the BF16 rounding before HC injection.
+TS_DEVICE dev::u32x4 hc_finalize_moe(dev::u32x4 shared, int t, int tid, const float* down_accum,
+                                    const uint16_t* gate, int ld_gate) {
+  const float sg = sigmoid_f(load_bf16(gate[static_cast<size_t>(t) * ld_gate]));
+  const float4* row = reinterpret_cast<const float4*>(down_accum + t * 2048) + 2 * tid;
+  const float4 a = row[0], b = row[1];
+  const float acc[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+  dev::u32x4 result;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float lo = load_bf16(static_cast<uint16_t>(shared[i]));
+    const float hi = load_bf16(static_cast<uint16_t>(shared[i] >> 16));
+    result[i] = pack_bf16x2(fmaf(sg, lo, acc[2 * i]), fmaf(sg, hi, acc[2 * i + 1]));
+  }
+  return result;
+}
+#endif
+
+#if defined(TS_DEVICE_HIP)
+TS_DEVICE void hc_prefetch_row(int row, int tid, const void* weights) {
+  const auto* ptr = static_cast<const dev::u32x4*>(weights) + row * 512 + tid;
+#if defined(__HIP_DEVICE_COMPILE__)
+  const dev::u32x4 a = ptr[0], b = ptr[256];
+  __asm__ volatile("" : : "v"(a) : "memory");
+  __asm__ volatile("" : : "v"(b) : "memory");
+#else
+  (void)ptr;
+#endif
+}
+#endif
+
 // Fused HC inject + next grouped RMSNorm: 2 launches -> 1 launch, zero hyper re-read.
 // Grid: (hc_count, tokens), Block: 256.
+template <bool EarlyGain, typename... Finalize>
 TS_GLOBAL void TS_LAUNCH_BOUNDS(256) hc_inject_rmsnorm_kernel(
     uint16_t* hyper, const uint16_t* sub_out, int ld_sub, const uint16_t* inject_logits, int ld_inj,
-    const uint16_t* next_gain, uint16_t* hc_norm_out, int tokens, int hc_count, int width, float eps, float gain_bias) {
+    const uint16_t* next_gain, uint16_t* hc_norm_out, int tokens, int hc_count, int width, float eps, float gain_bias,
+    Finalize... finalize) {
   const int c = static_cast<int>(ts_block_x());
-  const int t = static_cast<int>(ts_block_y());
+#if defined(TS_DEVICE_HIP)
+  constexpr bool Fixed = EarlyGain;
+#else
+  constexpr bool Fixed = false;
+#endif
+  const int t = Fixed ? 0 : static_cast<int>(ts_block_y());
   const int tid = static_cast<int>(ts_thread_x());
-  if (c >= hc_count || t >= tokens) return;
+#if defined(TS_DEVICE_HIP)
+  // Extra workgroups only touch immutable weights, independently of the four residual streams.
+  if constexpr (sizeof...(Finalize) == 1) {
+    static_assert(Fixed);
+    if (c >= 4) {
+      hc_prefetch_row(c - 4, tid, finalize...);
+      return;
+    }
+  }
+#endif
+  if constexpr (Fixed) {
+    hc_count = 4;
+    width = 2048;
+  } else if (c >= hc_count || t >= tokens) return;
 
   const float inv_c = 1.0f / static_cast<float>(hc_count);
-  const float w = 2.0f * sigmoid_f(load_bf16(inject_logits[static_cast<size_t>(t) * ld_inj + c]) * inv_c);
+  const uint16_t logit = inject_logits[static_cast<size_t>(t) * ld_inj + c];
+  auto weight = [&]() { return 2.0f * sigmoid_f(load_bf16(logit) * inv_c); };
+  float w = 0.0f;
+  if constexpr (!Fixed) w = weight();
   const size_t base = (static_cast<size_t>(t) * hc_count + c) * width;
   uint16_t* hp = hyper + base;
   const uint16_t* sp = sub_out + static_cast<size_t>(t) * ld_sub;
@@ -841,8 +1108,20 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) hc_inject_rmsnorm_kernel(
   const int lane = tid % TS_WARP_SIZE;
 
   if (width == 2048) {
+    dev::u32x4 gv;
+    if constexpr (EarlyGain && !Fixed) gv = reinterpret_cast<const dev::u32x4*>(gp)[tid];
     const dev::u32x4 hv = reinterpret_cast<const dev::u32x4*>(hp)[tid];
-    const dev::u32x4 sv = reinterpret_cast<const dev::u32x4*>(sp)[tid];
+    dev::u32x4 sv = reinterpret_cast<const dev::u32x4*>(sp)[tid];
+    if constexpr (Fixed) {
+      gv = reinterpret_cast<const dev::u32x4*>(gp)[tid];
+#if defined(__HIP_DEVICE_COMPILE__)
+      __asm__ volatile("" ::: "memory");
+#endif
+      w = weight();
+    }
+#if defined(TS_DEVICE_CUDA)
+    if constexpr (sizeof...(Finalize)) sv = hc_finalize_moe(sv, t, tid, finalize...);
+#endif
     dev::u32x4 nv;
     nv[0] = pack_bf16x2(fmaf(w, __uint_as_float(sv[0] << 16), __uint_as_float(hv[0] << 16)),
                         fmaf(w, __uint_as_float(sv[0] & 0xffff0000u), __uint_as_float(hv[0] & 0xffff0000u)));
@@ -852,7 +1131,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) hc_inject_rmsnorm_kernel(
                         fmaf(w, __uint_as_float(sv[2] & 0xffff0000u), __uint_as_float(hv[2] & 0xffff0000u)));
     nv[3] = pack_bf16x2(fmaf(w, __uint_as_float(sv[3] << 16), __uint_as_float(hv[3] << 16)),
                         fmaf(w, __uint_as_float(sv[3] & 0xffff0000u), __uint_as_float(hv[3] & 0xffff0000u)));
-    reinterpret_cast<dev::u32x4*>(hp)[tid] = nv;
+    if constexpr (!Fixed) reinterpret_cast<dev::u32x4*>(hp)[tid] = nv;
 
     const float v0 = __uint_as_float(nv[0] << 16), v1 = __uint_as_float(nv[0] & 0xffff0000u);
     const float v2 = __uint_as_float(nv[1] << 16), v3 = __uint_as_float(nv[1] & 0xffff0000u);
@@ -862,22 +1141,35 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) hc_inject_rmsnorm_kernel(
         fmaf(v0, v0, fmaf(v1, v1, fmaf(v2, v2, fmaf(v3, v3, fmaf(v4, v4, fmaf(v5, v5, fmaf(v6, v6, v7 * v7)))))));
     const float wsum = ts_warp_sum(ss);
     if (lane == 0) red[warp] = wsum;
+
+    // On gfx1151 prepare the FP32 factors before the reduction barrier and
+    // defer the residual store so the barrier need not wait for it.
+    float factors[8];
+    auto prepare_gain = [&]() {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        factors[2 * i] = gain_bias + __uint_as_float(gv[i] << 16);
+        factors[2 * i + 1] = gain_bias + __uint_as_float(gv[i] & 0xffff0000u);
+#if defined(__HIP_DEVICE_COMPILE__)
+        if constexpr (Fixed) __asm__ volatile("" : "+v"(factors[2 * i]), "+v"(factors[2 * i + 1]));
+#endif
+      }
+    };
+    if constexpr (Fixed) prepare_gain();
     ts_barrier();
+    if constexpr (Fixed) reinterpret_cast<dev::u32x4*>(hp)[tid] = nv;
     float total = 0.0f;
 #pragma unroll
     for (int i = 0; i < 256 / TS_WARP_SIZE; ++i) total += red[i];
     const float inv = rsqrtf(total * (1.0f / 2048.0f) + eps);
 
-    const dev::u32x4 gv = reinterpret_cast<const dev::u32x4*>(gp)[tid];
+    if constexpr (!EarlyGain) gv = reinterpret_cast<const dev::u32x4*>(gp)[tid];
+    if constexpr (!Fixed) prepare_gain();
     dev::u32x4 ov;
-    ov[0] = pack_bf16x2(v0 * inv * (gain_bias + __uint_as_float(gv[0] << 16)),
-                        v1 * inv * (gain_bias + __uint_as_float(gv[0] & 0xffff0000u)));
-    ov[1] = pack_bf16x2(v2 * inv * (gain_bias + __uint_as_float(gv[1] << 16)),
-                        v3 * inv * (gain_bias + __uint_as_float(gv[1] & 0xffff0000u)));
-    ov[2] = pack_bf16x2(v4 * inv * (gain_bias + __uint_as_float(gv[2] << 16)),
-                        v5 * inv * (gain_bias + __uint_as_float(gv[2] & 0xffff0000u)));
-    ov[3] = pack_bf16x2(v6 * inv * (gain_bias + __uint_as_float(gv[3] << 16)),
-                        v7 * inv * (gain_bias + __uint_as_float(gv[3] & 0xffff0000u)));
+    ov[0] = pack_bf16x2(v0 * inv * factors[0], v1 * inv * factors[1]);
+    ov[1] = pack_bf16x2(v2 * inv * factors[2], v3 * inv * factors[3]);
+    ov[2] = pack_bf16x2(v4 * inv * factors[4], v5 * inv * factors[5]);
+    ov[3] = pack_bf16x2(v6 * inv * factors[6], v7 * inv * factors[7]);
     reinterpret_cast<dev::u32x4*>(op)[tid] = ov;
     return;
   }
@@ -1273,70 +1565,63 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) ple_dilated_conv_update_state_cuda_kernel(
 
 // ---- 3. Sparse MoE (256 experts, top-8, stacked 3D weights) ----
 
+#if defined(TS_DEVICE_HIP)
+// Two 128-thread row reductions in the same four waves. Read each x vector once.
+template <int B>
+TS_GLOBAL void TS_LAUNCH_BOUNDS(128)
+paired_router_sgate_kernel(const uint16_t* w, const uint16_t* x, int ldx,
+                          uint16_t* y, int ldy) {
+  static_assert(TS_WARP_SIZE == 32 && (B == 3 || B == 4));
+  const int r = 2 * ts_block_x(), tid = ts_thread_x();
+  if (r == 256) {
+    router_sgate_rows<B, 1>(w, x, ldx, y, ldy, B, 257, 2048, 256);
+    return;
+  }
+  float a[2][B]{};
+#pragma unroll
+  for (int step = 0; step < 2; ++step) {
+    const int k = tid + step * 128;
+    const auto* wp = reinterpret_cast<const dev::u32x4*>(w) + r * 256 + k;
+    const dev::u32x4 ww[2] = {ts_nt_load(wp), ts_nt_load(wp + 256)};
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+      const auto xv = reinterpret_cast<const dev::u32x4*>(x + size_t(b) * ldx)[k];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          a[j][b] = fmaf(__uint_as_float(ww[j][i] << 16), __uint_as_float(xv[i] << 16), a[j][b]);
+          a[j][b] = fmaf(__uint_as_float(ww[j][i] & 0xffff0000u), __uint_as_float(xv[i] & 0xffff0000u), a[j][b]);
+        }
+      }
+    }
+  }
+  TS_SHARED float partial[4][2 * B];
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+      const float sum = ts_warp_sum(a[j][b]);
+      if (!ts_lane()) partial[ts_warp()][j * B + b] = sum;
+    }
+  }
+  ts_barrier();
+  if (tid < 2 * B) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) sum += partial[i][tid];
+    y[size_t(tid % B) * ldy + r + tid / B] = static_cast<uint16_t>(dev::to_bf16(sum));
+  }
+}
+#endif
+
 // High-CTA BF16 router (+ stacked shared_expert_gate) GEMV:
 // 1 CTA per output row (e.g. 257 CTAs for 256 experts + 1 shared gate), 128 threads splitting K.
 // Reuses weight row across B tokens (B in {1, 2, 3, 4, 8}).
 template <int B>
 TS_GLOBAL void TS_LAUNCH_BOUNDS(128) router_sgate_bf16_kernel(const uint16_t* w, const uint16_t* x, int ldx,
                                                               uint16_t* y, int ldy, int tokens, int n, int k) {
-  const int row = static_cast<int>(ts_block_x());
-  if (row >= n) return;
-  const int tid = static_cast<int>(ts_thread_x());
-  const int warp = tid / TS_WARP_SIZE;
-  const int lane = tid % TS_WARP_SIZE;
-
-  const uint16_t* wrow = w + static_cast<size_t>(row) * k;
-  const int k8 = k >> 3;
-  float acc[B];
-#pragma unroll
-  for (int b = 0; b < B; ++b) acc[b] = 0.0f;
-
-  for (int i = tid; i < k8; i += 128) {
-#if defined(TS_DEVICE_CUDA)
-    const uint4 w0 = __ldcs(reinterpret_cast<const uint4*>(wrow) + i);
-    const dev::u32x4 wv{w0.x, w0.y, w0.z, w0.w};
-#else
-    const dev::u32x4 wv = ts_nt_load(reinterpret_cast<const dev::u32x4*>(wrow) + i);
-#endif
-    const float f0 = __uint_as_float(wv[0] << 16);
-    const float f1 = __uint_as_float(wv[0] & 0xffff0000u);
-    const float f2 = __uint_as_float(wv[1] << 16);
-    const float f3 = __uint_as_float(wv[1] & 0xffff0000u);
-    const float f4 = __uint_as_float(wv[2] << 16);
-    const float f5 = __uint_as_float(wv[2] & 0xffff0000u);
-    const float f6 = __uint_as_float(wv[3] << 16);
-    const float f7 = __uint_as_float(wv[3] & 0xffff0000u);
-#pragma unroll
-    for (int b = 0; b < B; ++b) {
-      if (b < tokens) {
-        const dev::u32x4 xv = reinterpret_cast<const dev::u32x4*>(x + static_cast<size_t>(b) * ldx)[i];
-        float a = acc[b];
-        a = fmaf(f0, __uint_as_float(xv[0] << 16), a);
-        a = fmaf(f1, __uint_as_float(xv[0] & 0xffff0000u), a);
-        a = fmaf(f2, __uint_as_float(xv[1] << 16), a);
-        a = fmaf(f3, __uint_as_float(xv[1] & 0xffff0000u), a);
-        a = fmaf(f4, __uint_as_float(xv[2] << 16), a);
-        a = fmaf(f5, __uint_as_float(xv[2] & 0xffff0000u), a);
-        a = fmaf(f6, __uint_as_float(xv[3] << 16), a);
-        a = fmaf(f7, __uint_as_float(xv[3] & 0xffff0000u), a);
-        acc[b] = a;
-      }
-    }
-  }
-
-  TS_SHARED float red[128 / TS_WARP_SIZE][B];
-#pragma unroll
-  for (int b = 0; b < B; ++b) {
-    const float ws = ts_warp_sum(acc[b]);
-    if (lane == 0) red[warp][b] = ws;
-  }
-  ts_barrier();
-  if (tid < tokens) {
-    float tot = 0.0f;
-#pragma unroll
-    for (int w_i = 0; w_i < 128 / TS_WARP_SIZE; ++w_i) tot += red[w_i][tid];
-    y[static_cast<size_t>(tid) * ldy + row] = static_cast<uint16_t>(dev::to_bf16(tot));
-  }
+  qwen4_detail::router_sgate_rows<B, 1>(w, x, ldx, y, ldy, tokens, n, k, static_cast<int>(ts_block_x()));
 }
 
 #if defined(TS_DEVICE_CUDA)
@@ -1680,14 +1965,7 @@ Status qwen4_hc_silu_up_mix(backend::Stream& stream, const uint16_t* h_norm, con
                    h_norm, hc_down, ld_down, up_w, out, ld_out, tokens, hc_count, width, hc_lowrank);
 }
 
-Status qwen4_hc_silu_up_mix_fp8(backend::Stream& stream, const uint16_t* h_norm, const uint16_t* hc_down, int ld_down,
-                                const MatrixDesc& up_w, uint16_t* out, int ld_out, int tokens, int hc_count, int width,
-                                int hc_lowrank) {
-  if (tokens <= 0 || hc_count <= 0 || width <= 0 || hc_lowrank <= 0) return Status::ok();
-  if (up_w.format != MatrixFormat::kFP8)
-    return invalid_argument("qwen4_hc_silu_up_mix_fp8: expected FP8 matrix");
-  if (hc_lowrank > 512)
-    return unimplemented("qwen4_hc_silu_up_mix_fp8: hc_lowrank %d > 512", hc_lowrank);
+static qwen4_detail::HcFp8Segs hc_fp8_segments(const MatrixDesc& up_w) {
   qwen4_detail::HcFp8Segs seg;
   seg.num = up_w.num_segments;
   for (int i = 0; i < up_w.num_segments && i < kMaxScaleSegments; ++i) {
@@ -1696,6 +1974,48 @@ Status qwen4_hc_silu_up_mix_fp8(backend::Stream& stream, const uint16_t* h_norm,
     seg.row_step[i] = up_w.segments[i].row_step;
     seg.scale[i] = up_w.segments[i].scale;
   }
+  return seg;
+}
+
+#if defined(TS_DEVICE_CUDA) || defined(TS_DEVICE_HIP)
+namespace qwen4_detail {
+Status hc_mix_packed(backend::Stream& s, const uint16_t* norm, const uint16_t* packed, int ld_down,
+                     const MatrixDesc& up, uint16_t* out, int ld_out, int tokens) {
+  const auto seg = hc_fp8_segments(up);
+#if defined(TS_DEVICE_HIP)
+  if (tokens == 1 && ld_down >= 260 && ld_out >= 2048 && up.n == 8192 && up.k == 256 &&
+      up.format == MatrixFormat::kFP8 &&
+      !((reinterpret_cast<uintptr_t>(packed) | reinterpret_cast<uintptr_t>(up.data)) & 15u) &&
+      std::strcmp(device_arch(s), "gfx1151") == 0) {
+    if (up.scales && !(reinterpret_cast<uintptr_t>(up.scales) & 3u))
+      return TS_LAUNCH((hc_mix_packed_kernel<true, true>), dim3(128), dim3(256), 0, s, norm, packed,
+                       static_cast<const uint8_t*>(up.data), static_cast<const float*>(up.scales), seg, out);
+    return TS_LAUNCH(hc_mix_packed_kernel<true>, dim3(128), dim3(256), 0, s, norm, packed,
+                     static_cast<const uint8_t*>(up.data), static_cast<const float*>(up.scales), seg, out);
+  }
+  return TS_LAUNCH(hc_mix_packed_kernel<false>, dim3(128), dim3(256), 0, s, norm, packed,
+                   static_cast<const uint8_t*>(up.data), static_cast<const float*>(up.scales), seg, out);
+#else
+  const auto* w = static_cast<const uint8_t*>(up.data);
+  const auto* scales = static_cast<const float*>(up.scales);
+  if (tokens == 3)
+    return TS_LAUNCH((hc_silu_up_mix_fp8_cuda_kernel<3, 256>), dim3(256), dim3(256), 0, s,
+                     norm, packed, ld_down, w, scales, seg, out, ld_out, 3, 4, 2048, 256);
+  return TS_LAUNCH(hc_mix_packed_t1_cuda_kernel, dim3(256), dim3(256), 0, s, norm, packed, w, scales, seg, out);
+#endif
+}
+}  // namespace qwen4_detail
+#endif
+
+Status qwen4_hc_silu_up_mix_fp8(backend::Stream& stream, const uint16_t* h_norm, const uint16_t* hc_down, int ld_down,
+                                const MatrixDesc& up_w, uint16_t* out, int ld_out, int tokens, int hc_count, int width,
+                                int hc_lowrank) {
+  if (tokens <= 0 || hc_count <= 0 || width <= 0 || hc_lowrank <= 0) return Status::ok();
+  if (up_w.format != MatrixFormat::kFP8)
+    return invalid_argument("qwen4_hc_silu_up_mix_fp8: expected FP8 matrix");
+  if (hc_lowrank > 512)
+    return unimplemented("qwen4_hc_silu_up_mix_fp8: hc_lowrank %d > 512", hc_lowrank);
+  const auto seg = hc_fp8_segments(up_w);
   const uint8_t* wptr = static_cast<const uint8_t*>(up_w.data);
   const float* rscale = static_cast<const float*>(up_w.scales);
 #if defined(TS_DEVICE_CUDA)
@@ -1703,6 +2023,21 @@ Status qwen4_hc_silu_up_mix_fp8(backend::Stream& stream, const uint16_t* h_norm,
   const unsigned bx = static_cast<unsigned>(backend::div_up(width, use_t64 ? 4 : 8));
 #else
   const unsigned bx = static_cast<unsigned>(backend::div_up(width, 8));
+  if ((tokens == 3 || tokens == 4) && hc_count == 4 && width == 2048 && hc_lowrank == 256 &&
+      up_w.n == 8192 && up_w.k == 256 && ld_down >= 256 && ld_out >= 2048 &&
+      out != h_norm && out != hc_down && (reinterpret_cast<uintptr_t>(wptr) & 15u) == 0 &&
+      std::strcmp(device_arch(stream), "gfx1151") == 0) {
+    if (tokens == 3)
+      return TS_LAUNCH((qwen4_detail::hc_silu_up_mix_fp8_kernel<3, true, 256>), dim3(128), dim3(256), 0, stream,
+                       h_norm, hc_down, ld_down, wptr, rscale, seg, out, ld_out, tokens, hc_count, width, hc_lowrank);
+    return TS_LAUNCH((qwen4_detail::hc_silu_up_mix_fp8_kernel<4, true, 256>), dim3(128), dim3(256), 0, stream,
+                     h_norm, hc_down, ld_down, wptr, rscale, seg, out, ld_out, tokens, hc_count, width, hc_lowrank);
+  }
+  if (tokens == 1 && hc_count == 4 && width == 2048 && hc_lowrank == 256 &&
+      up_w.n == 8192 && up_w.k == 256 && ld_down >= hc_lowrank && ld_out >= width &&
+      (reinterpret_cast<uintptr_t>(wptr) & 15u) == 0 && std::strcmp(device_arch(stream), "gfx1151") == 0)
+    return TS_LAUNCH((qwen4_detail::hc_silu_up_mix_fp8_kernel<1, false, 256>), dim3(width / 16), dim3(256), 0, stream,
+                     h_norm, hc_down, ld_down, wptr, rscale, seg, out, ld_out, tokens, hc_count, width, hc_lowrank);
 #endif
   for (int off = 0; off < tokens; off += 8) {
     const int nb = (tokens - off < 8) ? (tokens - off) : 8;
@@ -1769,9 +2104,27 @@ Status qwen4_hc_silu_up_mix_fp8(backend::Stream& stream, const uint16_t* h_norm,
   return Status::ok();
 }
 
+#if defined(TS_DEVICE_CUDA)
+static bool hc_early_gain(backend::Stream& stream, int tokens) {
+  return (tokens == 1 || tokens == 3) && std::strcmp(device_arch(stream), "sm_120") == 0;
+}
+#endif
+
 Status qwen4_hc_inject_rmsnorm(backend::Stream& stream, uint16_t* hyper, const uint16_t* sub_out, int ld_sub,
                                const uint16_t* inject_logits, int ld_inj, const uint16_t* next_gain,
                                uint16_t* hc_norm_out, int tokens, int hc_count, int width, float eps, float gain_bias) {
+#if defined(TS_DEVICE_HIP)
+  const void* ignored = nullptr;
+  return qwen4_hc_inject_rmsnorm(stream, hyper, sub_out, ld_sub, inject_logits, ld_inj, next_gain, hc_norm_out,
+                                tokens, hc_count, width, eps, gain_bias, nullptr, ignored);
+}
+
+Status qwen4_hc_inject_rmsnorm(backend::Stream& stream, uint16_t* hyper, const uint16_t* sub_out, int ld_sub,
+                               const uint16_t* inject_logits, int ld_inj, const uint16_t* next_gain,
+                               uint16_t* hc_norm_out, int tokens, int hc_count, int width, float eps, float gain_bias,
+                               const MatrixDesc* next_down, const void*& prefetched) {
+  prefetched = nullptr;
+#endif
   if (tokens <= 0 || hc_count <= 0 || width <= 0) return Status::ok();
 #if defined(TS_DEVICE_CUDA)
   if (tokens >= 16 && width == 2048 && hc_count == 4 && (ld_sub & 7) == 0 &&
@@ -1783,11 +2136,67 @@ Status qwen4_hc_inject_rmsnorm(backend::Stream& stream, uint16_t* hyper, const u
                      gain_bias);
   }
 #endif
-  return TS_LAUNCH(qwen4_detail::hc_inject_rmsnorm_kernel,
+#if defined(TS_DEVICE_CUDA)
+  if (hc_early_gain(stream, tokens) && width == 2048 && hc_count == 4 && hyper != next_gain) {
+    return TS_LAUNCH((qwen4_detail::hc_inject_rmsnorm_kernel<true>), dim3(4, tokens), dim3(256), 0, stream, hyper,
+                     sub_out, ld_sub, inject_logits, ld_inj, next_gain, hc_norm_out, tokens, hc_count, width, eps,
+                     gain_bias);
+  }
+#endif
+#if defined(TS_DEVICE_HIP)
+  if (tokens == 1 && hc_count == 4 && width == 2048 && ld_sub >= 2048 && ld_inj >= 4 &&
+      hyper && sub_out && inject_logits && next_gain && hc_norm_out &&
+      !((reinterpret_cast<uintptr_t>(hyper) | reinterpret_cast<uintptr_t>(sub_out) |
+         reinterpret_cast<uintptr_t>(next_gain) | reinterpret_cast<uintptr_t>(hc_norm_out)) & 15u) &&
+      std::strcmp(device_arch(stream), "gfx1151") == 0) {
+    auto disjoint = [](const uint16_t* dst, const uint16_t* src, size_t words) {
+      const uintptr_t a = reinterpret_cast<uintptr_t>(dst), b = reinterpret_cast<uintptr_t>(src);
+      return a < b ? b - a >= 8192 * sizeof(uint16_t) : a - b >= words * sizeof(uint16_t);
+    };
+    auto safe = [&](const uint16_t* dst) {
+      return disjoint(dst, sub_out, 2048) && disjoint(dst, inject_logits, 4) && disjoint(dst, next_gain, 8192);
+    };
+    if (safe(hyper) && safe(hc_norm_out) && disjoint(hyper, hc_norm_out, 8192)) {
+      if (next_down && next_down->format == MatrixFormat::kFP8 && next_down->n == 260 && next_down->k == 8192 &&
+          next_down->data && next_down->scales && !(reinterpret_cast<uintptr_t>(next_down->data) & 15u)) {
+        const auto* data = static_cast<const uint16_t*>(next_down->data);
+        constexpr size_t words = kHcPrefetchRows * 8192 / sizeof(uint16_t);
+        if (disjoint(hyper, data, words) && disjoint(hc_norm_out, data, words)) {
+          TS_RETURN_IF_ERROR(check_matrix(*next_down, "HC prefetch"));
+          TS_RETURN_IF_ERROR(TS_LAUNCH((qwen4_detail::hc_inject_rmsnorm_kernel<true, const void*>),
+                                       dim3(4 + kHcPrefetchRows), dim3(256), 0, stream, hyper, sub_out, ld_sub,
+                                       inject_logits, ld_inj, next_gain, hc_norm_out, tokens, hc_count, width,
+                                       eps, gain_bias, next_down->data));
+          prefetched = next_down->data;
+          return Status::ok();
+        }
+      }
+      return TS_LAUNCH((qwen4_detail::hc_inject_rmsnorm_kernel<true>), dim3(4), dim3(256), 0, stream, hyper,
+                       sub_out, ld_sub, inject_logits, ld_inj, next_gain, hc_norm_out, tokens, hc_count, width, eps,
+                       gain_bias);
+    }
+  }
+#endif
+  return TS_LAUNCH((qwen4_detail::hc_inject_rmsnorm_kernel<false>),
                    dim3(static_cast<unsigned>(hc_count), static_cast<unsigned>(tokens)), dim3(256), 0, stream, hyper,
                    sub_out, ld_sub, inject_logits, ld_inj, next_gain, hc_norm_out, tokens, hc_count, width, eps,
                    gain_bias);
 }
+
+#if defined(TS_DEVICE_CUDA)
+Status qwen4_moe_finalize_hc(backend::Stream& stream, uint16_t* hyper, const uint16_t* shared_out, int ld_shared,
+                             const uint16_t* inject, int ld_inj, const uint16_t* next_gain, uint16_t* hc_norm_out,
+                             float eps, const float* down_accum, const uint16_t* gate, int ld_gate) {
+  if (hc_early_gain(stream, 3) && hyper != next_gain) {
+    return TS_LAUNCH((qwen4_detail::hc_inject_rmsnorm_kernel<true, const float*, const uint16_t*, int>),
+                     dim3(4, 3), dim3(256), 0, stream, hyper, shared_out, ld_shared, inject, ld_inj, next_gain,
+                     hc_norm_out, 3, 4, 2048, eps, 1.0f, down_accum, gate, ld_gate);
+  }
+  return TS_LAUNCH((qwen4_detail::hc_inject_rmsnorm_kernel<false, const float*, const uint16_t*, int>),
+                   dim3(4, 3), dim3(256), 0, stream, hyper, shared_out, ld_shared, inject, ld_inj, next_gain,
+                   hc_norm_out, 3, 4, 2048, eps, 1.0f, down_accum, gate, ld_gate);
+}
+#endif
 
 Status qwen4_ple_gate(backend::Stream& stream, const uint16_t* key_normed, const uint16_t* query_normed,
                       const uint16_t* value, int ld_val, uint16_t* gv_out, int tokens, int hc_count, int width) {
@@ -1874,6 +2283,17 @@ Status qwen4_router_sgate_bf16(backend::Stream& stream, const uint16_t* w, const
   if (tokens <= 0 || n <= 0 || k <= 0) return Status::ok();
   if ((k & 7) != 0 || (ldx & 7) != 0)
     return invalid_argument("qwen4_router_sgate_bf16: k=%d ldx=%d must be multiples of 8", k, ldx);
+#if defined(TS_DEVICE_HIP)
+  if ((tokens == 3 || tokens == 4) && n == 257 && k == 2048 && ldx >= k && ldy >= n && w && x && y &&
+      !((reinterpret_cast<uintptr_t>(w) | reinterpret_cast<uintptr_t>(x)) & 15u) &&
+      std::strcmp(device_arch(stream), "gfx1151") == 0) {
+    if (tokens == 3)
+      return TS_LAUNCH(qwen4_detail::paired_router_sgate_kernel<3>, dim3(129), dim3(128), 0, stream,
+                       w, x, ldx, y, ldy);
+    return TS_LAUNCH(qwen4_detail::paired_router_sgate_kernel<4>, dim3(129), dim3(128), 0, stream,
+                     w, x, ldx, y, ldy);
+  }
+#endif
   for (int off = 0; off < tokens; off += 8) {
     const int nb = (tokens - off < 8) ? (tokens - off) : 8;
     const uint16_t* xp = x + static_cast<size_t>(off) * ldx;

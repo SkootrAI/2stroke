@@ -19,21 +19,21 @@ Measured using the `1207` MTP premix weights (`e45bb952`).
 
 | Hardware | Prefill (`512 / 2048 / 4096`) | Decode `1s` (plain) | Decode `1s` (`--spec`) | Decode `4s / 8s` (agg) |
 |---|---:|---:|---:|---:|
-| **AMD Radeon AI PRO R9700** (`gfx1201`) | `2,947 / 3,619 / 3,378` | `119.7` | `189.5-206.8` | `274.5 / 295.5` |
-| **AMD Strix Halo iGPU** (`gfx1151`) | `1,308 / 1,821 / 1,748` | `60.3` | `100.3-106.3` | `170.7 / 199.2` |
-| **Apple M1 Ultra** (Metal) | `918 / 1,103 / 910` | `72.0` | `115.2-117.2` | `170.6 / 166.4` |
-| **NVIDIA DGX Spark** (`GB10`, `sm_121`) | `3,372 / 4,747 / 4,803` | `72.7` | `123.7-125.1` | `209.6 / 300.5` |
-| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`) | `14,397 / 26,012 / 28,314` | `277.3` | `384.7-391.6` | `675.6 / 887.2` |
+| **AMD Radeon AI PRO R9700** (`gfx1201`) | `2,795 / 4,054 / 4,070` | `136.5` | `160.1-231.1` | `274.5 / 295.5` |
+| **AMD Strix Halo iGPU** (`gfx1151`) | `1,311 / 1,983 / 3,181` | `67.8` | `80.5-112.1` | `170.7 / 199.2` |
+| **Apple M1 Ultra** (Metal) | `799 / 895 / 968` | `90.9` | `136.8-150.2` | `170.6 / 166.4` |
+| **NVIDIA DGX Spark** (`GB10`, `sm_121`) | `3,587 / 5,061 / 5,100` | `75.7` | `100.9-128.9` | `209.6 / 300.5` |
+| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`) | `14,093 / 24,689 / 28,777` | `330.3` | `418.6-526.8` | `675.6 / 887.2` |
 
 ### Long-context QSA sparse prefill (`Qwen4-35B-A3B-premix`)
 
-Native Block-4 Sparse Attention (`TS_QWEN4_QSA=1`, default on CUDA and ROCm) vs dense prefill (`TS_QWEN4_QSA=0`), verified with 100% needle-in-a-haystack passkey recall at 16K, 32K, and 64K:
+Native Block-4 Sparse Attention (`TS_QWEN4_QSA=1`, default on CUDA and ROCm), verified with 100% needle-in-a-haystack passkey recall at 16K, 32K, and 64K:
 
-| Hardware | `pp4096` | `pp16384` (QSA OFF -> ON) | `pp32768` (QSA OFF -> ON) |
+| Hardware | `pp4096` | `pp16384` (QSA) | `pp32768` (QSA) |
 |---|---:|---:|---:|
-| **AMD Strix Halo iGPU** (`gfx1151`) | `1,748` | `1,541 -> 1,730` (+12.2%) | `1,322 -> 1,703` (+28.8%) |
-| **NVIDIA DGX Spark** (`GB10`, `sm_121`) | `4,803` | `4,298 -> 4,755` (+10.6%) | `3,657 -> 4,675` (+27.8%) |
-| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`) | `28,314` | `21,732 -> 25,764` (+18.5%) | `17,189 -> 23,978` (+39.5%) |
+| **AMD Strix Halo iGPU** (`gfx1151`) | `3,181` | `3,264` | `3,284` |
+| **NVIDIA DGX Spark** (`GB10`, `sm_121`) | `5,100` | `5,225` | `5,245` |
+| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`) | `28,777` | `28,484` | `28,206` |
 
 *At `pp65536` (64K context) with QSA enabled, prefill stays nearly flat at `22,896 tok/s` on RTX PRO 6000 Blackwell and `1,641 tok/s` on AMD Strix Halo (100% needle recall).*
 
@@ -43,11 +43,11 @@ Native Block-4 Sparse Attention (`TS_QWEN4_QSA=1`, default on CUDA and ROCm) vs 
 
 | Hardware | Prefill (`512 / 2048 / 4096`) | Decode `1s` (plain) | Decode `1s` (`--spec`) | Decode `4s / 8s` (agg) |
 |---|---:|---:|---:|---:|
-| **AMD Radeon AI PRO R9700** (`gfx1201`) | `3,553 / 4,083 / 4,233` | `106.6` | `97.6-107.7` | `253.5 / 350.3` |
-| **AMD Strix Halo iGPU** (`gfx1151`) | `1,347 / 1,698 / 1,630` | `43.0` | `39.2-44.4` | `101.4 / 125.3` |
-| **Apple M1 Ultra** (Metal) | `602 / 682 / 641` | `45.6` | `39.1-49.9` | `85.2 / 108.3` |
-| **NVIDIA DGX Spark** (`GB10`, `sm_121`) | `2,215 / 3,300 / 3,308` | `51.3` | `54.0-62.0` | `103.0 / 142.0` |
-| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`) | `8,678 / 13,541 / 12,724` | `177.3` | `165.6-208.7` | `389.0 / 509.4` |
+| **AMD Radeon AI PRO R9700** (`gfx1201`) | `3,553 / 4,647 / 4,233` | `112.7` | `97.6-107.7` | `253.5 / 350.3` |
+| **AMD Strix Halo iGPU** (`gfx1151`) | `1,347 / 1,745 / 1,630` | `45.2` | `39.2-44.4` | `101.4 / 125.3` |
+| **Apple M1 Ultra** (Metal) | `602 / 698 / 641` | `47.6` | `39.1-49.9` | `85.2 / 108.3` |
+| **NVIDIA DGX Spark** (`GB10`, `sm_121`) | `2,762 / 3,512 / 3,541` | `53.2` | `44.2-103.6` | `113.0 / 158.1` |
+| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`) | `8,297 / 13,583 / 14,054` | `180.3` | `136.8-323.5` | `389.0 / 509.4` |
 
 ---
 
@@ -67,8 +67,8 @@ Native Block-4 Sparse Attention (`TS_QWEN4_QSA=1`, default on CUDA and ROCm) vs 
 
 | Hardware | Prefill (`512 / 2048 / 4096`) | Decode `1s` (plain) | Decode `1s` (`--spec`) | Decode `4s / 8s` (agg) |
 |---|---:|---:|---:|---:|
-| **AMD Radeon AI PRO R9700** (`gfx1201`) | `2,726 / 2,774 / 2,649` | `137.0` | `134.6-136.0` | `318.4 / 408.8` |
-| **AMD Strix Halo iGPU** (`gfx1151`) | `1,691 / 1,735 / 1,534` | `44.5` | `47.8-66.1` | `119.1 / 170.1` |
+| **AMD Radeon AI PRO R9700** (`gfx1201`) | `2,726 / 2,793 / 2,649` | `139.3` | `134.6-136.0` | `318.4 / 408.8` |
+| **AMD Strix Halo iGPU** (`gfx1151`) | `1,691 / 1,784 / 1,534` | `46.7` | `47.8-66.1` | `119.1 / 170.1` |
 | **Apple M1 Ultra** (Metal) | `1,326 / 1,413 / 1,059` | `90.4` | `95.9-102.8` | `195.8 / 262.9` |
 | **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`) | `6,645 / 7,124 / 6,790` | `341.5` | `327.1-354.7` | `839.2 / 1,206.4` |
 
@@ -109,16 +109,6 @@ Native Block-4 Sparse Attention (`TS_QWEN4_QSA=1`, default on CUDA and ROCm) vs 
 
 ---
 
-## Qwen3-8B (BF16, `fp16` KV)
-
-| Hardware | Prefill (`512 / 2048 / 4096`) | Decode `1s` | Decode `4s / 8s` (agg) |
-|---|---:|---:|---:|
-| **AMD Radeon AI PRO R9700** (`gfx1201`) | `5,993 / 6,086 / 5,589` | `36.0` | `140.5 / 256.9` |
-| **AMD Strix Halo iGPU** (`gfx1151`) | `1,706 / 1,611 / 1,562` | `13.1` | `52.0 / 64.2` |
-| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`) | `13,148 / 13,685 / 13,902` | `89.8` | `306.4 / 547.0` |
-
----
-
 ## Qwen3-0.6B (BF16, `fp16` KV)
 
 | Hardware | Prefill (`512 / 2048 / 4096`) | Decode `1s` | Decode `4s / 8s` (agg) |
@@ -127,6 +117,21 @@ Native Block-4 Sparse Attention (`TS_QWEN4_QSA=1`, default on CUDA and ROCm) vs 
 | **AMD Strix Halo iGPU** (`gfx1151`) | `15,869 / 13,437 / 10,720` | `158.0` | `582.3 / 493.9` |
 | **Apple M1 Ultra** (Metal) | `5,244 / 3,930 / 1,771` | `136.0` | `387.5 / 551.2` |
 | **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`) | `23,456 / 78,069 / 69,707` | `672.7` | `2,051.0 / 2,810.2` |
+
+---
+
+## Cached continuation benchmark
+
+Run the same two-turn request with `TS_QWEN4_QSA_CONTINUOUS=0` and `1`, restarting the server between settings. Keep the model, speculation flags, KV format and context limit fixed. Start the server in one terminal and run the benchmark in another.
+
+```sh
+TS_QWEN4_QSA_CONTINUOUS=1 2stroke serve Qwen4-35B-A3B-premix --served-model-name=bench --kv-dtype=turbo4 --max-context=40960 --prefix-cache-headroom=8192 --port=8080
+python3 tools/bench_continuation.py --model bench
+```
+
+The first turn feeds 32,768 tokens and generates 2,048. The next turn appends 4,096 tokens and requests one output token. Normally it reuses 34,815 cached tokens and processes 4,097 because the last sampled token still needs to enter KV. If a speculative round already fed that last delivered token, it reuses 34,816 and processes 4,096. A cache miss or a change in token count during text replay fails the run.
+
+Compare total time for both turns (`ttft_s + decode_s + continuation_s`). Continuous indexing adds decode work that may outweigh the prefill savings. The synthetic repeated text can favor speculative decoding, so also check representative prompts before changing defaults.
 
 ---
 

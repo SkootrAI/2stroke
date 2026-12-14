@@ -24,7 +24,7 @@ struct AttnQsaArgs {
   const uint16_t* q_gain = nullptr;  // [head_dim] BF16 (RMSNorm gain)
   const uint16_t* k_gain = nullptr;  // [head_dim] BF16 (RMSNorm gain)
   uint16_t* k_cache = nullptr;       // [max_seqs][max_blocks][head_dim] BF16 (this layer)
-  float* k_ring = nullptr;           // [max_seqs][4][head_dim] FP32 partial block-4 buffer (this layer)
+  float* k_ring = nullptr;           // [max_seqs][ring_size][head_dim] FP32 partial block-4 buffer (this layer)
   int max_blocks = 0;
   int n_heads = 4;                   // indexer Q heads (4)
   int head_dim = 128;                // indexer head dim (128)
@@ -34,6 +34,7 @@ struct AttnQsaArgs {
   bool update_cache = true;          // true: write newly completed block keys into k_cache
   int32_t* tile_scratch = nullptr;   // pre-allocated device scratch for sparse tile list + counts
   int tile_scratch_ints = 0;         // capacity of tile_scratch in int32_t elements
+  int ring_size = 4;                 // 4 for ordinary prefill, 16 for continuous indexing across verification
 };
 
 struct AttnPrefillArgs {
@@ -53,7 +54,23 @@ struct AttnPrefillArgs {
   float* out_f32 = nullptr;          // tests only: [T][Hq d], the result before the BF16 rounding
   uint16_t* q_codes = nullptr;       // tests only: [T][Hq d]
   AttnQsaArgs qsa;                   // optional QSA block-sparse prefill indexer
+  bool kv_write_only = false;        // Prefill only. Store KV without producing attention output.
 };
+
+inline Status attn_qsa_update_check(const AttnOptions& o, const AttnPrefillArgs& a) {
+  const auto& q = a.qsa;
+  if (q.head_dim != 128 || q.compress_ratio != 4 || q.n_heads != 4 || q.qk_ld < 5 * 128 ||
+      (q.ring_size != 4 && q.ring_size != 16) || q.max_blocks <= 0 || (o.rot_dim != 0 && o.rot_dim != 64))
+    return invalid_argument("QSA update: unsupported index shape or stride");
+  if (a.step.rows <= 0 || a.step.tokens <= 0 || a.step.kv_len <= 0 || a.kv.blocks_per_seq <= 0 ||
+      a.seqs.max_seqs <= 0 || !a.seqs.cap || !a.step.row_seq || !a.step.row_npast || !a.step.row_ntok ||
+      !a.step.row_tok0 || !q.qk || !q.k_cache || !q.k_ring || !a.rope)
+    return invalid_argument("QSA update: missing row metadata or index storage");
+  return Status::ok();
+}
+
+// Update the index only. Uses the device row arrays, so decode graph replays can change slots and positions.
+Status attn_qsa_update(backend::Stream& stream, const AttnOptions& options, const AttnPrefillArgs& args);
 
 // Key-split chunk size: split small-batch verify steps (tokens <= 64) across up to 8 splits
 // so short-context speculative verify saturates high-SM GPUs instead of running 1 warp per Q head.

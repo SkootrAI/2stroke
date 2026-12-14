@@ -34,6 +34,10 @@ struct LinearArgs {
   const void* residual = nullptr;  // [tokens][ld_residual] of y_type, added before the rounding; may be y
   int ld_residual = 0;
   LinearPath path = LinearPath::kAuto;
+#if defined(TWOSTROKE_HAVE_HIP)
+  // Optional device workspace, disjoint from all operands and exclusively available on the launch stream.
+  backend::Buffer* fp8_prefill_scratch = nullptr;
+#endif
 };
 
 Status linear(backend::Stream& stream, const LinearArgs& args);

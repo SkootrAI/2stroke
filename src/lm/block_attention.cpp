@@ -51,7 +51,8 @@ Status BlockAttention::run(backend::Stream& stream, const AttentionArgs& a) {
   if (a.kv.codec != codec_) return internal_error("attention: KV of codec %d, made for %d", a.kv.codec, codec_);
   blocks::AttnKvArgs kv;
   if (pair_.valid()) kv.pair_scales = pair_.as<float>() + static_cast<size_t>(a.kv_layer) * static_cast<size_t>(block_.shape().head_dim);
-  if (!a.step.decode) {
+  if (a.step.decode) TS_RETURN_IF_ERROR(block_.check(a.step));
+  if (!a.step.decode || (a.qsa.qk && a.qsa.update_cache)) {
     if (!workspace_.valid() || a.step.tokens > limits_.max_tokens || a.step.kv_len > limits_.max_context)
       return invalid_argument("attention: a prompt step of %d tokens and %d keys, made for %d and %d", a.step.tokens, a.step.kv_len,
                               limits_.max_tokens, limits_.max_context);
@@ -73,19 +74,23 @@ Status BlockAttention::run(backend::Stream& stream, const AttentionArgs& a) {
     p.out = a.out;
     p.out_ld = a.out_ld;
     p.qsa = a.qsa;
-    return blocks::attn_prefill_kv(stream, block_.shape(), block_.options(), p, kv);
+    p.kv_write_only = a.kv_write_only;
+    if (!a.step.decode) return blocks::attn_prefill_kv(stream, block_.shape(), block_.options(), p, kv);
+    TS_RETURN_IF_ERROR(blocks::attn_qsa_update(stream, block_.options(), p));
   }
   blocks::AttnLayer layer;
   layer.kv_layer = a.kv_layer;
   layer.q_gain = a.q_gain;
   layer.k_gain = a.k_gain;
-  TS_RETURN_IF_ERROR(block_.check(a.step));
   blocks::KvView kv_view = a.kv;
   kv_view.heads = block_.shape().kv_heads;
   kv_view.head_dim = block_.shape().head_dim;
   blocks::AttnArgs da = block_.args(a.step, a.seqs, kv_view, layer, a.qkv, a.qkv_ld, a.out, a.out_ld);
   da.k_off = a.k_off;
   da.v_off = a.v_off;
+#if defined(TWOSTROKE_HAVE_HIP)
+  kv.prefetch = a.prefetch;
+#endif
   return blocks::attn_decode_kv(stream, block_.shape(), block_.options(), da, kv);
 }
 

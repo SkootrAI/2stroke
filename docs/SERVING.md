@@ -38,6 +38,7 @@
 | Flag | Default | Valid options | Description |
 |---|---|---|---|
 | `--prefix-cache` | `true` | `true \| false` | Retain idle conversation KV state for follow-up turns |
+| `--prefix-cache-headroom` | `2048` | `0..16777216` | Extra tokens to reserve per cacheable sequence for follow-up prompts and replies when KV space permits. Larger reservations can reduce concurrency. |
 | `--prefix-cache-ttl` | `30` | `0..10080` (minutes) | Idle prefix-cache lifetime (`0` evicts only under memory pressure) |
 | `--tenant-header` | `X-2stroke-Tenant` | HTTP header name | Header used to scope prefix-cache entries per tenant |
 | `--tenant-from-user` | `true` | `true \| false` | Fall back to the OpenAI `user` field when the tenant header is absent |
@@ -53,6 +54,8 @@
 | `--spec-max-batch` | `8` | `1..16` | Maximum active decode batch size for speculative rounds |
 | `--spec-default` | follows `--spec` | `true \| false` | Whether requests use speculation by default (can be overridden per request) |
 | `--spec-truncated` | `true` | `true \| false` | Allow truncated speculative verification batches |
+
+Qwen4 only loads draft weights and reserves the extra KV layer when speculation is enabled at startup. Use `--spec --spec-default=false` to keep the drafter available for individual requests.
 
 ### Vision, video, grammar & logging
 
@@ -136,10 +139,11 @@ When a reasoning budget is reached, 2stroke closes the thinking block cleanly an
 | `HIP_ENABLE_DEFERRED_LOADING` | `0` (set by 2stroke on HIP) | Disables deferred HIP kernel loading to avoid first-use stalls; explicit env value overrides. |
 | `HSA_ENABLE_SDMA` | `0` (set by 2stroke on HIP) | Disables ROCm SDMA engines for H2D/D2H copies to avoid GFX1201 queue hangs; explicit env value overrides. |
 | `TS_QWEN4_QSA` | `1` (on CUDA, ROCm, Metal) | Enables Qwen4 QSA block-4 sparse prefill (`0` forces dense prefill). |
+| `TS_QWEN4_QSA_CONTINUOUS` | `0` | Experimental. Set to `1` to index decoded and verified tokens for later sparse prefills. Adds work to decode. Requires QSA and prefix reuse to benefit subsequent requests. |
 | `TS_PROMPT_LOOKUP` | `-1` (disabled) | Enables prompt-lookup speculative drafting when set `>= 0`. |
-| `TS_DRAFT_HEAD_ROWS` | auto | Overrides draft LM head row chunking for Qwen4 MTP. |
+| `TS_DRAFT_HEAD_ROWS` | 65536 for Qwen4 | Limits greedy Qwen4 MTP proposals to the first rows of the vocabulary. Positive limits below the vocabulary size round down to a multiple of 256, with a minimum of 1024. Use `0` for the full head. Sampled proposals and target verification use the full vocabulary. |
 | `TS_MTL_GQA_DECODE` | auto | Overrides Metal GQA decode kernel selection. |
-| `TS_MTL_EARLY_FLUSH` | `0` | Flushes Metal command buffers earlier during decode (`1` enables). |
+| `TS_MTL_EARLY_FLUSH` | `1` | Flushes Metal command buffers earlier during decode (`0` disables). |
 | `TS_MTL_PROFILE` | `0` | Enables Metal per-pass timing output (`1` enables). |
 | `TWOSTROKE_INKLING_DENSE` | unset | Forces dense path for Inkling 2 Mini when set. |
 | `TWOSTROKE_HEAP_KEEP` | unset | Keeps host heap allocations across resets when set. |

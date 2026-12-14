@@ -35,9 +35,9 @@ struct GdnArgs {
   void* fixed_data = nullptr;    // per-sequence fixed state buffer base
   size_t fixed_stride = 0;       // bytes per sequence in fixed_data
   size_t layer_state_offset = 0; // byte offset of this GDN layer inside a sequence's fixed state
-  // Optional per-token state checkpoint buffer for speculative verify (row 0 only).
-  // When non-null, post-step state after token t in [0, save_max_steps) is written at
-  // save_steps + t * save_step_stride + layer_state_offset.
+  // Optional speculative scratch, with save_max_steps strides per batch row.
+  // Replay backends store convolution checkpoints and opaque recurrence records
+  // for 1..5 proposals plus the anchor. Commit them with gdn_commit_replay.
   void* save_steps = nullptr;
   size_t save_step_stride = 0;
   int save_max_steps = 0;
@@ -65,6 +65,14 @@ struct GdnArgs {
 };
 
 Status gdn_forward(backend::Stream& stream, const GdnArgs& args);
+#if defined(TWOSTROKE_HAVE_HIP)
+// Full T1 step including convolution. On success with launched == false, no kernel was queued.
+Status try_gdn_recur_norm(backend::Stream& stream, const GdnArgs& args, bool& launched);
+struct MatrixDesc;
+// Optional T1 step plus FP8 projection. The matrix must stay immutable through stream completion and graph replay.
+Status try_gdn_prefetch(backend::Stream& stream, const GdnArgs& args, const MatrixDesc& w,
+                        uint16_t* y, int ldy, bool& launched);
+#endif
 
 // Elementwise in-place sigmoid output gate: y[t, i] = y[t, i] * sigmoid(gate[t, i]), BF16 -> BF16.
 Status apply_silu_gate(backend::Stream& stream, uint16_t* y, int ldy, const uint16_t* gate, int ldg, int tokens, int width);

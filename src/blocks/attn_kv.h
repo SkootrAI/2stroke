@@ -19,6 +19,9 @@ enum KvKernelFormat : int {
 
 struct AttnKvArgs {
   const float* pair_scales = nullptr;  // [d] FP32, for a format that has them (kv_pair_scales)
+#if defined(TWOSTROKE_HAVE_HIP)
+  AttnPrefetch* prefetch = nullptr;
+#endif
 };
 
 // "fp16", "fp16+int8", ...; "" for a number that is no format.

@@ -45,13 +45,6 @@ inline float e4m3_raw_f(uint8_t b) {
 inline float e4m3_f(uint8_t b) {
   return e4m3_raw_f(b) * 256.0f;
 }
-inline half4 e4m3x4_to_h4_raw(uint32_t w) {
-  const ushort4 u = ushort4(as_type<uchar4>(w));
-  return as_type<half4>(ushort4(((u & 0x7fu) << 7) | ((u & 0x80u) << 8)));
-}
-inline uint32_t pack_bf16x2(float a, float b) {
-  return uint32_t(f32_to_bf16(a)) | (uint32_t(f32_to_bf16(b)) << 16);
-}
 inline half4 bf16x4_to_h4(uint2 v) {
   return half4(as_type<float4>(uint4(v.x << 16, v.x & 0xffff0000u, v.y << 16, v.y & 0xffff0000u)));
 }
@@ -115,6 +108,66 @@ kernel void moe_topk_sg_k(device const uint16_t* logits [[buffer(0)]],
     for (int k = 0; k < p.top_k; ++k) {
       topk_ids[size_t(t) * p.top_k + k] = ids[k];
       topk_weights[size_t(t) * p.top_k + k] = bf16_to_f32(f32_to_bf16(vals[k] * norm));
+    }
+  }
+}
+
+// Qwen4 uses all eight entries in each lane. Select the maximum across lanes,
+// then the smallest expert index at that probability to preserve tie order.
+kernel void moe_topk_256_k(device const uint16_t* logits [[buffer(0)]],
+                          device int32_t* topk_ids [[buffer(1)]],
+                          device float* topk_weights [[buffer(2)]],
+                          constant MoeTopkP& p [[buffer(3)]],
+                          uint lane [[thread_index_in_simdgroup]],
+                          uint bid [[threadgroup_position_in_grid]]) {
+  const int t = int(bid);
+  if (t >= p.tokens) return;
+  device const uint16_t* lp = logits + size_t(t) * p.ld_logits;
+  float v[8];
+  float mx = -1e38f;
+  for (int i = 0; i < 8; ++i) {
+    const int e = int(lane) + i * 32;
+    const float lv = (e < 256) ? bf16_to_f32(lp[e]) : -1e38f;
+    v[i] = lv;
+    mx = max(mx, lv);
+  }
+  const float gmax = simd_max(mx);
+  float esum = 0.0f;
+  for (int i = 0; i < 8; ++i) {
+    const int e = int(lane) + i * 32;
+    const float ev = (e < 256) ? exp(v[i] - gmax) : 0.0f;
+    v[i] = ev;
+    esum += ev;
+  }
+  const float inv = 1.0f / simd_sum(esum);
+  for (int i = 0; i < 8; ++i) {
+    const int e = int(lane) + i * 32;
+    v[i] = (e < 256) ? (v[i] * inv) : -2.0f;
+  }
+  int32_t ids[8];
+  float vals[8];
+  float w_tot = 0.0f;
+  #pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    float bv = -2.0f;
+    int32_t be = 256;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int e = int(lane) + i * 32;
+      if (v[i] > bv || (v[i] == bv && e < be)) { bv = v[i]; be = e; }
+    }
+    const float gv = simd_max(bv);
+    const int32_t ge = simd_min(bv == gv ? be : 256);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i)
+      if (int(lane) + i * 32 == ge) v[i] = -2.0f;
+    if (lane == 0) { ids[k] = ge; vals[k] = gv; w_tot += gv; }
+  }
+  if (lane == 0) {
+    const float norm = (p.norm_topk_prob && w_tot > 0.0f) ? (1.0f / w_tot) : 1.0f;
+    for (int k = 0; k < 8; ++k) {
+      topk_ids[size_t(t) * 8 + k] = ids[k];
+      topk_weights[size_t(t) * 8 + k] = bf16_to_f32(f32_to_bf16(vals[k] * norm));
     }
   }
 }
@@ -480,7 +533,8 @@ kernel void moe_gate_up_k(device const uint16_t* x [[buffer(0)]],
 
 // 16-lane sub-SIMD NVFP4 gate_up + SiLU for M=1 decode (16 rows/TG, 2 rows/SIMD, 5 KB SRAM, zero cross-SIMD barriers).
 // Grid: (ceil(moe_ffn / 16), tokens * top_k), TG: 256 (8 SIMDs x 2 sub-groups of 16 lanes).
-kernel void moe_gate_up_sub16_k(device const uint16_t* x [[buffer(0)]],
+template <bool Fixed>
+kernel void moe_gate_up_sub16_impl(device const uint16_t* x [[buffer(0)]],
                                 device const uint8_t* w_data [[buffer(1)]],
                                 device const uint8_t* w_scales [[buffer(2)]],
                                 device const float* w_gscales [[buffer(3)]],
@@ -493,13 +547,15 @@ kernel void moe_gate_up_sub16_k(device const uint16_t* x [[buffer(0)]],
                                 uint simd_id [[simdgroup_index_in_threadgroup]]) {
   threadgroup half s_x[2048];
   threadgroup half2 lut_s[256];
+  const int K = Fixed ? 2048 : p.K;
+  const int ffn = Fixed ? 512 : p.moe_ffn;
   const int tk = int(bid.y);
-  if (tk >= p.tokens * p.top_k) return;
-  const int t = tk / p.top_k;
+  if (!Fixed && tk >= p.tokens * p.top_k) return;
+  const int t = Fixed ? 0 : tk / p.top_k;
   lut_s[tid] = half2(half(kE2M1[tid & 15u]), half(kE2M1[(tid >> 4) & 15u]));
   device const uint4* xp8 = reinterpret_cast<device const uint4*>(x + size_t(t) * p.ldx);
   threadgroup half4* sx4 = reinterpret_cast<threadgroup half4*>(s_x);
-  const int K8 = p.K >> 3;
+  const int K8 = K >> 3;
   for (int c = int(tid); c < K8; c += 256) {
     const uint4 xv = xp8[c];
     sx4[2 * c + 0] = bf16x4_to_h4(uint2(xv.x, xv.y));
@@ -510,22 +566,22 @@ kernel void moe_gate_up_sub16_k(device const uint16_t* x [[buffer(0)]],
   const int sub_id = int(simd_id) * 2 + int(simd_lane >> 4);
   const int sub_lane = int(simd_lane & 15u);
   const int m = int(bid.x) * 16 + sub_id;
-  if (m >= p.moe_ffn) return;
+  if (!Fixed && m >= ffn) return;
 
   const int e = topk_ids[tk];
-  const int N = 2 * p.moe_ffn;
-  const int nb = p.K / 16;
-  device const uint8_t* wc = w_data + size_t(e) * N * (p.K / 2);
+  const int N = 2 * ffn;
+  const int nb = K / 16;
+  device const uint8_t* wc = w_data + size_t(e) * N * (K / 2);
   device const uint8_t* ws = w_scales + size_t(e) * N * nb;
   const float gs256 = w_gscales[e] * 256.0f;
 
   float acc_g = 0.0f, acc_u = 0.0f;
   if ((nb & 1) == 0) {
     const int nb2 = nb >> 1;
-    device const uint4* wg4 = reinterpret_cast<device const uint4*>(wc + size_t(m) * (p.K / 2));
-    device const uint4* wu4 = reinterpret_cast<device const uint4*>(wc + size_t(p.moe_ffn + m) * (p.K / 2));
+    device const uint4* wg4 = reinterpret_cast<device const uint4*>(wc + size_t(m) * (K / 2));
+    device const uint4* wu4 = reinterpret_cast<device const uint4*>(wc + size_t(ffn + m) * (K / 2));
     device const uint16_t* wsg2 = reinterpret_cast<device const uint16_t*>(ws + size_t(m) * nb);
-    device const uint16_t* wsu2 = reinterpret_cast<device const uint16_t*>(ws + size_t(p.moe_ffn + m) * nb);
+    device const uint16_t* wsu2 = reinterpret_cast<device const uint16_t*>(ws + size_t(ffn + m) * nb);
     for (int b2 = sub_lane; b2 < nb2; b2 += 16) {
       const uint4 pg = wg4[b2];
       const uint4 pu = wu4[b2];
@@ -558,10 +614,10 @@ kernel void moe_gate_up_sub16_k(device const uint16_t* x [[buffer(0)]],
       acc_u = fma(bsu0, su0, fma(bsu1, su1, acc_u));
     }
   } else {
-    device const uint2* wg2 = reinterpret_cast<device const uint2*>(wc + size_t(m) * (p.K / 2));
-    device const uint2* wu2 = reinterpret_cast<device const uint2*>(wc + size_t(p.moe_ffn + m) * (p.K / 2));
+    device const uint2* wg2 = reinterpret_cast<device const uint2*>(wc + size_t(m) * (K / 2));
+    device const uint2* wu2 = reinterpret_cast<device const uint2*>(wc + size_t(ffn + m) * (K / 2));
     device const uint8_t* wsg = ws + size_t(m) * nb;
-    device const uint8_t* wsu = ws + size_t(p.moe_ffn + m) * nb;
+    device const uint8_t* wsu = ws + size_t(ffn + m) * nb;
     for (int b = sub_lane; b < nb; b += 16) {
       const float bsg = e4m3_raw_f(wsg[b]) * gs256;
       const float bsu = e4m3_raw_f(wsu[b]) * gs256;
@@ -591,8 +647,18 @@ kernel void moe_gate_up_sub16_k(device const uint16_t* x [[buffer(0)]],
   acc_u += simd_shuffle_xor(acc_u, 4);
   acc_u += simd_shuffle_xor(acc_u, 2);
   acc_u += simd_shuffle_xor(acc_u, 1);
-  if (sub_lane == 0) act[size_t(tk) * p.moe_ffn + m] = f32_to_bf16(silu_f(acc_g) * acc_u);
+  if (sub_lane == 0) act[size_t(tk) * ffn + m] = f32_to_bf16(silu_f(acc_g) * acc_u);
 }
+
+template [[host_name("moe_gate_up_sub16_k")]]
+kernel void moe_gate_up_sub16_impl<false>(
+    device const uint16_t*, device const uint8_t*, device const uint8_t*, device const float*,
+    device const int32_t*, device uint16_t*, constant MoeGuP&, uint2, uint, uint, uint);
+
+template [[host_name("moe_gate_up_sub16_fixed_k")]]
+kernel void moe_gate_up_sub16_impl<true>(
+    device const uint16_t*, device const uint8_t*, device const uint8_t*, device const float*,
+    device const int32_t*, device uint16_t*, constant MoeGuP&, uint2, uint, uint, uint);
 
 // 16-lane sub-SIMD NF4_g64 gate_up + SiLU for M=1 decode (16 rows/TG, 2 rows/SIMD, 1 E4M3 scale per 64 weights).
 // Grid: (ceil(moe_ffn / 16), tokens * top_k), TG: 256 (8 SIMDs x 2 sub-groups of 16 lanes).
@@ -806,30 +872,34 @@ kernel void moe_down_combine_k(device const uint16_t* act [[buffer(0)]],
   }
 }
 
-// 8-lane sub-SIMD NVFP4 down_proj + combine for M=1 decode (32 rows/TG, 4 rows/SIMD, 4x fewer s_act loads).
+// 8-lane sub-SIMD NVFP4 down_proj + combine for small batches (32 rows/TG, 4 rows/SIMD, 4x fewer s_act loads).
 // Grid: (ceil(width / 32), tokens), TG: 256 (8 SIMDs x 4 sub-groups of 8 lanes).
-kernel void moe_down_combine_sub8_k(device const uint16_t* act [[buffer(0)]],
-                                    device const uint8_t* w_data [[buffer(1)]],
-                                    device const uint8_t* w_scales [[buffer(2)]],
-                                    device const float* w_gscales [[buffer(3)]],
-                                    device const int32_t* topk_ids [[buffer(4)]],
-                                    device const float* topk_weights [[buffer(5)]],
-                                    device const uint16_t* shared_out [[buffer(6)]],
-                                    device const uint16_t* shared_gate [[buffer(7)]],
-                                    device uint16_t* out [[buffer(8)]],
-                                    constant MoeDownP& p [[buffer(9)]],
-                                    uint2 bid [[threadgroup_position_in_grid]],
-                                    uint tid [[thread_index_in_threadgroup]],
-                                    uint simd_lane [[thread_index_in_simdgroup]],
-                                    uint simd_id [[simdgroup_index_in_threadgroup]]) {
-  threadgroup half s_act[8192];
+template <bool Fixed>
+kernel void moe_down_combine_sub8_impl(device const uint16_t* act [[buffer(0)]],
+                                       device const uint8_t* w_data [[buffer(1)]],
+                                       device const uint8_t* w_scales [[buffer(2)]],
+                                       device const float* w_gscales [[buffer(3)]],
+                                       device const int32_t* topk_ids [[buffer(4)]],
+                                       device const float* topk_weights [[buffer(5)]],
+                                       device const uint16_t* shared_out [[buffer(6)]],
+                                       device const uint16_t* shared_gate [[buffer(7)]],
+                                       device uint16_t* out [[buffer(8)]],
+                                       constant MoeDownP& p [[buffer(9)]],
+                                       uint2 bid [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]],
+                                       uint simd_lane [[thread_index_in_simdgroup]],
+                                       uint simd_id [[simdgroup_index_in_threadgroup]]) {
+  const int width = Fixed ? 2048 : p.width;
+  const int moe_ffn = Fixed ? 512 : p.moe_ffn;
+  const int top_k = Fixed ? 8 : p.top_k;
+  threadgroup half s_act[Fixed ? 4096 : 8192];
   threadgroup half2 lut_s[256];
   const int t = int(bid.y);
-  if (t >= p.tokens) return;
+  if (!Fixed && t >= p.tokens) return;
   lut_s[tid] = half2(half(kE2M1[tid & 15u]), half(kE2M1[(tid >> 4) & 15u]));
-  device const uint4* ap8 = reinterpret_cast<device const uint4*>(act + size_t(t) * p.top_k * p.moe_ffn);
+  device const uint4* ap8 = reinterpret_cast<device const uint4*>(act + size_t(t) * top_k * moe_ffn);
   threadgroup half4* sa4 = reinterpret_cast<threadgroup half4*>(s_act);
-  const int tot8 = (p.top_k * p.moe_ffn) >> 3;
+  const int tot8 = (top_k * moe_ffn) >> 3;
   for (int c = int(tid); c < tot8; c += 256) {
     const uint4 av = ap8[c];
     sa4[2 * c + 0] = half4(half(as_type<float>(av.x << 16)), half(as_type<float>(av.x & 0xffff0000u)),
@@ -842,21 +912,21 @@ kernel void moe_down_combine_sub8_k(device const uint16_t* act [[buffer(0)]],
   const int sub_id = int(simd_id) * 4 + int(simd_lane >> 3);
   const int sub_lane = int(simd_lane & 7u);
   const int d = int(bid.x) * 32 + sub_id;
-  if (d >= p.width) return;
+  if (!Fixed && d >= width) return;
 
-  const int nb = p.moe_ffn / 16;
+  const int nb = moe_ffn / 16;
   const int nb2 = nb >> 1;
-  const size_t rc = size_t(p.moe_ffn / 2);
+  const size_t rc = size_t(moe_ffn / 2);
   const size_t rs = size_t(nb);
   float lane_acc = 0.0f;
-  for (int k = 0; k < p.top_k; ++k) {
-    const int tk = t * p.top_k + k;
+  for (int k = 0; k < top_k; ++k) {
+    const int tk = t * top_k + k;
     const int e = topk_ids[tk];
     const float w_tok = topk_weights[tk] * w_gscales[e] * 256.0f;
-    const size_t row_idx = size_t(e) * p.width + d;
+    const size_t row_idx = size_t(e) * width + d;
     device const uint4* wc4 = reinterpret_cast<device const uint4*>(w_data + row_idx * rc);
     device const uint16_t* ws2 = reinterpret_cast<device const uint16_t*>(w_scales + row_idx * rs);
-    threadgroup const half4* sak = sa4 + k * (p.moe_ffn >> 2);
+    threadgroup const half4* sak = sa4 + k * (moe_ffn >> 2);
     for (int b2 = sub_lane; b2 < nb2; b2 += 8) {
       const uint16_t sp = ws2[b2];
       const float bs0 = e4m3_raw_f(uint8_t(sp & 0xffu)) * w_tok;
@@ -889,9 +959,22 @@ kernel void moe_down_combine_sub8_k(device const uint16_t* act [[buffer(0)]],
   }
 }
 
+template [[host_name("moe_down_combine_sub8_k")]]
+kernel void moe_down_combine_sub8_impl<false>(
+    device const uint16_t*, device const uint8_t*, device const uint8_t*, device const float*,
+    device const int32_t*, device const float*, device const uint16_t*, device const uint16_t*,
+    device uint16_t*, constant MoeDownP&, uint2, uint, uint, uint);
+
+template [[host_name("moe_down_combine_t3_fixed_k")]]
+kernel void moe_down_combine_sub8_impl<true>(
+    device const uint16_t*, device const uint8_t*, device const uint8_t*, device const float*,
+    device const int32_t*, device const float*, device const uint16_t*, device const uint16_t*,
+    device uint16_t*, constant MoeDownP&, uint2, uint, uint, uint);
+
 // High-occupancy 1-token NVFP4 down_proj + combine (8 rows/TG, 16 lanes/row, 1 KB SRAM, zero s_act).
 // Grid: (width / 8, 1), TG: 128 (4 SIMDs x 2 sub-groups of 16 lanes).
-kernel void moe_down_combine_t1_fast_k(device const uint16_t* act [[buffer(0)]],
+template <bool Fixed>
+kernel void moe_down_combine_t1_impl(device const uint16_t* act [[buffer(0)]],
                                        device const uint8_t* w_data [[buffer(1)]],
                                        device const uint8_t* w_scales [[buffer(2)]],
                                        device const float* w_gscales [[buffer(3)]],
@@ -913,20 +996,24 @@ kernel void moe_down_combine_t1_fast_k(device const uint16_t* act [[buffer(0)]],
   const int sub_id = int(simd_id) * 2 + int(simd_lane >> 4);
   const int sub_lane = int(simd_lane & 15u);
   const int d = int(bid.x) * 8 + sub_id;
-  if (d >= p.width) return;
+  // Qwen4 decode has exactly one 32-weight pair per lane per expert.
+  const int width = Fixed ? 2048 : p.width;
+  const int ffn = Fixed ? 512 : p.moe_ffn;
+  const int top_k = Fixed ? 8 : p.top_k;
+  if (d >= width) return;
 
-  const int nb = p.moe_ffn / 16;
+  const int nb = ffn / 16;
   const int nb2 = nb >> 1;
-  const size_t rc = size_t(p.moe_ffn / 2);
+  const size_t rc = size_t(ffn / 2);
   const size_t rs = size_t(nb);
   float lane_acc = 0.0f;
-  for (int k = 0; k < p.top_k; ++k) {
+  for (int k = 0; k < top_k; ++k) {
     const int e = topk_ids[k];
     const float w_tok = topk_weights[k] * w_gscales[e] * 256.0f;
-    const size_t row_idx = size_t(e) * p.width + d;
+    const size_t row_idx = size_t(e) * width + d;
     device const uint4* wc4 = reinterpret_cast<device const uint4*>(w_data + row_idx * rc);
     device const uint16_t* ws2 = reinterpret_cast<device const uint16_t*>(w_scales + row_idx * rs);
-    device const uint4* ap8 = reinterpret_cast<device const uint4*>(act + size_t(k) * p.moe_ffn);
+    device const uint4* ap8 = reinterpret_cast<device const uint4*>(act + size_t(k) * ffn);
     for (int b2 = sub_lane; b2 < nb2; b2 += 16) {
       const uint16_t sp = ws2[b2];
       const float bs0 = e4m3_raw_f(uint8_t(sp & 0xffu)) * w_tok;
@@ -970,6 +1057,18 @@ kernel void moe_down_combine_t1_fast_k(device const uint16_t* act [[buffer(0)]],
     out[d] = f32_to_bf16(acc);
   }
 }
+
+template [[host_name("moe_down_combine_t1_fast_k")]]
+kernel void moe_down_combine_t1_impl<false>(
+    device const uint16_t*, device const uint8_t*, device const uint8_t*, device const float*,
+    device const int32_t*, device const float*, device const uint16_t*, device const uint16_t*,
+    device uint16_t*, constant MoeDownP&, uint2, uint, uint, uint);
+
+template [[host_name("moe_down_combine_t1_fixed_k")]]
+kernel void moe_down_combine_t1_impl<true>(
+    device const uint16_t*, device const uint8_t*, device const uint8_t*, device const float*,
+    device const int32_t*, device const float*, device const uint16_t*, device const uint16_t*,
+    device uint16_t*, constant MoeDownP&, uint2, uint, uint, uint);
 
 // 8-lane sub-SIMD NF4_g64 down_proj + combine (32 rows/TG, 4 rows/SIMD, 1 E4M3 scale per 64 weights).
 kernel void moe_down_combine_sub8_nf4g64_k(device const uint16_t* act [[buffer(0)]],
@@ -1269,58 +1368,53 @@ kernel void moe_pack_smallb_k(device const int32_t* topk_ids [[buffer(0)]],
 }
 
 // Small-B (B = 2..16) expert-grouped NVFP4 gate_up + SiLU:
-// Loads each unique active expert's weights ONCE and multiplies against up to 4 tokens sharing that expert.
+// Loads each active expert's weights once per chunk of up to three routed slots.
 // Grid: (ceil(moe_ffn / 16), tokens * top_k), TG: 256 (8 SIMDs x 2 sub-groups of 16 lanes).
 struct SmallbGuP { int32_t ldx, moe_ffn, K, top_k; };
-kernel void moe_gate_up_smallb_k(device const uint16_t* x [[buffer(0)]],
-                                 device const uint8_t* w_data [[buffer(1)]],
-                                 device const uint8_t* w_scales [[buffer(2)]],
-                                 device const float* w_gscales [[buffer(3)]],
-                                 device const int32_t* expert_offsets [[buffer(4)]],
-                                 device const int32_t* expert_tks [[buffer(5)]],
-                                 device uint16_t* act [[buffer(6)]],
-                                 constant SmallbGuP& p [[buffer(7)]],
-                                 uint2 bid [[threadgroup_position_in_grid]],
-                                 uint tid [[thread_index_in_threadgroup]],
-                                 uint simd_lane [[thread_index_in_simdgroup]],
-                                 uint simd_id [[simdgroup_index_in_threadgroup]]) {
-  const int n_active = expert_offsets[0];
-  if (int(bid.y) >= n_active) return;
-
-  const int32_t desc = expert_offsets[1 + int(bid.y)];
-  const int e = (desc >> 16) & 0xffff;
-  const int start = (desc >> 8) & 0xff;
-  const int count = desc & 0xff;
-
-  threadgroup half s_x[3][2048];
-  threadgroup half2 lut_s[256];
-  threadgroup int32_t s_tk[3];
+// Packed groups stage slot indices in threadgroup memory. The T3 leader
+// enumerates its ballot in the same order, with private indices per thread.
+template <bool Leader, typename SlotPtr>
+inline void moe_gate_up_smallb_rows(device const uint16_t* x, device const uint8_t* w_data,
+                                   device const uint8_t* w_scales, device const float* w_gscales,
+                                   device const int32_t* expert_tks, device uint16_t* act,
+                                   constant SmallbGuP& p, uint2 bid, uint tid, uint simd_lane, uint simd_id,
+                                   int e, int start, int count, uint peers, SlotPtr s_tk,
+                                   threadgroup half (*s_x)[2048], threadgroup half2* lut_s) {
+  const int K = Leader ? 2048 : p.K;
+  const int ffn = Leader ? 512 : p.moe_ffn;
+  const int top_k = Leader ? 8 : p.top_k;
   lut_s[tid] = half2(half(kE2M1[tid & 15u]), half(kE2M1[(tid >> 4) & 15u]));
 
   const int sub_id = int(simd_id) * 2 + int(simd_lane >> 4);
   const int sub_lane = int(simd_lane & 15u);
   const int m = int(bid.x) * 16 + sub_id;
 
-  const int N = 2 * p.moe_ffn;
-  const int nb = p.K >> 4;
+  const int N = 2 * ffn;
+  const int nb = K >> 4;
   const int nb2 = nb >> 1;
-  const int K8 = p.K >> 3;
-  device const uint8_t* wc = w_data + size_t(e) * N * (p.K >> 1);
+  const int K8 = K >> 3;
+  device const uint8_t* wc = w_data + size_t(e) * N * (K >> 1);
   device const uint8_t* ws = w_scales + size_t(e) * N * nb;
   const float gs256 = w_gscales[e] * 256.0f;
-  const int mr = (m < p.moe_ffn) ? m : (p.moe_ffn - 1);
-  device const uint4* wg4 = reinterpret_cast<device const uint4*>(wc + size_t(mr) * (p.K >> 1));
-  device const uint4* wu4 = reinterpret_cast<device const uint4*>(wc + size_t(p.moe_ffn + mr) * (p.K >> 1));
+  const int mr = (m < ffn) ? m : (ffn - 1);
+  device const uint4* wg4 = reinterpret_cast<device const uint4*>(wc + size_t(mr) * (K >> 1));
+  device const uint4* wu4 = reinterpret_cast<device const uint4*>(wc + size_t(ffn + mr) * (K >> 1));
   device const uint16_t* wsg2 = reinterpret_cast<device const uint16_t*>(ws + size_t(mr) * nb);
-  device const uint16_t* wsu2 = reinterpret_cast<device const uint16_t*>(ws + size_t(p.moe_ffn + mr) * nb);
+  device const uint16_t* wsu2 = reinterpret_cast<device const uint16_t*>(ws + size_t(ffn + mr) * nb);
 
   for (int c0 = 0; c0 < count; c0 += 3) {
     const int nc = (count - c0 < 3) ? (count - c0) : 3;
-    if (int(tid) < nc) s_tk[tid] = expert_tks[start + c0 + int(tid)];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!Leader) {
+      if (int(tid) < nc) s_tk[tid] = expert_tks[start + c0 + int(tid)];
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
 
     for (int c = 0; c < nc; ++c) {
-      const int tok = s_tk[c] / p.top_k;
+      if (Leader) {
+        s_tk[c] = int(ctz(peers));
+        peers &= peers - 1u;
+      }
+      const int tok = s_tk[c] / top_k;
       device const uint4* xp8 = reinterpret_cast<device const uint4*>(x + size_t(tok) * p.ldx);
       threadgroup half4* sx4 = reinterpret_cast<threadgroup half4*>(s_x[c]);
       for (int i = int(tid); i < K8; i += 256) {
@@ -1331,7 +1425,7 @@ kernel void moe_gate_up_smallb_k(device const uint16_t* x [[buffer(0)]],
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (m < p.moe_ffn) {
+    if (m < ffn) {
       if (nc == 1) {
         threadgroup const half4* sx4 = reinterpret_cast<threadgroup const half4*>(s_x[0]);
         float acc_g = 0.0f, acc_u = 0.0f;
@@ -1374,7 +1468,7 @@ kernel void moe_gate_up_smallb_k(device const uint16_t* x [[buffer(0)]],
         acc_u += simd_shuffle_xor(acc_u, 4);
         acc_u += simd_shuffle_xor(acc_u, 2);
         acc_u += simd_shuffle_xor(acc_u, 1);
-        if (sub_lane == 0) act[size_t(s_tk[0]) * p.moe_ffn + m] = f32_to_bf16(silu_f(acc_g) * acc_u);
+        if (sub_lane == 0) act[size_t(s_tk[0]) * ffn + m] = f32_to_bf16(silu_f(acc_g) * acc_u);
       } else {
         float acc_g[3] = {0.0f, 0.0f, 0.0f};
         float acc_u[3] = {0.0f, 0.0f, 0.0f};
@@ -1434,12 +1528,65 @@ kernel void moe_gate_up_smallb_k(device const uint16_t* x [[buffer(0)]],
           u += simd_shuffle_xor(u, 4);
           u += simd_shuffle_xor(u, 2);
           u += simd_shuffle_xor(u, 1);
-          if (sub_lane == 0) act[size_t(s_tk[c]) * p.moe_ffn + m] = f32_to_bf16(silu_f(g) * u);
+          if (sub_lane == 0) act[size_t(s_tk[c]) * ffn + m] = f32_to_bf16(silu_f(g) * u);
         }
       }
     }
     if (c0 + 3 < count) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
+}
+
+kernel void moe_gate_up_smallb_k(device const uint16_t* x [[buffer(0)]],
+                                 device const uint8_t* w_data [[buffer(1)]],
+                                 device const uint8_t* w_scales [[buffer(2)]],
+                                 device const float* w_gscales [[buffer(3)]],
+                                 device const int32_t* expert_offsets [[buffer(4)]],
+                                 device const int32_t* expert_tks [[buffer(5)]],
+                                 device uint16_t* act [[buffer(6)]],
+                                 constant SmallbGuP& p [[buffer(7)]],
+                                 uint2 bid [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]],
+                                 uint simd_lane [[thread_index_in_simdgroup]],
+                                 uint simd_id [[simdgroup_index_in_threadgroup]]) {
+  const int n_active = expert_offsets[0];
+  if (int(bid.y) >= n_active) return;
+
+  const int32_t desc = expert_offsets[1 + int(bid.y)];
+  const int e = (desc >> 16) & 0xffff;
+  const int start = (desc >> 8) & 0xff;
+  const int count = desc & 0xff;
+
+  threadgroup half s_x[3][2048];
+  threadgroup half2 lut_s[256];
+  threadgroup int32_t s_tk[3];
+  moe_gate_up_smallb_rows<false>(x, w_data, w_scales, w_gscales, expert_tks, act, p, bid, tid, simd_lane,
+                                 simd_id, e, start, count, 0u, s_tk, s_x, lut_s);
+}
+
+kernel void moe_gate_up_leader_k(device const uint16_t* x [[buffer(0)]],
+                                 device const uint8_t* w_data [[buffer(1)]],
+                                 device const uint8_t* w_scales [[buffer(2)]],
+                                 device const float* w_gscales [[buffer(3)]],
+                                 device const int32_t* topk_ids [[buffer(4)]],
+                                 device uint16_t* act [[buffer(5)]],
+                                 constant SmallbGuP& p [[buffer(6)]],
+                                 uint2 bid [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]],
+                                 uint simd_lane [[thread_index_in_simdgroup]],
+                                 uint simd_id [[simdgroup_index_in_threadgroup]]) {
+  // All SIMDs see the same 24 slots. Only the first matching slot owns this expert.
+  const int e = topk_ids[bid.y];
+  if (e < 0 || e >= 256) return;
+  const int other = simd_lane < 24 ? topk_ids[simd_lane] : -1;
+  uint peers = uint(simd_vote::vote_t(simd_ballot(other == e)));
+  if (ctz(peers) != bid.y) return;
+  const int count = int(popcount(peers));
+
+  threadgroup half s_x[3][2048];
+  threadgroup half2 lut_s[256];
+  int s_tk[3];
+  moe_gate_up_smallb_rows<true>(x, w_data, w_scales, w_gscales, nullptr, act, p, bid, tid, simd_lane,
+                                simd_id, e, 0, count, peers, s_tk, s_x, lut_s);
 }
 
 // Small-B (B = 2..16) expert-grouped NVFP4 down_proj:
@@ -1974,14 +2121,24 @@ kernel void moe_gate_up_grouped_sg_k(device const uint16_t* x [[buffer(0)]],
 // Simdgroup-matrix grouped NVFP4 down_proj prefill (BM=32, BN=64, BK=32, 4 simdgroups = 128 threads).
 // All 128 threads participate in weight dequant (1 block/thread) with threadgroup tks_s[32] and grid.z = m_split.
 struct GroupedDownP { int32_t width, moe_ffn, top_k, m_split, has_active, is_nf4; };
-kernel void moe_down_grouped_sg_k(device const uint16_t* act [[buffer(0)]],
+inline void grouped_down_add(device atomic_float* dst, int tk, int d, float v, constant GroupedDownP& p) {
+  atomic_fetch_add_explicit(&dst[size_t(tk / p.top_k) * p.width + d], v, memory_order_relaxed);
+}
+
+// Each routed slot has one writer, independent of its position in the expert's packed list.
+inline void grouped_down_add(device float* dst, int tk, int d, float v, constant GroupedDownP& p) {
+  dst[size_t(tk) * p.width + d] = v;
+}
+
+template <typename Accum>
+kernel void moe_down_grouped_impl(device const uint16_t* act [[buffer(0)]],
                                   device const uint8_t* w_codes [[buffer(1)]],
                                   device const uint8_t* w_scales [[buffer(2)]],
                                   device const float* w_gscales [[buffer(3)]],
                                   device const float* topk_weights [[buffer(4)]],
                                   device const int32_t* expert_offsets [[buffer(5)]],
                                   device const int32_t* expert_tks [[buffer(6)]],
-                                  device atomic_float* down_accum [[buffer(7)]],
+                                  device Accum* down_accum [[buffer(7)]],
                                   device const int32_t* active_experts [[buffer(8)]],
                                   constant GroupedDownP& p [[buffer(9)]],
                                   uint3 bid [[threadgroup_position_in_grid]],
@@ -2096,16 +2253,26 @@ kernel void moe_down_grouped_sg_k(device const uint16_t* act [[buffer(0)]],
       const int d = n0 + c;
       if (d < p.width) {
         const int tk = tks_s[r];
-        const int tok = tk / p.top_k;
-        atomic_fetch_add_explicit(&down_accum[size_t(tok) * p.width + d], topk_weights[tk] * sm.out_d[r][c],
-                                  memory_order_relaxed);
+        grouped_down_add(down_accum, tk, d, topk_weights[tk] * sm.out_d[r][c], p);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
+
+template [[host_name("moe_down_grouped_sg_k")]]
+kernel void moe_down_grouped_impl<atomic_float>(
+    device const uint16_t*, device const uint8_t*, device const uint8_t*, device const float*, device const float*,
+    device const int32_t*, device const int32_t*, device atomic_float*, device const int32_t*, constant GroupedDownP&, uint3, uint);
+
+template [[host_name("moe_down_ordered_sg_k")]]
+kernel void moe_down_grouped_impl<float>(
+    device const uint16_t*, device const uint8_t*, device const uint8_t*, device const float*, device const float*,
+    device const int32_t*, device const int32_t*, device float*, device const int32_t*, constant GroupedDownP&, uint3, uint);
+
 struct FinalizeSharedP { int32_t ld_shared, ld_sgate, ld_out, tokens, width, has_shared; };
-kernel void moe_finalize_shared_k(device const float* down_accum [[buffer(0)]],
+template <bool Ordered>
+kernel void moe_finalize_shared_impl(device const float* down_accum [[buffer(0)]],
                                   device const uint16_t* shared_out [[buffer(1)]],
                                   device const uint16_t* shared_gate [[buffer(2)]],
                                   device uint16_t* out [[buffer(3)]],
@@ -2114,7 +2281,12 @@ kernel void moe_finalize_shared_k(device const float* down_accum [[buffer(0)]],
   const int d = int(gid.x);
   const int t = int(gid.y);
   if (d >= p.width || t >= p.tokens) return;
-  float acc = down_accum[size_t(t) * p.width + d];
+  float acc = 0.0f;
+  if (Ordered) {
+    for (int k = 0; k < 8; ++k) acc += down_accum[(size_t(t) * 8 + k) * p.width + d];
+  } else {
+    acc = down_accum[size_t(t) * p.width + d];
+  }
   if (p.has_shared == 1) {
     float sg = sigmoid_f(bf16_to_f32(shared_gate[size_t(t) * p.ld_sgate]));
     acc = fma(sg, bf16_to_f32(shared_out[size_t(t) * p.ld_shared + d]), acc);
@@ -2123,6 +2295,13 @@ kernel void moe_finalize_shared_k(device const float* down_accum [[buffer(0)]],
   }
   out[size_t(t) * p.ld_out + d] = f32_to_bf16(acc);
 }
+
+template [[host_name("moe_finalize_shared_k")]]
+kernel void moe_finalize_shared_impl<false>(device const float*, device const uint16_t*, device const uint16_t*,
+                                           device uint16_t*, constant FinalizeSharedP&, uint2);
+template [[host_name("moe_finalize_ordered_k")]]
+kernel void moe_finalize_shared_impl<true>(device const float*, device const uint16_t*, device const uint16_t*,
+                                          device uint16_t*, constant FinalizeSharedP&, uint2);
 
 )msl";
 
@@ -2139,7 +2318,8 @@ Status moe_topk(backend::Stream& s, const uint16_t* router_logits, int ld_logits
   mtl::Dispatch d;
   d.library_name = kLib; d.msl_source = kMoeMsl;
   if (num_experts <= 256) {
-    d.kernel_name = "moe_topk_sg_k";
+    d.kernel_name = (tokens == 1 || tokens == 3) && num_experts == 256 && top_k == 8
+                        ? "moe_topk_256_k" : "moe_topk_sg_k";
     d.grid[0] = tokens; d.tg[0] = 32;
   } else {
     d.kernel_name = "moe_topk_k";
@@ -2224,6 +2404,21 @@ Status moe_gate_up_silu(backend::Stream& s, const uint16_t* x, int ldx, const Mo
   if ((is_nvfp4 || (is_nf4 && (w.k % 64) == 0)) && tokens >= 2 && tokens <= 16 && scratch && scratch->expert_offsets &&
       scratch->expert_tks && w.num_experts <= 4096 && tokens * top_k < 256 &&
       w.k <= 2048 && (w.k & 31) == 0 && (ldx & 7) == 0) {
+    if (is_nvfp4 && tokens == 3 && top_k == 8 && w.k == 2048 && w.n == 1024 && w.num_experts == 256 &&
+        (w.max_active_experts <= 0 || w.max_active_experts >= 24)) {
+      // T3 down reads the original routes, so leave smallb_packed false.
+      struct { int32_t ldx, moe_ffn, K, top_k; } p{ldx, moe_ffn, w.k, top_k};
+      mtl::BufferArg bufs[6] = {{0, x}, {1, w.data}, {2, w.scales}, {3, w.global_scales}, {4, topk_ids}, {5, act}};
+      mtl::BytesArg bytes[1] = {{6, &p, sizeof(p)}};
+      mtl::Dispatch d;
+      d.library_name = kLib; d.msl_source = kMoeMsl;
+      d.kernel_name = "moe_gate_up_leader_k";
+      d.grid[0] = 32;
+      d.grid[1] = 24;
+      d.tg[0] = 256;
+      d.bufs = bufs; d.num_bufs = 6; d.bytes = bytes; d.num_bytes = 1;
+      return mtl::dispatch(s, d);
+    }
     const int eff_experts = (w.max_active_experts > 0) ? std::min(w.num_experts, w.max_active_experts) : w.num_experts;
     struct { int32_t total_tk, num_experts; } gp{tokens * top_k, w.num_experts};
     mtl::BufferArg gbufs[3] = {{0, topk_ids}, {1, scratch->expert_offsets}, {2, scratch->expert_tks}};
@@ -2268,7 +2463,8 @@ Status moe_gate_up_silu(backend::Stream& s, const uint16_t* x, int ldx, const Mo
   mtl::Dispatch d;
   d.library_name = kLib; d.msl_source = kMoeMsl;
   if (is_nvfp4 && w.k <= 2048 && (w.k % 16) == 0 && (ldx & 7) == 0) {
-    d.kernel_name = "moe_gate_up_sub16_k";
+    d.kernel_name = tokens == 1 && top_k == 8 && w.k == 2048 && w.n == 1024 && ldx == 2048
+                        ? "moe_gate_up_sub16_fixed_k" : "moe_gate_up_sub16_k";
     d.grid[0] = backend::div_up<uint32_t>(moe_ffn, 16); d.grid[1] = tokens * top_k; d.tg[0] = 256;
   } else if (is_nf4 && w.k <= 2048 && (w.k % 64) == 0 && (ldx & 7) == 0) {
     d.kernel_name = "moe_gate_up_sub16_nf4g64_k";
@@ -2291,7 +2487,10 @@ Status moe_down_combine(backend::Stream& s, const uint16_t* act, const MoeExpert
   const bool is_nf4 = (w.format == MoeExpertFormat::kNF4_G64);
   if ((is_nvfp4 || (is_nf4 && (w.k % 64) == 0)) && tokens > 16 && scratch && scratch->expert_offsets &&
       scratch->expert_tks && scratch->down_accum && w.num_experts <= 4096 && (w.k % 32) == 0) {
-    const int total_f = tokens * w.n;
+    const bool ordered = is_nvfp4 && tokens <= scratch->ordered_tokens && tokens <= 128 &&
+                         w.n == 2048 && w.k == 512 && top_k == 8;
+    // The packer skips invalid expert IDs. Their slots must contribute zero on every replay.
+    const int total_f = tokens * w.n * (ordered ? 8 : 1);
     struct { int32_t count; } zp{total_f};
     mtl::BufferArg zbufs[1] = {{0, scratch->down_accum}};
     mtl::BytesArg zbytes[1] = {{1, &zp, sizeof(zp)}};
@@ -2318,7 +2517,7 @@ Status moe_down_combine(backend::Stream& s, const uint16_t* act, const MoeExpert
     mtl::BytesArg dbytes[1] = {{9, &dp, sizeof(dp)}};
     mtl::Dispatch dd;
     dd.library_name = kLib; dd.msl_source = kMoeMsl;
-    dd.kernel_name = "moe_down_grouped_sg_k";
+    dd.kernel_name = ordered ? "moe_down_ordered_sg_k" : "moe_down_grouped_sg_k";
     dd.grid[0] = backend::div_up<uint32_t>(w.n, 64); dd.grid[1] = grid_y; dd.grid[2] = m_split; dd.tg[0] = 128;
     dd.bufs = dbufs; dd.num_bufs = 9; dd.bytes = dbytes; dd.num_bytes = 1;
     TS_RETURN_IF_ERROR(mtl::dispatch(s, dd));
@@ -2334,12 +2533,14 @@ Status moe_down_combine(backend::Stream& s, const uint16_t* act, const MoeExpert
     };
     mtl::BytesArg fbytes[1] = {{4, &fp, sizeof(fp)}};
     mtl::Dispatch fd;
-    fd.library_name = kLib; fd.msl_source = kMoeMsl; fd.kernel_name = "moe_finalize_shared_k";
+    fd.library_name = kLib; fd.msl_source = kMoeMsl;
+    fd.kernel_name = ordered ? "moe_finalize_ordered_k" : "moe_finalize_shared_k";
     fd.grid[0] = backend::div_up<uint32_t>(w.n, 256); fd.grid[1] = tokens; fd.tg[0] = 256;
     fd.bufs = fbufs; fd.num_bufs = 4; fd.bytes = fbytes; fd.num_bytes = 1;
     return mtl::dispatch(s, fd);
   }
-  if ((is_nvfp4 || (is_nf4 && (w.k % 64) == 0)) && tokens >= 5 && tokens <= 16 && scratch && scratch->smallb_packed &&
+  if ((is_nvfp4 || (is_nf4 && (w.k % 64) == 0)) && tokens >= 5 && tokens <= 16 &&
+      scratch && scratch->smallb_packed &&
       scratch->expert_offsets && scratch->expert_tks && scratch->down_accum && w.num_experts <= 4096 &&
       tokens * top_k < 256 && w.k <= 1024 && (w.k & 31) == 0) {
     const int eff_experts = (w.max_active_experts > 0) ? std::min(w.num_experts, w.max_active_experts) : w.num_experts;
@@ -2399,13 +2600,15 @@ Status moe_down_combine(backend::Stream& s, const uint16_t* act, const MoeExpert
   mtl::Dispatch d;
   d.library_name = kLib; d.msl_source = kMoeMsl;
   if (tokens == 1 && is_nvfp4 && (w.k % 32) == 0 && (w.n % 8) == 0) {
-    d.kernel_name = "moe_down_combine_t1_fast_k";
+    d.kernel_name = w.k == 512 && w.n == 2048 && top_k == 8
+                        ? "moe_down_combine_t1_fixed_k" : "moe_down_combine_t1_fast_k";
     d.grid[0] = backend::div_up<uint32_t>(w.n, 8); d.grid[1] = 1; d.tg[0] = 128;
   } else if (tokens == 1 && is_nf4 && (w.k % 64) == 0 && (w.n % 8) == 0) {
     d.kernel_name = "moe_down_combine_t1_fast_nf4g64_k";
     d.grid[0] = backend::div_up<uint32_t>(w.n, 8); d.grid[1] = 1; d.tg[0] = 128;
   } else if (is_nvfp4 && top_k * w.k <= 8192 && (w.k % 32) == 0) {
-    d.kernel_name = "moe_down_combine_sub8_k";
+    d.kernel_name = tokens == 3 && w.k == 512 && w.n == 2048 && top_k == 8
+                        ? "moe_down_combine_t3_fixed_k" : "moe_down_combine_sub8_k";
     d.grid[0] = backend::div_up<uint32_t>(w.n, 32); d.grid[1] = tokens; d.tg[0] = 256;
   } else if (is_nf4 && top_k * w.k <= 8192 && (w.k % 64) == 0) {
     d.kernel_name = "moe_down_combine_sub8_nf4g64_k";

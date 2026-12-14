@@ -18,6 +18,10 @@
 #include "core/log.h"
 #include <atomic>
 #include <mutex>
+#if defined(TS_DEVICE_HIP) && defined(TS_ATTN_KV) && !defined(TS_PREFILL_FIXED_NS)
+#include <cstring>
+#include <type_traits>
+#endif
 #if defined(TS_ATTN_KV)
 #include "blocks/attn_kv.h"
 #include "blocks/kv_kernel.h"
@@ -70,6 +74,7 @@ struct Params {
   uint16_t* qsa_k_cache;
   float* qsa_k_ring;
   int qsa_qk_ld, qsa_max_blocks, qsa_n_heads, qsa_head_dim, qsa_compress, qsa_budget, qsa_valid_blocks;
+  int qsa_ring_size;
   bool qsa_update_cache;
   int32_t* qsa_tile_scratch;
   int qsa_tile_scratch_ints;
@@ -159,9 +164,9 @@ TS_DEVICE int block_at(const Params& p, int seq, int pos) {
 
 // ---- post ------------------------------------------------------------------------------------------------------------
 
-template <class S, class Codec>
+template <class S, class Codec, bool KvOnly = false>
 TS_GLOBAL void TS_LAUNCH_BOUNDS(kPostThreads) post_kernel(Params p) {
-  constexpr int D = S::D, kMaxR = S::kMaxR;
+  constexpr int D = S::D, kMaxR = KvOnly ? 0 : S::kMaxR;
   constexpr int kPasses = ((kMaxR + 2) * D + kPostThreads - 1) / kPostThreads;
 #if defined(TS_ATTN_KV)
   constexpr bool kStats = Codec::kKeyStats || Codec::kValueStats;
@@ -183,7 +188,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kPostThreads) post_kernel(Params p) {
 
   // Vectors k, v, q of the group's heads; a thread takes elements tid, tid + 256, ... The order of every operation is
   // the decode kernel's (attn_decode_math.h), so are the bits.
-  const int E = (S::R(p) + 2) * D, rot_dim = S::rot_dim(p), half = rot_dim >> 1;
+  const int E = KvOnly ? 2 * D : (S::R(p) + 2) * D, rot_dim = S::rot_dim(p), half = rot_dim >> 1;
   const bool q_norm = S::q_norm(p), k_norm = S::k_norm(p);
   const float gbias = S::gain_bias(p);
   float u[kPasses], w[kPasses];
@@ -1216,10 +1221,10 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) attend_fa2_d256_kernel(Params p) {
 // HIP FlashAttention-2 style D=256 prefill kernel for gfx11 (RDNA3/3.5) and gfx12 (RDNA4):
 // - kW waves (4 or 8 query heads of the same KV group) share K and V in LDS (4x-8x less KV bandwidth/dequant).
 // - All 16 FP32 output accumulators stay in registers (zero o_lds spill traffic, zero VGPR spills).
-// - V is transposed once on write into v_lds_t[256][24], turning 128-256 scalar ds_load_u16 reads into 16 vectorized
+// - V is transposed once on write into groups of eight rows of 24 halfs, turning 128-256 scalar ds_load_u16 reads into 16 vectorized
 //   bank-conflict-free ds_load_b128 WMMA loads per wave.
 // - Reverse causal tile order eliminates tail-wave imbalance; nsplit=1 eliminates combine_kernel overhead.
-template <class S, class Codec, int kW>
+template <class S, class Codec, int kW, bool PadV = false>
 TS_GLOBAL void TS_LAUNCH_BOUNDS(kW * 32) attend_fa2_d256_hip_kernel(Params p) {
   constexpr int D = 256;
   constexpr int kSteps = D / 16;
@@ -1229,7 +1234,10 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kW * 32) attend_fa2_d256_hip_kernel(Params p) {
   constexpr int kWStride = kTile + 8;   // 24 halfs = 48 B
 
   TS_SHARED __attribute__((aligned(16))) ts_f16 k_lds[kTile][kKvStride];
-  TS_SHARED __attribute__((aligned(16))) ts_f16 v_lds_t[D][kVtStride];
+  // Each lane writes eight V rows. Padding moves the next lane's
+  // first store by 400 instead of 384 bytes, spreading writes across LDS banks.
+  constexpr int kVGroup = 8 * kVtStride + (PadV ? 8 : 0);
+  TS_SHARED __attribute__((aligned(16))) ts_f16 v_lds_t[D / 8][kVGroup];
   TS_SHARED __attribute__((aligned(16))) ts_f16 w_lds[kW][kTile][kWStride];
 #if defined(TS_ATTN_KV)
   TS_SHARED float k_scale_lds[kTile];
@@ -1334,9 +1342,8 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kW * 32) attend_fa2_d256_hip_kernel(Params p) {
       }
 #endif
       *reinterpret_cast<half8*>(&k_lds[key][c8 * 8]) = kv;
-      const int d0 = c8 * 8;
 #pragma unroll
-      for (int j = 0; j < 8; ++j) v_lds_t[d0 + j][key] = vv[j];
+      for (int j = 0; j < 8; ++j) v_lds_t[c8][j * kVtStride + key] = vv[j];
     }
 
 #if defined(TS_ATTN_KV)
@@ -1429,7 +1436,8 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kW * 32) attend_fa2_d256_hip_kernel(Params p) {
 #pragma unroll
       for (int st = 0; st < kSteps; ++st) {
         wmma16::use_before_next();
-        const Operand v_op = wmma16::load_b(&v_lds_t[st * 16][0], kVtStride, lane);
+        const int d = st * 16 + idx;
+        const Operand v_op = wmma16::load(&v_lds_t[d >> 3][(d & 7) * kVtStride], lane);
 #pragma unroll
         for (int e = 0; e < 8; ++e) o[st][e] *= alpha[e];
         o[st] = wmma16::mul_add(w_op, v_op, o[st]);
@@ -1439,7 +1447,8 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kW * 32) attend_fa2_d256_hip_kernel(Params p) {
 #pragma unroll
       for (int st = 0; st < kSteps; ++st) {
         wmma16::use_before_next();
-        const Operand v_op = wmma16::load_b(&v_lds_t[st * 16][0], kVtStride, lane);
+        const int d = st * 16 + idx;
+        const Operand v_op = wmma16::load(&v_lds_t[d >> 3][(d & 7) * kVtStride], lane);
         const float8 pv = wmma16::mul_add(w_op, v_op, wmma16::zero8());
 #pragma unroll
         for (int e = 0; e < 8; ++e) o[st][e] = fmaf(pv[e], vn, o[st][e] * alpha[e]);
@@ -1477,15 +1486,15 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kW * 32) attend_fa2_d256_hip_kernel(Params p) {
 // Partial trailing blocks (< 4 tokens) are saved into qsa_k_ring for the next prefill chunk.
 TS_GLOBAL void TS_LAUNCH_BOUNDS(32) qsa_update_k_cache_kernel(Params p) {
   const int lane = static_cast<int>(ts_thread_x());
-  const RowView rv = row_view(p, 0, false);
-  if (rv.seq < 0) return;
+  const RowView rv = row_view(p, static_cast<int>(ts_block_y()), false);
+  if (rv.seq < 0 || rv.tok0 < 0 || rv.tok0 > p.tokens - rv.ntok || ((rv.end - 1) >> 2) >= p.qsa_max_blocks) return;
   const int b_first = rv.npast >> 2;
   const int b_last = (rv.end - 1) >> 2;
   const int blk = b_first + static_cast<int>(ts_block_x());
   if (blk > b_last || blk >= p.qsa_max_blocks) return;
 
   const int k_base = p.qsa_n_heads * 128;
-  float* ring_seq = p.qsa_k_ring + static_cast<size_t>(rv.seq) * 4 * 128;
+  float* ring_seq = p.qsa_k_ring + static_cast<size_t>(rv.seq) * p.qsa_ring_size * 128;
 
   if ((blk * 4 + 3) < rv.end) {
     float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -1493,7 +1502,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(32) qsa_update_k_cache_kernel(Params p) {
     for (int s = 0; s < 4; ++s) {
       const int pos = blk * 4 + s;
       if (pos < rv.npast) {
-        const float* rsrc = ring_seq + s * 128;
+        const float* rsrc = ring_seq + (pos & (p.qsa_ring_size - 1)) * 128;
 #pragma unroll
         for (int j = 0; j < 4; ++j) sum[j] += rsrc[lane + j * 32];
       } else {
@@ -1529,25 +1538,28 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(32) qsa_update_k_cache_kernel(Params p) {
   }
 }
 
-// Phase 2: saves any trailing partial block (< 4 tokens) into qsa_k_ring after all completed blocks finish reading it.
+// Save after all completed blocks finish reading the previous ring. Verification
+// can rewind into a completed block, so retain the full recent window.
 TS_GLOBAL void TS_LAUNCH_BOUNDS(32) qsa_save_k_ring_kernel(Params p) {
   const int lane = static_cast<int>(ts_thread_x());
-  const RowView rv = row_view(p, 0, false);
-  if (rv.seq < 0 || (rv.end & 3) == 0) return;
-  const int blk = (rv.end - 1) >> 2;
-  if (blk >= p.qsa_max_blocks) return;
+  const RowView rv = row_view(p, static_cast<int>(ts_block_x()), false);
+  if (rv.seq < 0 || rv.tok0 < 0 || rv.tok0 > p.tokens - rv.ntok || ((rv.end - 1) >> 2) >= p.qsa_max_blocks) return;
   const int k_base = p.qsa_n_heads * 128;
-  float* ring_seq = p.qsa_k_ring + static_cast<size_t>(rv.seq) * 4 * 128;
+  float* ring_seq = p.qsa_k_ring + static_cast<size_t>(rv.seq) * p.qsa_ring_size * 128;
+  const int first = p.qsa_ring_size == 4 ? (rv.end & ~3) : rv.end - p.qsa_ring_size;
+  for (int pos = max(rv.npast, first); pos < rv.end; ++pos) {
+    const uint16_t* ksrc = p.qsa_qk + static_cast<size_t>(rv.tok0 + pos - rv.npast) * p.qsa_qk_ld + k_base;
+    float* rdst = ring_seq + (pos & (p.qsa_ring_size - 1)) * 128;
 #pragma unroll
-  for (int s = 0; s < 4; ++s) {
-    const int pos = blk * 4 + s;
-    if (pos >= rv.npast && pos < rv.end) {
-      const uint16_t* ksrc = p.qsa_qk + static_cast<size_t>(rv.tok0 + (pos - rv.npast)) * p.qsa_qk_ld + k_base;
-      float* rdst = ring_seq + s * 128;
-#pragma unroll
-      for (int j = 0; j < 4; ++j) rdst[lane + j * 32] = blk_bf16(ksrc[lane + j * 32]);
-    }
+    for (int j = 0; j < 4; ++j) rdst[lane + j * 32] = blk_bf16(ksrc[lane + j * 32]);
   }
+}
+
+Status update_qsa(backend::Stream& stream, const Params& p) {
+  const unsigned candidates = (static_cast<unsigned>(p.tokens) + 3u) / 4u + 1u;
+  const unsigned rows = static_cast<unsigned>(p.rows);
+  TS_RETURN_IF_ERROR(TS_LAUNCH(qsa_update_k_cache_kernel, dim3(candidates, rows, 1), dim3(32), 0, stream, p));
+  return TS_LAUNCH(qsa_save_k_ring_kernel, dim3(rows), dim3(32), 0, stream, p);
 }
 
 // Per-Q-tile exact top-kSel K-tile selector over the compressed block-4 key cache.
@@ -1839,19 +1851,40 @@ Status launch_attend(backend::Stream& stream, const Params& p, unsigned tiles) {
   return TS_LAUNCH((attend_kernel<S, Codec, 1>), dim3(G * static_cast<unsigned>(R), tiles, nsplit), dim3(32), dyn_smem, stream, p);
 }
 
+#if defined(TS_DEVICE_HIP) && defined(TS_ATTN_KV) && !defined(TS_PREFILL_FIXED_NS)
+// post_kernel has already made the stream's device current.
+inline bool use_padded_v(backend::Stream& stream) {
+  hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+  if (hipStreamIsCapturing(static_cast<hipStream_t>(stream.native_handle()), &capture) != hipSuccess ||
+      capture != hipStreamCaptureStatusNone) return false;
+  int device = 0;
+  hipDeviceProp_t props{};
+  return hipGetDevice(&device) == hipSuccess && hipGetDeviceProperties(&props, device) == hipSuccess &&
+         std::strncmp(props.gcnArchName, "gfx1151", 7) == 0 &&
+         (props.gcnArchName[7] == 0 || props.gcnArchName[7] == ':');
+}
+#endif
+
 template <class S>
-Status launch(backend::Stream& stream, const Params& p) {
+Status launch(backend::Stream& stream, const Params& p, bool kv_write_only) {
   const unsigned T = static_cast<unsigned>(p.tokens), G = static_cast<unsigned>(p.G), H = static_cast<unsigned>(p.G * p.R);
 #if !defined(TS_PREFILL_FIXED_NS)
-  if (p.qsa_qk && p.qsa_update_cache && p.qsa_k_cache && p.qsa_k_ring && p.rows == 1 && p.qsa_head_dim == 128 &&
-      p.qsa_compress == 4) {
-    const unsigned cand_blocks = (T + 3u) / 4u + 1u;
-    TS_RETURN_IF_ERROR(TS_LAUNCH(qsa_update_k_cache_kernel, dim3(cand_blocks, 1, 1), dim3(32), 0, stream, p));
-    TS_RETURN_IF_ERROR(TS_LAUNCH(qsa_save_k_ring_kernel, dim3(1, 1, 1), dim3(32), 0, stream, p));
+  if (p.qsa_qk && p.qsa_update_cache && p.qsa_k_cache && p.qsa_k_ring && (p.rows == 1 || p.qsa_ring_size == 16) &&
+      p.qsa_head_dim == 128 && p.qsa_compress == 4) {
+    TS_RETURN_IF_ERROR(update_qsa(stream, p));
   }
 #endif
 #if defined(TS_ATTN_KV)
-  TS_RETURN_IF_ERROR(TS_LAUNCH((post_kernel<S, TS_ATTN_KV>), dim3(T, G), dim3(kPostThreads), 0, stream, p));
+  using PostCodec = TS_ATTN_KV;
+#else
+  using PostCodec = KvFp16;
+#endif
+  // Cache-only projections may leave the Q columns unwritten. Preserve explicit test captures.
+  if (kv_write_only && !p.q_codes)
+    return TS_LAUNCH((post_kernel<S, PostCodec, true>), dim3(T, G), dim3(kPostThreads), 0, stream, p);
+  TS_RETURN_IF_ERROR(TS_LAUNCH((post_kernel<S, PostCodec>), dim3(T, G), dim3(kPostThreads), 0, stream, p));
+  if (kv_write_only) return Status::ok();
+#if defined(TS_ATTN_KV)
 #if defined(TS_DEVICE_CUDA)
   if constexpr (S::D == 256) {
     if (p.k_fp16 && p.rows == 1 && p.tokens >= 256 && p.window == 0 && !p.out_f32) {
@@ -1915,6 +1948,15 @@ Status launch(backend::Stream& stream, const Params& p) {
       }
 #endif
       if (p.R % 8 == 0 && tiles16 * G >= 128u) {
+#if defined(TS_DEVICE_HIP) && !defined(TS_PREFILL_FIXED_NS)
+        if constexpr (std::is_same_v<PostCodec, KvDevTurbo4>) {
+          if (T == 4096 && G == 2 && p.R == 8 && p.out_ld >= 4096 && p.out && p.out != p.q &&
+              p_fa2.sparse_tiles && p_fa2.sparse_counts && p_fa2.sparse_max_tiles == 128 && use_padded_v(stream)) {
+            return TS_LAUNCH((attend_fa2_d256_hip_kernel<S, TS_ATTN_KV, 8, true>),
+                             dim3(2, tiles16, 1), dim3(256), 0, stream, p_fa2);
+          }
+        }
+#endif
         return TS_LAUNCH((attend_fa2_d256_hip_kernel<S, TS_ATTN_KV, 8>),
                          dim3(G * static_cast<unsigned>(p.R / 8), tiles16, 1), dim3(256), 0, stream, p_fa2);
       }
@@ -1926,7 +1968,6 @@ Status launch(backend::Stream& stream, const Params& p) {
   }
 #endif
 #else
-  TS_RETURN_IF_ERROR(TS_LAUNCH((post_kernel<S, KvFp16>), dim3(T, G), dim3(kPostThreads), 0, stream, p));
 #if !defined(TS_DEVICE_CUDA)
   if constexpr (S::D == 256) {
     if (p.rows == 1 && p.tokens >= 256 && p.window == 0 && !p.out_f32) {
@@ -1971,6 +2012,37 @@ Status launch(backend::Stream& stream, const Params& p) {
 
 }  // namespace prefill_detail
 
+#if !defined(TS_PREFILL_FIXED_NS) && !defined(TS_ATTN_KV)
+Status attn_qsa_update(backend::Stream& stream, const AttnOptions& o, const AttnPrefillArgs& a) {
+  if (!a.qsa.update_cache) return Status::ok();
+  TS_RETURN_IF_ERROR(attn_qsa_update_check(o, a));
+  prefill_detail::Params p{};
+  p.row_seq = a.step.row_seq;
+  p.row_npast = a.step.row_npast;
+  p.row_ntok = a.step.row_ntok;
+  p.row_tok0 = a.step.row_tok0;
+  p.cap = a.seqs.cap;
+  p.max_seqs = a.seqs.max_seqs;
+  p.blocks_per_seq = a.kv.blocks_per_seq;
+  p.kv_len = a.step.kv_len;
+  p.rows = a.step.rows;
+  p.tokens = a.step.tokens;
+  p.turns = a.rope;
+  p.eps = static_cast<float>(o.norm_eps);
+  p.gain_bias = o.norm_gain_bias;
+  p.rot_dim = o.rot_dim;
+  p.qsa_qk = a.qsa.qk;
+  p.qsa_qk_ld = a.qsa.qk_ld;
+  p.qsa_k_gain = a.qsa.k_gain;
+  p.qsa_k_cache = a.qsa.k_cache;
+  p.qsa_k_ring = a.qsa.k_ring;
+  p.qsa_max_blocks = a.qsa.max_blocks;
+  p.qsa_n_heads = a.qsa.n_heads;
+  p.qsa_ring_size = a.qsa.ring_size;
+  return prefill_detail::update_qsa(stream, p);
+}
+#endif
+
 #if defined(TS_ATTN_KV)
 Status attn_prefill_kv(backend::Stream& stream, const AttnShape& shape, const AttnOptions& o, const AttnPrefillArgs& a, const AttnKvArgs& kv) {
 #else
@@ -1985,6 +2057,7 @@ Status attn_prefill(backend::Stream& stream, const AttnShape& shape, const AttnO
     if (o.build == AttnBuild::kCopy) return unimplemented("prefill attention: no exact copy for this step");
   }
 #endif
+  if (a.qsa.qk && a.qsa.update_cache) TS_RETURN_IF_ERROR(attn_qsa_update_check(o, a));
   prefill_detail::Params p{};
   p.row_seq = a.step.row_seq;
   p.row_npast = a.step.row_npast;
@@ -2036,7 +2109,7 @@ Status attn_prefill(backend::Stream& stream, const AttnShape& shape, const AttnO
   p.pair_scales = kv.pair_scales;
   p.k_fp16 = nullptr;
   p.v_fp16 = nullptr;
-  if (p.tokens >= 64 && d <= 256) {
+  if (!a.kv_write_only && p.tokens >= 64 && d <= 256) {
     static std::mutex kv_mu;
     static std::atomic<uint16_t*> kv_scratch[16];
     static constexpr size_t kKvScratchBytes = 128u * 1024u * 1024u;
@@ -2104,18 +2177,19 @@ Status attn_prefill(backend::Stream& stream, const AttnShape& shape, const AttnO
   p.qsa_compress = a.qsa.compress_ratio;
   p.qsa_budget = a.qsa.budget;
   p.qsa_valid_blocks = a.qsa.valid_blocks;
+  p.qsa_ring_size = a.qsa.ring_size;
   p.qsa_update_cache = a.qsa.update_cache;
   p.qsa_tile_scratch = a.qsa.tile_scratch;
   p.qsa_tile_scratch_ints = a.qsa.tile_scratch_ints;
 #if defined(TS_PREFILL_FIXED_NS)
-  return prefill_detail::launch<prefill_detail::Shape<TS_PREFILL_FIXED_HQ / TS_PREFILL_FIXED_HKV, TS_PREFILL_FIXED_D>>(stream, p);
+  return prefill_detail::launch<prefill_detail::Shape<TS_PREFILL_FIXED_HQ / TS_PREFILL_FIXED_HKV, TS_PREFILL_FIXED_D>>(stream, p, a.kv_write_only);
 #else
 #if !defined(TS_ATTN_KV)
   if (o.build == AttnBuild::kClass) return unimplemented("prefill attention: no compiled class");
 #endif
-  return d == 512 ? prefill_detail::launch<prefill_detail::Shape<0, 512>>(stream, p)
-       : d == 256 ? prefill_detail::launch<prefill_detail::Shape<0, 256>>(stream, p)
-                  : prefill_detail::launch<prefill_detail::Shape<0, 128>>(stream, p);
+  return d == 512 ? prefill_detail::launch<prefill_detail::Shape<0, 512>>(stream, p, a.kv_write_only)
+       : d == 256 ? prefill_detail::launch<prefill_detail::Shape<0, 256>>(stream, p, a.kv_write_only)
+                  : prefill_detail::launch<prefill_detail::Shape<0, 128>>(stream, p, a.kv_write_only);
 #endif
 }
 #if defined(TS_PREFILL_FIXED_NS)

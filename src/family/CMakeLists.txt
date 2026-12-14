@@ -19,7 +19,7 @@ foreach(h family/qwen3_blocks.h family/builtin.h family/family.h family/recipe.h
 endforeach()
 # One test reads a real Qwen3-0.6B folder and SKIPs unless TWOSTROKE_QWEN06_DIR points at one.
 add_executable(twostroke_tests_family ${PROJECT_SOURCE_DIR}/tests/test_main.cpp ${PROJECT_SOURCE_DIR}/tests/family/test_family.cpp
-  ${PROJECT_SOURCE_DIR}/tests/family/test_family_sw2.cpp)
+  ${PROJECT_SOURCE_DIR}/tests/family/test_family_sw2.cpp ${PROJECT_SOURCE_DIR}/tests/family/test_qsa.cpp)
 target_include_directories(twostroke_tests_family PRIVATE ${PROJECT_SOURCE_DIR}/tests)
 target_link_libraries(twostroke_tests_family PRIVATE twostroke_family twostroke_backend_host)
 add_dependencies(tests twostroke_tests_family)

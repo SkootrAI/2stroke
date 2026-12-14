@@ -4,8 +4,10 @@
 
 #include <cuda_runtime_api.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <mutex>
 #include <string>
 
@@ -38,6 +40,31 @@ Status ensure_device(int device) {
   return Status::ok();
 }
 
+size_t adjust_integrated_free(bool integrated, size_t free_b, size_t total_b) {
+  if (!integrated) return free_b;
+#if defined(__linux__)
+  // On Linux unified-memory CUDA GPUs (e.g. GB10 / Grace-Blackwell), cudaMemGetInfo reports
+  // MemFree and excludes reclaimable page cache. After reading a large .2sw file, page cache
+  // can make free_b look near zero even when tens of GiB are immediately reclaimable.
+  std::ifstream f("/proc/meminfo");
+  std::string line;
+  while (std::getline(f, line)) {
+    if (line.rfind("MemAvailable:", 0) == 0) {
+      unsigned long long kb = 0;
+      if (std::sscanf(line.c_str() + 13, "%llu", &kb) == 1) {
+        const size_t avail = static_cast<size_t>(kb) * 1024ULL;
+        if (avail > free_b) free_b = avail;
+      }
+      break;
+    }
+  }
+  if (total_b > 0 && free_b > total_b) free_b = total_b;
+#else
+  (void)total_b;
+#endif
+  return free_b;
+}
+
 Result<DeviceInfo> query_info(int index) {
   cudaDeviceProp p;
   std::memset(&p, 0, sizeof(p));
@@ -68,7 +95,8 @@ Result<DeviceInfo> query_info(int index) {
 
   if (ensure_device(index).is_ok()) {
     size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) info.free_memory = free_b;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
+      info.free_memory = adjust_integrated_free(info.integrated, free_b, total_b);
   }
   return info;
 }
@@ -186,6 +214,7 @@ class CudaDevice final : public Device {
     TS_RETURN_IF_ERROR(make_current());
     size_t f = 0, t = 0;
     TS_CUDA_RETURN_IF_ERROR(cudaMemGetInfo(&f, &t));
+    f = adjust_integrated_free(info_.integrated, f, t);
     info_.free_memory = f;
     if (free_bytes) *free_bytes = f;
     if (total_bytes) *total_bytes = t;

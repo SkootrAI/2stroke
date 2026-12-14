@@ -1,5 +1,14 @@
 # Changelog
 
+## v2026.12.14
+
+### Highlights
+
+- **Qwen4 decode and prefill speedups across all backends:** Fused Qwen4 GDN, MoE, FP8, and HC kernels across ROCm, CUDA, and Metal deliver faster plain decode, speculative decode, and long-context QSA prefill: RTX PRO 6000 Blackwell (`330.3 tok/s` plain, up to `526.8 tok/s` `--spec`, `28,206 tok/s` at 32K QSA), Apple M1 Ultra (`90.9 tok/s` plain, up to `150.2 tok/s` `--spec`), AMD R9700 (`136.5 tok/s` plain, `4,070 tok/s` `pp4096`), AMD Strix Halo (`67.8 tok/s` plain, `3,284 tok/s` at 32K QSA), and NVIDIA DGX Spark GB10 (`75.7 tok/s` plain, `5,245 tok/s` at 32K QSA).
+- **Metal early command-buffer flushing & Linux PLE pre-faulting:** Enabled early command-buffer flushing by default on Metal (`TS_MTL_EARLY_FLUSH=1`) and automatic Linux RAM pre-faulting for the Qwen4 PLE table when sufficient `MemAvailable` exists.
+- **Linux unified-memory CUDA fix (DGX Spark GB10):** Updated `CudaDevice::memory_usage()` to account for reclaimable Linux page cache (`MemAvailable`) on integrated/unified-memory CUDA GPUs, preventing false out-of-memory KV pool errors after loading large `.2sw` models.
+- **Bug fixes:** Fixed Metal `dense_gpu` FP16 dot-product rounding and input validation, switched Linux `dflash2` page reclaim to non-destructive `MADV_COLD` on interior pages, and fixed an include path in `tools/2stroke-draft/main.cpp`.
+
 ## v2026.12.11
 
 ### Highlights

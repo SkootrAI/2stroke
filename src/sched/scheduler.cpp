@@ -15,6 +15,7 @@
 #include "core/log.h"
 #include "core/sha256.h"
 #include "engine/reasoning_tracker.h"
+#include "sched/adapt_spec.h"
 
 namespace ts {
 namespace sched {
@@ -159,8 +160,7 @@ struct Scheduler::Impl {
     bool spec = false;    // may take speculative rounds (spec_eligible)
     int spec_rounds = 0;
     int spec_accepted = 0;
-    static constexpr int kAdaptMaxK = 6;
-    int adapt_k_counts[kAdaptMaxK + 1] = {};  // K=0..6 counts when spec_auto is active
+    int adapt_k_counts[AdaptSpec::kMaxK + 1] = {};  // K=0..6 counts when spec_auto is active
     int adapt_lookup_bursts = 0;           // rounds where prompt-lookup committed > k+1 tokens
     bool cacheable = false;  // may leave / reuse an idle sequence (prefix cache on, and a tenant or single-tenant)
     PrefixKey key;           // its cache scope (filled when cacheable)
@@ -200,148 +200,6 @@ struct Scheduler::Impl {
   std::string fault_message;
   RequestId next_id = 1;
   std::atomic<uint64_t> seed_counter{0};
-
-  struct AdaptSpec {
-    static constexpr int kMaxK = Req::kAdaptMaxK;
-    static constexpr int kExploreEvery = 20;
-    static constexpr double kAlphaP = 0.15;
-    static constexpr double kAlphaL = 0.20;
-    static constexpr double kPlainFallbackP1 = 0.25;
-    static constexpr double kInitQ[kMaxK] = {0.70, 0.55, 0.45, 0.40, 0.35, 0.30};
-
-    RequestId last_req = 0;
-    int max_k = 0;
-    int req_steps = 0;
-    int explore_cursor = 0;
-    int probe_interval = kExploreEvery;
-    int next_probe_step = kExploreEvery;
-    // Conditional acceptance probabilities q[j] = P(pos j accepted | pos 0..j-1 accepted).
-    double q[kMaxK] = {0.70, 0.55, 0.45, 0.40, 0.35, 0.30};
-    int q_obs[kMaxK] = {};
-    // Wall-clock round latency EMA L[k] in ms for k in {0..kMaxK}.
-    double lat_ms[kMaxK + 1] = {};
-    int lat_obs[kMaxK + 1] = {};
-
-    void init(int runner_max_draft) { max_k = std::min(kMaxK, std::max(0, runner_max_draft)); }
-
-    void on_request(RequestId id) {
-      if (id == last_req) return;
-      last_req = id;
-      req_steps = 0;
-      probe_interval = kExploreEvery;
-      next_probe_step = kExploreEvery;
-      for (int j = 0; j < kMaxK; ++j) {
-        q[j] = kInitQ[j];
-        q_obs[j] = 0;
-      }
-    }
-
-    double expected_tokens(int k) const {
-      double e = 1.0;
-      double prod = 1.0;
-      for (int j = 0; j < k && j < kMaxK; ++j) {
-        prod *= q[j];
-        e += prod;
-      }
-      return e;
-    }
-
-    double est_latency(int k) const {
-      if (lat_obs[k] > 0) return lat_ms[k];
-      if (k == 0 && lat_obs[1] > 0) return lat_ms[1] * 0.78;
-      if (k > 1 && lat_obs[1] > 0) return lat_ms[1] * (1.0 + 0.25 * (k - 1));
-      return 10.0 + 3.0 * k;
-    }
-
-    int best_k(int hi) const {
-      const double l0 = est_latency(0);
-      const double k0_rate = l0 > 0.0 ? expected_tokens(0) / l0 : 0.0;
-      int best = 0;
-      double best_rate = k0_rate;
-      for (int k = 1; k <= hi; ++k) {
-        const double l = est_latency(k);
-        const double rate = l > 0.0 ? expected_tokens(k) / l : 0.0;
-        if (rate > k0_rate * 1.02 && rate > best_rate) {
-          best_rate = rate;
-          best = k;
-        }
-      }
-      return best;
-    }
-
-    int choose_k(int k_cap) {
-      const int hi = std::min(max_k, k_cap);
-      if (hi < 1) return 0;
-      ++req_steps;
-      // Warmup: gather 2 samples for K=0 (plain decode) and K=1 first.
-      if (lat_obs[0] < 2) return 0;
-      if (lat_obs[1] < 2) return 1;
-      // Warmup K=2..hi with 1 sample each, unless K=1 is already clearly losing to K=0.
-      const double l0 = est_latency(0);
-      const double l1 = est_latency(1);
-      const bool k1_losing = l0 > 0.0 && l1 > 0.0 && (expected_tokens(1) / l1) < (1.0 / l0) * 0.92;
-      if (!k1_losing) {
-        for (int k = 2; k <= hi; ++k) {
-          if (lat_obs[k] < 1) return k;
-        }
-      }
-      // Periodic exploration with exponential backoff when K=0 wins.
-      if (req_steps >= next_probe_step) {
-        const int best = best_k(hi);
-        if (best == 0 || (q_obs[0] >= 6 && q[0] < kPlainFallbackP1)) {
-          next_probe_step = req_steps + probe_interval;
-          probe_interval = std::min(probe_interval * 2, 160);
-          return 1;
-        }
-        probe_interval = kExploreEvery;
-        next_probe_step = req_steps + kExploreEvery;
-        if (hi == 1) return 1;
-        if (best == 1) return 2;
-        if (best == hi) return hi - 1;
-        return (explore_cursor++ & 1) ? (best + 1) : (best - 1);
-      }
-      // Collapse guard: if p_1 drops below 0.25, fall back to plain decode (K=0).
-      if (q_obs[0] >= 6 && q[0] < kPlainFallbackP1) return 0;
-      return best_k(hi);
-    }
-
-    void observe_latency(int k, double dt_ms) {
-      if (k < 0 || k > kMaxK || dt_ms <= 0.0) return;
-      if (lat_obs[k] == 0) {
-        lat_ms[k] = dt_ms;
-      } else if (lat_obs[k] == 1) {
-        // First call often includes graph capture / pipeline warmup; replace with the 2nd measurement.
-        lat_ms[k] = dt_ms;
-      } else {
-        // Clamp one-time graph-capture / jitter spikes while still tracking context-length growth.
-        const double clamped = std::min(dt_ms, lat_ms[k] * 1.5);
-        lat_ms[k] = (1.0 - kAlphaL) * lat_ms[k] + kAlphaL * clamped;
-      }
-      ++lat_obs[k];
-      // Latency is monotonically non-decreasing in K; clamp any stale higher lower-K EMA.
-      for (int j = k - 1; j >= 0; --j) {
-        if (lat_obs[j] > 0 && lat_ms[j] > lat_ms[k]) lat_ms[j] = lat_ms[k];
-      }
-    }
-
-    void observe_spec(int k, int committed, double dt_ms) {
-      if (committed > k + 1) return;  // prompt-lookup expanded round: do not pollute MTP stats
-      observe_latency(k, dt_ms);
-      const int accepted = std::max(0, committed - 1);
-      const int lim = std::min(k, kMaxK);
-      for (int j = 0; j < lim; ++j) {
-        const double alpha = std::max(kAlphaP, 1.0 / static_cast<double>(q_obs[j] + 2));
-        if (j < accepted) {
-          q[j] = (1.0 - alpha) * q[j] + alpha * 1.0;
-          ++q_obs[j];
-        } else {
-          q[j] = (1.0 - alpha) * q[j] + alpha * 0.0;
-          ++q_obs[j];
-          break;
-        }
-      }
-    }
-  };
 
   // scheduler thread state
   std::vector<std::shared_ptr<Req>> running;  // admission order
@@ -587,7 +445,7 @@ struct Scheduler::Impl {
                  e.usage.prompt_tokens, e.usage.cached_prompt_tokens, e.usage.completion_tokens,
                  e.usage.time_to_first_token_ms, e.usage.decode_tokens_per_s, q.spec_rounds, q.spec_accepted);
     int adapt_sum = 0;
-    for (int k = 0; k <= Req::kAdaptMaxK; ++k) adapt_sum += q.adapt_k_counts[k];
+    for (int k = 0; k <= AdaptSpec::kMaxK; ++k) adapt_sum += q.adapt_k_counts[k];
     if (opt.spec_auto && adapt_sum > 0) {
       TS_LOG_REQUEST("scheduler: request %llu spec_auto: K0=%d K1=%d K2=%d K3=%d K4=%d K5=%d K6=%d lookup_bursts=%d "
                      "q=[%.2f,%.2f,%.2f,%.2f,%.2f,%.2f] L_ms=[%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f]",

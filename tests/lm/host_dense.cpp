@@ -495,6 +495,9 @@ Status host_score(backend::Stream& s, const blocks::ScoreArgs& a) {
 }  // namespace test_lm
 
 namespace blocks {
+Status attn_qsa_update(backend::Stream&, const AttnOptions&, const AttnPrefillArgs&) {
+  return unimplemented("host dense attention: no QSA index");
+}
 Status attn_decode(backend::Stream& s, const AttnShape& shape, const AttnOptions& o, const AttnArgs& a) { return test_lm::host_attn_decode(s, shape, o, a); }
 Status attn_prefill(backend::Stream& s, const AttnShape& shape, const AttnOptions& o, const AttnPrefillArgs& a) { return test_lm::host_attn_prefill(s, shape, o, a); }
 Status attn_decode_kv(backend::Stream& s, const AttnShape& shape, const AttnOptions& o, const AttnArgs& a, const AttnKvArgs& kv) { return test_lm::host_attn_decode_kv(s, shape, o, a, kv); }

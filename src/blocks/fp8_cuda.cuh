@@ -263,10 +263,10 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(THREADS) fp8_gemv_small_n_cuda_kernel(fp8_detail
 // 2-stage L1::evict_first.L2::256B prefetch + FP16x2 __hfma2).
 // Each warp computes ROWS output rows while loading and converting x to half2 ONCE.
 template <int B, int ROWS, int WARPS>
-TS_GLOBAL void TS_LAUNCH_BOUNDS(WARPS * 32) fp8_gemv_multirow_cuda_kernel(fp8_detail::GemvParams p) {
+TS_DEVICE void fp8_gemv_multirow_rows(fp8_detail::GemvParams p, int block) {
   const int lane = static_cast<int>(ts_lane());
   const int warp = (WARPS == 1) ? 0 : static_cast<int>(ts_warp());
-  const int row0 = (static_cast<int>(ts_block_x()) * WARPS + warp) * ROWS;
+  const int row0 = (block * WARPS + warp) * ROWS;
   if (row0 >= p.n) return;
 
   const size_t k_u4 = static_cast<size_t>(p.k >> 4);
@@ -323,6 +323,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(WARPS * 32) fp8_gemv_multirow_cuda_kernel(fp8_de
           for (int r = 0; r < ROWS; ++r) fma_e4m3_16_h2(w_cur[r], xh, acc0[r][b], acc1[r][b]);
         }
       }
+      if (vn >= total_vec16) break;
 #pragma unroll
       for (int r = 0; r < ROWS; ++r) w_cur[r] = w_nxt[r];
     }
@@ -343,6 +344,113 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(WARPS * 32) fp8_gemv_multirow_cuda_kernel(fp8_de
         dev::store_elem(p.y_type, p.y, static_cast<size_t>(b) * p.ldy + rr, val);
       }
     }
+  }
+}
+
+template <int B, int ROWS, int WARPS>
+TS_GLOBAL void TS_LAUNCH_BOUNDS(WARPS * 32) fp8_gemv_multirow_cuda_kernel(fp8_detail::GemvParams p) {
+  fp8_gemv_multirow_rows<B, ROWS, WARPS>(p, static_cast<int>(ts_block_x()));
+}
+
+// Single-token FP8 rows. Read tile pairs in the original accumulation order.
+template <int K, bool Head = false>
+TS_DEVICE void fp8_pair_row(fp8_detail::GemvParams p, int row) {
+  static_assert(K == 2048 || (K == 4096 && !Head));
+  // The LM head reuses each activation pair across two FP32 logits.
+  constexpr int rows = Head ? 2 : 1;
+  constexpr int stride = K / 16;
+  const int lane = static_cast<int>(ts_lane());
+  const uint4* w = reinterpret_cast<const uint4*>(p.w) + row * stride;
+  float acc0[rows] = {}, acc1[rows] = {}, scale[rows];
+#pragma unroll
+  for (int r = 0; r < rows; ++r)
+    scale[r] = (p.row_scale ? p.row_scale[row + r] : nvfp4_detail::segment_scale(p.seg, row + r)) * kFp8H2Scale;
+#pragma unroll
+  for (int pair = 0; pair < K / 1024; ++pair) {
+    const int v = lane + 64 * pair;
+    uint4 a[rows], b[rows];
+#pragma unroll
+    for (int r = 0; r < rows; ++r) {
+      a[r] = fp8_ld_evict_u4(w + r * stride + v);
+      b[r] = fp8_ld_evict_u4(w + r * stride + v + 32);
+    }
+    __half2 x0[8], x1[8];
+    load_x_scaled_h2_8(p.x + v * 16, x0);
+    load_x_scaled_h2_8(p.x + (v + 32) * 16, x1);
+#pragma unroll
+    for (int r = 0; r < rows; ++r) {
+      fma_e4m3_16_h2(a[r], x0, acc0[r], acc1[r]);
+      fma_e4m3_16_h2(b[r], x1, acc0[r], acc1[r]);
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < rows; ++r) {
+    const float sum = ts_warp_sum(acc0[r] + acc1[r]);
+    if (lane == 0) dev::store_elem(Head ? dev::DType::kF32 : dev::DType::kBF16, p.y, row + r, sum * scale[r]);
+  }
+}
+
+template <bool Head>
+TS_GLOBAL void TS_LAUNCH_BOUNDS(128) fp8_wide_pair_cuda_kernel(fp8_detail::GemvParams p) {
+  const int warp = static_cast<int>(ts_block_x()) * 4 + static_cast<int>(ts_warp());
+  fp8_pair_row<2048, Head>(p, warp * (Head ? 2 : 1));
+}
+
+TS_GLOBAL void TS_LAUNCH_BOUNDS(32) fp8_out_pair_cuda_kernel(fp8_detail::GemvParams p) {
+  fp8_pair_row<4096>(p, static_cast<int>(ts_block_x()));
+}
+
+// One block per BF16 A/B row, then four FP8 QKVZ rows per block.
+// Use the standalone BF16 planner's K slices, even when a warp handles several slices.
+template <int B>
+TS_GLOBAL void TS_LAUNCH_BOUNDS(128) fp8_gdn_proj_kernel(
+    fp8_detail::GemvParams p, const uint16_t* ab, uint16_t* y_ab, int ld_ab) {
+  static_assert((B == 1 || B == 3) && TS_WARP_SIZE == 32);
+  constexpr bool Pair = (B == 1);
+  constexpr int warps = 4;
+  constexpr int ks = B == 1 ? 8 : 4;
+  constexpr int chunks = 256 / ks;
+  const int block = static_cast<int>(ts_block_x());
+  if (block >= 64) {
+    if constexpr (Pair)
+      fp8_pair_row<2048>(p, (block - 64) * 4 + static_cast<int>(ts_warp()));
+    else
+      fp8_gemv_multirow_rows<B, 1, warps>(p, block - 64);
+    return;
+  }
+
+  const int lane = static_cast<int>(ts_lane());
+  const int warp = static_cast<int>(ts_warp());
+  TS_SHARED float partial[ks][B];
+#pragma unroll
+  for (int slice = warp; slice < ks; slice += warps) {
+    float acc[B] = {};
+#pragma unroll
+    for (int i = 0; i < chunks; i += TS_WARP_SIZE) {
+      const int v = slice * chunks + i + lane;
+      const dev::u32x4 w = reinterpret_cast<const dev::u32x4*>(ab)[block * 256 + v];
+#pragma unroll
+      for (int b = 0; b < B; ++b) {
+        const dev::u32x4 x = reinterpret_cast<const dev::u32x4*>(p.x + static_cast<size_t>(b) * p.ldx)[v];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          acc[b] = fmaf(dev::from_bf16(w[j]), dev::from_bf16(x[j]), acc[b]);
+          acc[b] = fmaf(dev::from_bf16(w[j] >> 16), dev::from_bf16(x[j] >> 16), acc[b]);
+        }
+      }
+    }
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+      const float sum = ts_warp_sum(acc[b]);
+      if (lane == 0) partial[slice][b] = sum;
+    }
+  }
+  ts_barrier();
+  if (warp == 0 && lane < B) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < ks; ++j) sum += partial[j][lane];
+    y_ab[static_cast<size_t>(lane) * ld_ab + block] = static_cast<uint16_t>(dev::to_bf16(sum));
   }
 }
 
@@ -422,10 +530,67 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(WARPS * 32) fp8_gemv_glu_cuda_kernel(fp8_detail:
   }
 }
 
+// CTA 0 routes all 256 experts. Each remaining warp projects one K=512 row.
+TS_GLOBAL void TS_LAUNCH_BOUNDS(256) fp8_router_down_kernel(fp8_detail::GemvParams p, const uint16_t* logits,
+                                                           int32_t* ids, float* weights, int norm) {
+  const int block = static_cast<int>(ts_block_x());
+  if (block == 0) {
+    moe_detail::topk_256_cuda<true>(logits, 256, ids, weights, 1, 256, 8, norm);
+    return;
+  }
+  const int row = (block - 1) * 8 + static_cast<int>(ts_warp());
+  const int lane = static_cast<int>(ts_lane());
+  const uint4 w = fp8_ld_evict_u4(reinterpret_cast<const uint4*>(p.w) + row * 32 + lane);
+  __half2 xh[8];
+  load_x_scaled_h2_8(p.x + lane * 16, xh);
+  float a0 = 0.0f, a1 = 0.0f;
+  fma_e4m3_16_h2(w, xh, a0, a1);
+  const float sc = (p.row_scale ? p.row_scale[row] : nvfp4_detail::segment_scale(p.seg, row)) * kFp8H2Scale;
+  const float sum = ts_warp_sum(a0 + a1);
+  if (lane == 0) dev::store_elem(p.y_type, p.y, row, sum * sc);
+}
+
+// Three router CTAs use the same shuffle reduction as standalone batched top-k.
+// Each remaining warp reuses one K=512 weight row across all three tokens.
+template <bool ClearAccum>
+TS_GLOBAL void TS_LAUNCH_BOUNDS(256) fp8_router_down_t3_kernel(fp8_detail::GemvParams p, const uint16_t* logits,
+                                                              int ld_logits, int32_t* ids, float* weights, int norm,
+                                                              float* clear_accum) {
+  const int block = static_cast<int>(ts_block_x());
+  if constexpr (ClearAccum) {
+    // Six extra blocks clear 3 * 2048 floats before the same-stream MoE down projection.
+    if (block >= 259) {
+      reinterpret_cast<float4*>(clear_accum)[(block - 259) * 256 + ts_thread_x()] =
+          make_float4(0.f, 0.f, 0.f, 0.f);
+      return;
+    }
+  }
+  if (block < 3) {
+    moe_detail::topk_256_cuda<false>(logits, ld_logits, ids, weights, 3, 256, 8, norm);
+    return;
+  }
+  const int row = (block - 3) * 8 + static_cast<int>(ts_warp());
+  const int lane = static_cast<int>(ts_lane());
+  const uint4 w = fp8_ld_evict_u4(reinterpret_cast<const uint4*>(p.w) + row * 32 + lane);
+  __half2 xh[3][8];
+#pragma unroll
+  for (int t = 0; t < 3; ++t) load_x_scaled_h2_8(p.x + static_cast<size_t>(t) * p.ldx + lane * 16, xh[t]);
+  float a0[3] = {}, a1[3] = {};
+  fma_e4m3_16_h2_batch<3>(w, xh, a0, a1);
+  const float sc = (p.row_scale ? p.row_scale[row] : nvfp4_detail::segment_scale(p.seg, row)) * kFp8H2Scale;
+#pragma unroll
+  for (int t = 0; t < 3; ++t) {
+    const float sum = ts_warp_sum(a0[t] + a1[t]);
+    if (lane == 0) dev::store_elem(p.y_type, p.y, static_cast<size_t>(t) * p.ldy + row, sum * sc);
+  }
+}
+
 // Split-K multi-row FP8 GEMV for small-medium N (e.g. 256..1024) and narrow SwiGLU projections on 188-SM Blackwell.
-template <int B, int ROWS, int KS, int WARPS, bool GLU>
-TS_GLOBAL void TS_LAUNCH_BOUNDS(WARPS * 32) fp8_gemv_ksplit_cuda_kernel(fp8_detail::GemvParams p) {
+template <int B, int ROWS, int KS, int WARPS, bool GLU, bool FixedHC, bool PackHC = false>
+TS_DEVICE void fp8_gemv_ksplit_rows(fp8_detail::GemvParams p) {
   static_assert(!GLU || ROWS == 1, "GLU uses ROWS == 1");
+  static_assert(!FixedHC || (KS == 8 && WARPS == 8 && ROWS == 1 && !GLU));
+  const int k = FixedHC ? 8192 : p.k;
   TS_SHARED float part[WARPS][ROWS][B];
   const int lane = static_cast<int>(ts_lane());
   const int warp = static_cast<int>(ts_warp());
@@ -441,13 +606,13 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(WARPS * 32) fp8_gemv_ksplit_cuda_kernel(fp8_deta
 #pragma unroll
   for (int r = 0; r < ROWS; ++r) {
     const int rr = (row0 + r < p.n) ? (row0 + r) : (p.n - 1);
-    wrow4[r] = reinterpret_cast<const uint4*>(base_w + static_cast<size_t>(rr) * p.k);
+    wrow4[r] = reinterpret_cast<const uint4*>(base_w + static_cast<size_t>(rr) * k);
   }
 
-  const int total_vec16 = p.k >> 4;
+  const int total_vec16 = k >> 4;
   const int per_slice = (total_vec16 + KS - 1) / KS;
   const int beg = kslice * per_slice;
-  const int end = min(total_vec16, beg + per_slice);
+  const int end = FixedHC ? beg + 64 : min(total_vec16, beg + per_slice);
 
   const uint16_t* xrow[B];
 #pragma unroll
@@ -463,14 +628,19 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(WARPS * 32) fp8_gemv_ksplit_cuda_kernel(fp8_deta
   int v = beg + lane;
   if (v < end) {
     uint4 w_cur[ROWS];
+    if constexpr (!FixedHC) {
 #pragma unroll
-    for (int r = 0; r < ROWS; ++r) w_cur[r] = fp8_ld_evict_u4(wrow4[r] + v);
+      for (int r = 0; r < ROWS; ++r) w_cur[r] = fp8_ld_evict_u4(wrow4[r] + v);
+    }
 
-#pragma unroll 1
+    // HC has exactly two 16-byte vectors per lane in each 1024-column slice.
+#pragma unroll (FixedHC ? 2 : 1)
     for (; v < end; v += 32) {
       const int vn = v + 32;
       uint4 w_nxt[ROWS];
-      if (vn < end) {
+      if constexpr (FixedHC) {
+        w_cur[0] = fp8_ld_evict_u4(wrow4[0] + v);
+      } else if (vn < end) {
 #pragma unroll
         for (int r = 0; r < ROWS; ++r) w_nxt[r] = fp8_ld_evict_u4(wrow4[r] + vn);
       }
@@ -494,8 +664,11 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(WARPS * 32) fp8_gemv_ksplit_cuda_kernel(fp8_deta
           for (int r = 0; r < ROWS; ++r) fma_e4m3_16_h2(w_cur[r], xh, acc0[r][b], acc1[r][b]);
         }
       }
+      if constexpr (!FixedHC) {
+        if (vn >= end) break;
 #pragma unroll
-      for (int r = 0; r < ROWS; ++r) w_cur[r] = w_nxt[r];
+        for (int r = 0; r < ROWS; ++r) w_cur[r] = w_nxt[r];
+      }
     }
   }
 
@@ -532,8 +705,39 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(WARPS * 32) fp8_gemv_ksplit_cuda_kernel(fp8_deta
         val = dev::silu(val) * (u * su);
       }
       if (p.residual) val += dev::load_elem(p.y_type, p.residual, static_cast<size_t>(b) * p.ld_residual + rr);
-      dev::store_elem(p.y_type, p.y, static_cast<size_t>(b) * p.ldy + rr, val);
+      if constexpr (PackHC) {
+        static_assert(FixedHC && (B == 1 || B == 3));
+        // Preserve both BF16 rounding steps. The last four rows are raw injection logits.
+        uint16_t bits = static_cast<uint16_t>(dev::to_bf16(val));
+        if (rr < 256) {
+          const float v = __uint_as_float(static_cast<unsigned>(bits) << 16) * 0.25f;
+          const uint16_t act = static_cast<uint16_t>(dev::to_bf16(dev::silu(v)));
+          const float x = __uint_as_float(static_cast<unsigned>(act) << 16);
+          bits = __half_as_ushort(__float2half_rn(x * kFp8H2InvScale));
+        }
+        static_cast<uint16_t*>(p.y)[static_cast<size_t>(b) * p.ldy + rr] = bits;
+      } else {
+        dev::store_elem(p.y_type, p.y, static_cast<size_t>(b) * p.ldy + rr, val);
+      }
     }
+  }
+}
+
+template <int B, int ROWS, int KS, int WARPS, bool GLU, bool FixedHC = false, bool PackHC = false>
+TS_GLOBAL void TS_LAUNCH_BOUNDS(WARPS * 32) fp8_gemv_ksplit_cuda_kernel(fp8_detail::GemvParams p) {
+  fp8_gemv_ksplit_rows<B, ROWS, KS, WARPS, GLU, FixedHC, PackHC>(p);
+}
+
+// One CTA per SwiGLU row, followed by pairs of 128-thread router groups.
+template <int B>
+TS_GLOBAL void TS_LAUNCH_BOUNDS(256) fp8_shared_gate_router_kernel(fp8_detail::GemvParams p, const uint16_t* router,
+                                                                  uint16_t* logits, int ld_logits) {
+  static_assert((B == 1 || B == 3) && TS_WARP_SIZE == 32);
+  const int block = static_cast<int>(ts_block_x());
+  if (block < 512) {
+    fp8_gemv_ksplit_rows<B, 1, 4, 8, true, false>(p);
+  } else {
+    qwen4_detail::router_sgate_rows<B, 2>(router, p.x, p.ldx, logits, ld_logits, B, 257, 2048, 2 * (block - 512));
   }
 }
 
@@ -649,6 +853,14 @@ Status dispatch_fp8_gemv_cuda_b(backend::Stream& s, const fp8_detail::GemvParams
     const unsigned blocks = static_cast<unsigned>(backend::div_up(p.n, 4));
     return TS_LAUNCH((fp8_gemv_multirow_cuda_kernel<B, 1, 4>), dim3(blocks), dim3(128), 0, s, p);
   }
+  if constexpr (B == 1) {
+    if (p.nb == 1 && p.k == 2048 && !p.glu && !p.residual) {
+      if (p.n == 9216 && p.y_type == dev::DType::kBF16)
+        return TS_LAUNCH((fp8_wide_pair_cuda_kernel<false>), dim3(9216 / 4), dim3(128), 0, s, p);
+      if (p.n == 248080 && p.y_type == dev::DType::kF32)
+        return TS_LAUNCH((fp8_wide_pair_cuda_kernel<true>), dim3(248080 / 8), dim3(128), 0, s, p);
+    }
+  }
   // Very large N (e.g. lm_head 248K): 4 rows/warp for B=1 (4x x-reuse), 2 rows/warp for B>1 (avoid spills).
   if (p.n >= 32768) {
     if constexpr (B == 1) {
@@ -662,6 +874,11 @@ Status dispatch_fp8_gemv_cuda_b(backend::Stream& s, const fp8_detail::GemvParams
   // (3072 / 2304 / 2048 blocks -> 96.1% / 94.3% / 99.0% wave efficiency on 188 SMs, 2x x-reuse).
   if (p.n >= 8192) {
     const unsigned blocks = static_cast<unsigned>(backend::div_up(p.n, 4));
+    if constexpr (B == 3) {
+      // The same four rows per block, with one row's accumulators per warp.
+      if (p.nb == 3 && p.k == 2048 && (p.n == 12288 || p.n == 9216))
+        return TS_LAUNCH((fp8_gemv_multirow_cuda_kernel<3, 1, 4>), dim3(blocks), dim3(128), 0, s, p);
+    }
     return TS_LAUNCH((fp8_gemv_multirow_cuda_kernel<B, 2, 2>), dim3(blocks), dim3(64), 0, s, p);
   }
   // Medium-large N (e.g. 4096): 2 rows/warp, 0 barrier, 0 smem (2048 blocks for M=1 -> 99.0% wave eff).
@@ -677,7 +894,14 @@ Status dispatch_fp8_gemv_cuda_b(backend::Stream& s, const fp8_detail::GemvParams
   // For M=1 with N >= 1536, 1 row/block (2048 blocks = 10.89 blocks/SM -> 99.0% wave eff on 188 SMs,
   // 0 barrier, 0 smem, full K-loop prefetch depth). For M=2..4, 2 rows/block (1024 blocks, 2x x-reuse).
   if (p.n >= 1024) {
+    if constexpr (B == 3) {
+      // Preserve two rows per block and give each row an independent warp.
+      if (p.nb == 3 && p.n == 2048 && (p.k == 2048 || p.k == 4096))
+        return TS_LAUNCH((fp8_gemv_multirow_cuda_kernel<3, 1, 2>), dim3(1024), dim3(64), 0, s, p);
+    }
     if constexpr (B == 1) {
+      if (p.n == 2048 && p.k == 4096 && p.nb == 1 && !p.glu && !p.residual && p.y_type == dev::DType::kBF16)
+        return TS_LAUNCH(fp8_out_pair_cuda_kernel, dim3(2048), dim3(32), 0, s, p);
       if (p.n >= 1536 || p.k <= 2048) {
         return TS_LAUNCH((fp8_gemv_multirow_cuda_kernel<1, 1, 1>), dim3(static_cast<unsigned>(p.n)), dim3(32), 0, s, p);
       }
@@ -689,6 +913,11 @@ Status dispatch_fp8_gemv_cuda_b(backend::Stream& s, const fp8_detail::GemvParams
   }
   // Small-medium N with wide K (e.g. hc.down [256, 8192]): KS=8 (256 threads/block -> 2x warps/SM).
   if (p.k >= 4096) {
+    if constexpr (B == 1 || B == 3) {
+      // Qwen4 stacks 256 down rows and four injection rows.
+      if (p.k == 8192 && p.n == 260 && p.nb == B && !p.residual && p.y_type == dev::DType::kBF16)
+        return TS_LAUNCH((fp8_gemv_ksplit_cuda_kernel<B, 1, 8, 8, false, true>), dim3(260), dim3(256), 0, s, p);
+    }
     return TS_LAUNCH((fp8_gemv_ksplit_cuda_kernel<B, 1, 8, 8, false>), dim3(static_cast<unsigned>(p.n)), dim3(256), 0, s,
                      p);
   }

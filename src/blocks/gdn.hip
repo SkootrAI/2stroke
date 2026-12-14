@@ -5,11 +5,27 @@
 #include <mutex>
 
 #include "blocks/block_device.h"
+#if defined(TS_DEVICE_HIP)
+#include <cstring>
+
+#include "blocks/decode_copies.h"
+#include "blocks/fp8.h"
+#endif
 #include "core/log.h"
 
 namespace ts {
 namespace blocks {
 namespace gdn_detail {
+
+// Preserve the forward pass's FP32 operands until the accepted prefix has
+// been replayed. Rounding either operand early changes the final BF16 state.
+struct alignas(16) ReplayRecord {
+  float key[128];
+  float delta[128];
+  float decay;
+};
+constexpr int kMaxReplaySteps = 6;  // Five draft tokens plus the anchor.
+static_assert(kMaxReplaySteps * sizeof(ReplayRecord) <= 128 * 128 * sizeof(uint16_t));
 
 struct Params {
   const int32_t *row_seq, *row_ntok, *row_tok0;
@@ -418,14 +434,13 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(512) gdn_recurrence_128_kernel(Params p) {
       p.out[ti * p.out_ld + hv * D + dv] = static_cast<uint16_t>(dev::to_bf16(gated));
     }
     if (p.save_steps && t <= p.save_max_steps) {
-      constexpr size_t kReplayRecBytes = 528;
-      const int max_t = p.save_max_steps + 1;
-      uint8_t* rec = p.save_steps + static_cast<size_t>(row * p.save_max_steps) * p.save_step_stride + p.ssm_offset +
-                     (static_cast<size_t>(hv) * max_t + t) * kReplayRecBytes;
       if (sub == 0) {
-        reinterpret_cast<uint16_t*>(rec)[dv] = static_cast<uint16_t>(dev::to_bf16(k_s[dv]));
-        reinterpret_cast<uint16_t*>(rec + 256)[dv] = static_cast<uint16_t>(dev::to_bf16(delta));
-        if (dv == 0) *reinterpret_cast<float*>(rec + 512) = decay;
+        auto* records = reinterpret_cast<ReplayRecord*>(
+            p.save_steps + static_cast<size_t>(row * p.save_max_steps) * p.save_step_stride + p.ssm_offset);
+        auto& rec = records[static_cast<size_t>(hv) * (p.save_max_steps + 1) + t];
+        rec.key[dv] = k_s[dv];
+        rec.delta[dv] = delta;
+        if (dv == 0) rec.decay = decay;
       }
     }
   }
@@ -594,14 +609,13 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(512 / kDvSplit) gdn_recurrence_128_split_kernel(
       p.out[ti * p.out_ld + hv * D + dv] = static_cast<uint16_t>(dev::to_bf16(y_val));
     }
     if (p.save_steps && t <= p.save_max_steps) {
-      constexpr size_t kReplayRecBytes = 528;
-      const int max_t = p.save_max_steps + 1;
-      uint8_t* rec = p.save_steps + static_cast<size_t>(row * p.save_max_steps) * p.save_step_stride + p.ssm_offset +
-                     (static_cast<size_t>(hv) * max_t + t) * kReplayRecBytes;
       if (sub == 0) {
-        reinterpret_cast<uint16_t*>(rec)[dv] = static_cast<uint16_t>(dev::to_bf16(k_s[dv]));
-        reinterpret_cast<uint16_t*>(rec + 256)[dv] = static_cast<uint16_t>(dev::to_bf16(delta));
-        if (dv == 0) *reinterpret_cast<float*>(rec + 512) = decay;
+        auto* records = reinterpret_cast<ReplayRecord*>(
+            p.save_steps + static_cast<size_t>(row * p.save_max_steps) * p.save_step_stride + p.ssm_offset);
+        auto& rec = records[static_cast<size_t>(hv) * (p.save_max_steps + 1) + t];
+        rec.key[dv] = k_s[dv];
+        rec.delta[dv] = delta;
+        if (dv == 0) rec.decay = decay;
       }
     }
     if (t + 1 < ntok) ts_barrier();
@@ -620,6 +634,277 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(512 / kDvSplit) gdn_recurrence_128_split_kernel(
     }
   }
 }
+
+#if defined(TS_DEVICE_HIP)
+// Preserve the split<8> normalization and four-lane recurrence order for each head.
+// With convolution, one block owns a Q/K head and both V heads that consume it.
+template <bool FuseConv, bool EarlyGate = false>
+TS_DEVICE void gdn_recur_norm(Params p) {
+  static_assert(!EarlyGate || FuseConv);
+  static_assert(TS_WARP_SIZE == 32);
+  constexpr int D = 128, kThreads = 64, kWarps = 2, kElemsPerThr = 2;
+  constexpr size_t ti = 0;
+  constexpr int heads = FuseConv ? 2 : 1;
+  TS_SHARED __attribute__((aligned(16))) uint16_t convolved[FuseConv ? 256 : 1];
+  TS_SHARED __attribute__((aligned(16))) float q_s[D], k_s[D];
+  TS_SHARED __attribute__((aligned(16))) uint16_t raw_pair[heads][D];
+  TS_SHARED float red_q[kWarps], red_k[kWarps], decay_pair[heads], beta_pair[heads];
+  const int thread = static_cast<int>(ts_thread_x());
+  const int side = FuseConv ? (thread >> 9) : 0;
+  const int hv = heads * static_cast<int>(ts_block_x()) + side;
+  const int tid = FuseConv ? (thread & 511) : thread;
+  uint16_t* raw = raw_pair[side];
+  float &dec_s = decay_pair[side], &bet_s = beta_pair[side];
+  const int lane = tid % TS_WARP_SIZE;
+  if (hv >= p.v_heads) return;
+  const int seq = p.row_seq[0];
+  // A live T1 row owns token zero. Do not touch any state for a padded row.
+  const bool active = seq >= 0 && seq < p.max_seqs && p.row_ntok[0] == 1 && p.row_tok0[0] == 0;
+  // One wave per V head reads four channels per lane. Only the prefetch
+  // kernel overlaps the gate inputs with the recurrence and the gate with state writes.
+  const int d4 = lane * 4;
+  float w0, w1, w2, w3;
+  uint2 zv;
+  float act0, act1, act2, act3;
+  auto read_z = [&]() {
+    const uint16_t* zp = p.z + static_cast<size_t>(ti) * p.z_ld + hv * D + d4;
+    zv = *reinterpret_cast<const uint2*>(zp);
+  };
+  auto read_norm = [&]() {
+    if (p.norm_weight_f32) {
+      const float4 wf = *reinterpret_cast<const float4*>(p.norm_weight_f32 + d4);
+      w0 = wf.x; w1 = wf.y; w2 = wf.z; w3 = wf.w;
+    } else {
+      const uint2 wb = *reinterpret_cast<const uint2*>(p.norm_weight + d4);
+      w0 = __uint_as_float(wb.x << 16); w1 = __uint_as_float(wb.x & 0xffff0000u);
+      w2 = __uint_as_float(wb.y << 16); w3 = __uint_as_float(wb.y & 0xffff0000u);
+    }
+  };
+  auto activate = [&]() {
+    const float z0 = __uint_as_float(zv.x << 16), z1 = __uint_as_float(zv.x & 0xffff0000u);
+    const float z2 = __uint_as_float(zv.y << 16), z3 = __uint_as_float(zv.y & 0xffff0000u);
+    act0 = gdn_gate_act(z0, p.gate_sigmoid);
+    act1 = gdn_gate_act(z1, p.gate_sigmoid);
+    act2 = gdn_gate_act(z2, p.gate_sigmoid);
+    act3 = gdn_gate_act(z3, p.gate_sigmoid);
+  };
+
+  if (active) {
+    const int dv = tid >> 2;
+    const int sub = tid & 3;
+    const int dk0 = sub * 32;
+    const int hk = FuseConv ? (hv >> 1) : hv / (p.v_heads / p.k_heads);
+
+    const float a_log_val = p.a_log ? p.a_log[hv] : load_bf16(p.a_log_bf16[hv]);
+    const float neg_exp_a = -expf(a_log_val);
+    const float dt_b = p.dt_bias_f32 ? p.dt_bias_f32[hv] : load_bf16(p.dt_bias[hv]);
+    const float q_scale = 0.08838834764831845f;  // 1 / sqrt(128)
+
+    dev::u32x4* s_v4 =
+        reinterpret_cast<dev::u32x4*>(p.fixed_base + static_cast<size_t>(seq) * p.fixed_stride + p.ssm_offset) +
+        static_cast<size_t>(hv) * (D * D / 8);
+
+    float S[32];
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+      load_bf16x8(s_v4[g * 512 + tid], &S[g * 8]);
+    }
+
+    float q_raw[kElemsPerThr], k_raw[kElemsPerThr];
+    auto set_gates = [&]() {
+      const float a_in = load_bf16(p.a[ti * p.a_ld + hv]) + dt_b;
+      const float sp = a_in > 20.0f ? a_in : log1pf(expf(a_in));
+      dec_s = expf(neg_exp_a * sp);
+      const float b_in = load_bf16(p.b[ti * p.b_ld + hv]);
+      bet_s = 1.0f / (1.0f + expf(-b_in));
+    };
+    // Write every Q, K and V channel once. The history stores the original BF16
+    // input. Both heads use the same rounded convolution result as the separate pass.
+    if constexpr (FuseConv) {
+      auto conv = [&](int c) -> uint16_t {
+        uint16_t* state = reinterpret_cast<uint16_t*>(
+            p.fixed_base + static_cast<size_t>(seq) * p.fixed_stride + p.conv_offset);
+        const uint2 wv = *reinterpret_cast<const uint2*>(p.conv_weight + static_cast<size_t>(c) * 4);
+        const float w0 = __uint_as_float(wv.x << 16);
+        const float w1 = __uint_as_float(wv.x & 0xffff0000u);
+        const float w2 = __uint_as_float(wv.y << 16);
+        const float w3 = __uint_as_float(wv.y & 0xffff0000u);
+        const uint16_t b0 = state[c], b1 = state[8192 + c], b2 = state[16384 + c], bx = p.qkv[c];
+        const float s0 = load_bf16(b0), s1 = load_bf16(b1), s2 = load_bf16(b2), x = load_bf16(bx);
+        const float y = fmaf(w0, s0, fmaf(w1, s1, fmaf(w2, s2, w3 * x)));
+        const uint16_t value = static_cast<uint16_t>(dev::to_bf16(dev::silu(y)));
+        state[c] = b1;
+        state[8192 + c] = b2;
+        state[16384 + c] = bx;
+        p.qkv[c] = value;
+        return value;
+      };
+      if (tid == 384) set_gates();
+      // Two waves per Q or K vector retain the original (d, d+64) lane order.
+      // Both V heads read the same normalized pair after the second barrier.
+      if (thread < 128) {
+        const bool key = thread >= 64;
+        const int start = (hk + (key ? 16 : 0)) * D + (thread & 63);
+        float ss = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kElemsPerThr; ++i) {
+          q_raw[i] = load_bf16(conv(start + i * kThreads));
+          ss = fmaf(q_raw[i], q_raw[i], ss);
+        }
+        const float sum = ts_warp_sum(ss);
+        if (lane == 0) (key ? red_k : red_q)[(thread >> 5) & 1] = sum;
+      } else if (thread < 384) {
+        const int i = thread - 128;
+        convolved[i] = conv((32 + 2 * hk) * D + i);
+      }
+    }
+    float v_val;
+    if constexpr (!FuseConv) {
+      const int q_base = hk * D;
+      const int k_base = (p.k_heads + hk) * D;
+      const int v_base = (2 * p.k_heads + hv) * D;
+      v_val = load_bf16(p.qkv[v_base + dv]);
+      if (tid < kThreads) {
+        float q_sq_local = 0.0f;
+        float k_sq_local = 0.0f;
+#pragma unroll
+        for (int e = 0; e < kElemsPerThr; ++e) {
+          const int d = tid + e * kThreads;
+          q_raw[e] = load_bf16(p.qkv[q_base + d]);
+          k_raw[e] = load_bf16(p.qkv[k_base + d]);
+          q_sq_local = fmaf(q_raw[e], q_raw[e], q_sq_local);
+          k_sq_local = fmaf(k_raw[e], k_raw[e], k_sq_local);
+        }
+        float q_tot = ts_warp_sum(q_sq_local);
+        float k_tot = ts_warp_sum(k_sq_local);
+        if (tid == 0) set_gates();
+        if (lane == 0) {
+          red_q[tid / TS_WARP_SIZE] = q_tot;
+          red_k[tid / TS_WARP_SIZE] = k_tot;
+        }
+      }
+    }
+    ts_barrier();
+    if constexpr (FuseConv) {
+      if (thread < 128) {
+        const bool key = thread >= 64;
+        const float* partial = key ? red_k : red_q;
+        float total = 0.0f;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) total += partial[w];
+        const float inv = key ? rsqrtf(total + 1e-6f) : rsqrtf(total + 1e-6f) * q_scale;
+        float* dst = key ? k_s : q_s;
+        const int d = thread & 63;
+        dst[d] = q_raw[0] * inv;
+        dst[d + 64] = q_raw[1] * inv;
+      }
+    } else if (tid < kThreads) {
+      float q_tot = 0.0f, k_tot = 0.0f;
+#pragma unroll
+      for (int w = 0; w < kWarps; ++w) {
+        q_tot += red_q[w];
+        k_tot += red_k[w];
+      }
+      const float q_inv = rsqrtf(q_tot + 1e-6f) * q_scale;
+      const float k_inv = rsqrtf(k_tot + 1e-6f);
+#pragma unroll
+      for (int e = 0; e < kElemsPerThr; ++e) {
+        const int d = tid + e * kThreads;
+        q_s[d] = q_raw[e] * q_inv;
+        k_s[d] = k_raw[e] * k_inv;
+      }
+    }
+    ts_barrier();
+    if constexpr (FuseConv) v_val = load_bf16(convolved[side * D + dv]);
+    const float decay = dec_s;
+    const float beta = bet_s;
+    const float4* ks4 = reinterpret_cast<const float4*>(k_s + dk0);
+    const float4* qs4 = reinterpret_cast<const float4*>(q_s + dk0);
+    if (EarlyGate && tid < TS_WARP_SIZE) {
+      read_z();
+      read_norm();
+    }
+    float v_pred = 0.0f;
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+      const float4 kv = ks4[g];
+      S[g * 4 + 0] *= decay; v_pred = fmaf(S[g * 4 + 0], kv.x, v_pred);
+      S[g * 4 + 1] *= decay; v_pred = fmaf(S[g * 4 + 1], kv.y, v_pred);
+      S[g * 4 + 2] *= decay; v_pred = fmaf(S[g * 4 + 2], kv.z, v_pred);
+      S[g * 4 + 3] *= decay; v_pred = fmaf(S[g * 4 + 3], kv.w, v_pred);
+    }
+    v_pred += ts_shfl_xor(v_pred, 1);
+    v_pred += ts_shfl_xor(v_pred, 2);
+
+    const float delta = beta * (v_val - v_pred);
+    float y_val = 0.0f;
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+      const float4 kv = ks4[g];
+      const float4 qv = qs4[g];
+      S[g * 4 + 0] = fmaf(kv.x, delta, S[g * 4 + 0]); y_val = fmaf(S[g * 4 + 0], qv.x, y_val);
+      S[g * 4 + 1] = fmaf(kv.y, delta, S[g * 4 + 1]); y_val = fmaf(S[g * 4 + 1], qv.y, y_val);
+      S[g * 4 + 2] = fmaf(kv.z, delta, S[g * 4 + 2]); y_val = fmaf(S[g * 4 + 2], qv.z, y_val);
+      S[g * 4 + 3] = fmaf(kv.w, delta, S[g * 4 + 3]); y_val = fmaf(S[g * 4 + 3], qv.w, y_val);
+    }
+    y_val += ts_shfl_xor(y_val, 1);
+    y_val += ts_shfl_xor(y_val, 2);
+
+    if (sub == 0) raw[dv] = static_cast<uint16_t>(dev::to_bf16(y_val));
+#pragma unroll
+    for (int g = 0; g < 4; ++g) s_v4[g * 512 + tid] = pack_bf16x8(&S[g * 8]);
+    if (EarlyGate && tid < TS_WARP_SIZE) activate();
+    ts_barrier();
+  }
+  // As in the standalone pass, even an inactive slot receives the norm of its old output.
+  if (tid >= TS_WARP_SIZE) return;
+  auto pack2 = [](float a, float b) -> uint32_t {
+    return static_cast<uint32_t>(static_cast<uint16_t>(dev::to_bf16(a))) |
+           (static_cast<uint32_t>(static_cast<uint16_t>(dev::to_bf16(b))) << 16);
+  };
+  uint16_t* op = p.out + static_cast<size_t>(ti) * p.out_ld + hv * D + d4;
+  const uint2 yv = active ? *reinterpret_cast<const uint2*>(raw + d4) : *reinterpret_cast<const uint2*>(op);
+  if (!EarlyGate || !active) read_z();
+  const float y0 = __uint_as_float(yv.x << 16), y1 = __uint_as_float(yv.x & 0xffff0000u);
+  const float y2 = __uint_as_float(yv.y << 16), y3 = __uint_as_float(yv.y & 0xffff0000u);
+  const float y_tot = ts_warp_sum(fmaf(y0, y0, fmaf(y1, y1, fmaf(y2, y2, y3 * y3))));
+  const float y_inv = rsqrtf(y_tot * (1.0f / static_cast<float>(D)) + p.rms_eps);
+  if (!EarlyGate || !active) {
+    read_norm();
+    activate();
+  }
+  *reinterpret_cast<uint2*>(op) =
+      make_uint2(pack2((y0 * y_inv * w0) * act0,
+                       (y1 * y_inv * w1) * act1),
+                 pack2((y2 * y_inv * w2) * act2,
+                       (y3 * y_inv * w3) * act3));
+}
+
+TS_GLOBAL void TS_LAUNCH_BOUNDS(512) gdn_recur_norm_kernel(Params p) {
+  gdn_recur_norm<false>(p);
+}
+
+TS_GLOBAL void TS_LAUNCH_BOUNDS(1024) gdn_fused_step_kernel(Params p) {
+  gdn_recur_norm<true>(p);
+}
+
+// Extra blocks each read one 16 KiB stripe (four rows). They never touch the
+// recurrent state. Cache residency is only a hint for the next stream launch.
+TS_GLOBAL void TS_LAUNCH_BOUNDS(1024) gdn_prefetch_kernel(Params p, const void* weights) {
+  const unsigned b = ts_block_x();
+  if (b < 16) {
+    gdn_recur_norm<true, true>(p);
+    return;
+  }
+#if defined(__HIP_DEVICE_COMPILE__)
+  const auto* src = static_cast<const dev::u32x4*>(weights) + (b - 16) * 1024 + ts_thread_x();
+  const dev::u32x4 a = src[0];
+  __asm__ volatile("" : : "v"(a) : "memory");
+#else
+  (void)weights;
+#endif
+}
+#endif
 
 // Prefill/verify pre-pass: L2-normalize Q (* 1/sqrt(128)) and K in-place in p.qkv (1 wave/head-tok, vectorized, zero barriers).
 TS_GLOBAL void TS_LAUNCH_BOUNDS(128) gdn_qk_l2norm_kernel(Params p, int total_tokens) {
@@ -675,8 +960,9 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(128) gdn_qk_l2norm_kernel(Params p, int total_to
 // - kDvSplit=1 (512 threads/CTA) for batched decode/verify (rows >= 4): zero redundant Q/K loads.
 // - kDvSplit=8 (64 threads/CTA -> 384 CTAs on 1 seq) for prefill: saturates all SMs with low wave tail.
 // - kDvSplit=4, kChunk=8 (128 threads/CTA -> 1,536 CTAs on 8 seqs, 8 KB smem) for batched MTP verify.
-template <int kDvSplit, int kChunk = 16>
+template <int kDvSplit, int kChunk = 16, bool kNoReplay = false, bool kSwizzle = false>
 TS_GLOBAL void TS_LAUNCH_BOUNDS(512 / kDvSplit) gdn_recurrence_128_prefill_kernel(Params p) {
+  static_assert(!kSwizzle || kNoReplay, "Replay reads require linear K storage");
   constexpr int D = 128;
   constexpr int kThreads = 512 / kDvSplit;
   constexpr int kDvPerBlk = D / kDvSplit;
@@ -734,14 +1020,17 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(512 / kDvSplit) gdn_recurrence_128_prefill_kerne
     for (int idx8 = tid; idx8 < nc * (D / 8); idx8 += kThreads) {
       const int c = idx8 >> 4;
       const int d8 = (idx8 & 15) * 8;
+      // Four lanes consume consecutive 32-float strips. Shift each strip's
+      // 8-float groups to distinct LDS banks and undo the XOR on float4 reads.
+      const int lds8 = kSwizzle ? (d8 ^ ((d8 >> 5) * 8)) : d8;
       const uint16_t* qkv_t = p.qkv + static_cast<size_t>(tok0 + t0 + c) * p.qkv_ld;
       float qtmp[8], ktmp[8];
       load_bf16x8(*reinterpret_cast<const dev::u32x4*>(qkv_t + q_base + d8), qtmp);
       load_bf16x8(*reinterpret_cast<const dev::u32x4*>(qkv_t + k_base + d8), ktmp);
-      *reinterpret_cast<float4*>(&q_c[c][d8]) = float4{qtmp[0], qtmp[1], qtmp[2], qtmp[3]};
-      *reinterpret_cast<float4*>(&q_c[c][d8 + 4]) = float4{qtmp[4], qtmp[5], qtmp[6], qtmp[7]};
-      *reinterpret_cast<float4*>(&k_c[c][d8]) = float4{ktmp[0], ktmp[1], ktmp[2], ktmp[3]};
-      *reinterpret_cast<float4*>(&k_c[c][d8 + 4]) = float4{ktmp[4], ktmp[5], ktmp[6], ktmp[7]};
+      *reinterpret_cast<float4*>(&q_c[c][lds8]) = float4{qtmp[0], qtmp[1], qtmp[2], qtmp[3]};
+      *reinterpret_cast<float4*>(&q_c[c][lds8 + 4]) = float4{qtmp[4], qtmp[5], qtmp[6], qtmp[7]};
+      *reinterpret_cast<float4*>(&k_c[c][lds8]) = float4{ktmp[0], ktmp[1], ktmp[2], ktmp[3]};
+      *reinterpret_cast<float4*>(&k_c[c][lds8 + 4]) = float4{ktmp[4], ktmp[5], ktmp[6], ktmp[7]};
     }
     // Cooperative preload of V[nc][kDvPerBlk] into LDS (eliminates per-token global stall).
     for (int idx = tid; idx < nc * kDvPerBlk; idx += kThreads) {
@@ -771,7 +1060,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(512 / kDvSplit) gdn_recurrence_128_prefill_kerne
       float v_pred = 0.0f;
 #pragma unroll
       for (int g = 0; g < 8; ++g) {
-        const float4 kv = ks4[g];
+        const float4 kv = ks4[kSwizzle ? (g ^ (sub * 2)) : g];
         S[g * 4 + 0] *= decay; v_pred = fmaf(S[g * 4 + 0], kv.x, v_pred);
         S[g * 4 + 1] *= decay; v_pred = fmaf(S[g * 4 + 1], kv.y, v_pred);
         S[g * 4 + 2] *= decay; v_pred = fmaf(S[g * 4 + 2], kv.z, v_pred);
@@ -784,8 +1073,8 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(512 / kDvSplit) gdn_recurrence_128_prefill_kerne
       float y_val = 0.0f;
 #pragma unroll
       for (int g = 0; g < 8; ++g) {
-        const float4 kv = ks4[g];
-        const float4 qv = qs4[g];
+        const float4 kv = ks4[kSwizzle ? (g ^ (sub * 2)) : g];
+        const float4 qv = qs4[kSwizzle ? (g ^ (sub * 2)) : g];
         S[g * 4 + 0] = fmaf(kv.x, delta, S[g * 4 + 0]); y_val = fmaf(S[g * 4 + 0], qv.x, y_val);
         S[g * 4 + 1] = fmaf(kv.y, delta, S[g * 4 + 1]); y_val = fmaf(S[g * 4 + 1], qv.y, y_val);
         S[g * 4 + 2] = fmaf(kv.z, delta, S[g * 4 + 2]); y_val = fmaf(S[g * 4 + 2], qv.z, y_val);
@@ -798,22 +1087,21 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(512 / kDvSplit) gdn_recurrence_128_prefill_kerne
         p.out[ti * p.out_ld + hv * D + dv] = static_cast<uint16_t>(dev::to_bf16(y_val));
       }
       const int t = t0 + c;
-      if (p.save_steps && t <= p.save_max_steps) {
-        constexpr size_t kReplayRecBytes = 528;
-        const int max_t = p.save_max_steps + 1;
-        uint8_t* rec = p.save_steps + static_cast<size_t>(row * p.save_max_steps) * p.save_step_stride + p.ssm_offset +
-                       (static_cast<size_t>(hv) * max_t + t) * kReplayRecBytes;
+      if (!kNoReplay && p.save_steps && t <= p.save_max_steps) {
         if (sub == 0) {
-          reinterpret_cast<uint16_t*>(rec)[dv] = static_cast<uint16_t>(dev::to_bf16(k_c[c][dv]));
-          reinterpret_cast<uint16_t*>(rec + 256)[dv] = static_cast<uint16_t>(dev::to_bf16(delta));
-          if (dv == 0) *reinterpret_cast<float*>(rec + 512) = decay;
+          auto* records = reinterpret_cast<ReplayRecord*>(
+              p.save_steps + static_cast<size_t>(row * p.save_max_steps) * p.save_step_stride + p.ssm_offset);
+          auto& rec = records[static_cast<size_t>(hv) * (p.save_max_steps + 1) + t];
+          rec.key[dv] = k_c[c][dv];
+          rec.delta[dv] = delta;
+          if (dv == 0) rec.decay = decay;
         }
       }
     }
     if (t0 + kChunk < ntok) ts_barrier();
   }
 
-  if (!p.save_steps) {
+  if (kNoReplay || !p.save_steps) {
 #pragma unroll
     for (int g = 0; g < 4; ++g) s_v4[g * 512 + tid_512] = pack_bf16x8(&S[g * 8]);
   }
@@ -2248,7 +2536,12 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) transpose_i32_kernel(const int32_t* src, in
 
 }  // namespace gdn_detail
 
+#if defined(TS_DEVICE_HIP)
+static Status gdn_forward_impl(backend::Stream& stream, const GdnArgs& a, bool fuse_norm,
+                               const void* prefetch = nullptr) {
+#else
 Status gdn_forward(backend::Stream& stream, const GdnArgs& a) {
+#endif
   const GdnShape& s = a.shape;
   if (s.head_dim != 128 || s.conv_kernel != 4 || s.k_heads < 1 || s.v_heads < 1 || s.v_heads % s.k_heads != 0)
     return unimplemented("gdn: supported head_dim=128, conv_kernel=4, v_heads multiple of k_heads");
@@ -2256,6 +2549,9 @@ Status gdn_forward(backend::Stream& stream, const GdnArgs& a) {
       (!a.norm_weight && !a.norm_weight_f32) || !a.qkv || !a.z || !a.a || !a.b || !a.out)
     return invalid_argument("gdn: missing required buffer");
   if (a.step.rows < 1 || a.step.tokens < 1) return invalid_argument("gdn: empty step");
+
+  if (a.save_steps && (a.save_max_steps < 1 || a.save_max_steps >= gdn_detail::kMaxReplaySteps))
+    return invalid_argument("gdn: invalid replay capacity");
 
   gdn_detail::Params p{};
   p.row_seq = a.step.row_seq;
@@ -2295,6 +2591,17 @@ Status gdn_forward(backend::Stream& stream, const GdnArgs& a) {
   p.qkv_dim = s.qkv_dim();
   p.rms_eps = s.rms_eps;
   p.gate_sigmoid = s.gate_sigmoid ? 1 : 0;
+
+#if defined(TS_DEVICE_HIP)
+  // try_gdn_recur_norm already checked T1 decode, 16 K / 32 V heads, four taps,
+  // sigmoid gating, state bounds, pitches and absence of speculative checkpoints.
+  if (fuse_norm && std::strcmp(device_arch(stream), "gfx1151") == 0) {
+    if (prefetch)
+      return TS_LAUNCH(gdn_detail::gdn_prefetch_kernel, dim3(16 + kOutputPrefetchRows / 4), dim3(1024),
+                       0, stream, p, prefetch);
+    return TS_LAUNCH(gdn_detail::gdn_fused_step_kernel, dim3(16), dim3(1024), 0, stream, p);
+  }
+#endif
 
   const int conv_nchunks = (p.rows == 1 && !a.save_steps && a.step.tokens >= 64)
                                ? std::min(16, backend::div_up(a.step.tokens, 64))
@@ -2349,6 +2656,13 @@ Status gdn_forward(backend::Stream& stream, const GdnArgs& a) {
                                    dim3(static_cast<unsigned>(p.v_heads * 4), static_cast<unsigned>(p.rows)), dim3(128), 0, stream, p));
     } else
 #endif
+#if defined(TS_DEVICE_HIP)
+    if (p.rows == 1 && !a.save_steps && a.step.tokens == 4096 &&
+        p.k_heads == 16 && p.v_heads == 32 && std::strcmp(device_arch(stream), "gfx1151") == 0) {
+      TS_RETURN_IF_ERROR(TS_LAUNCH((gdn_detail::gdn_recurrence_128_prefill_kernel<4, 8, true, true>),
+                                   dim3(static_cast<unsigned>(p.v_heads * 4)), dim3(128), 0, stream, p));
+    } else
+#endif
     if (p.rows <= 2 && !a.save_steps) {
       TS_RETURN_IF_ERROR(TS_LAUNCH((gdn_detail::gdn_recurrence_128_prefill_kernel<8>),
                                    dim3(static_cast<unsigned>(p.v_heads * 8), static_cast<unsigned>(p.rows)), dim3(64), 0, stream, p));
@@ -2362,6 +2676,10 @@ Status gdn_forward(backend::Stream& stream, const GdnArgs& a) {
     const unsigned ng_blocks = static_cast<unsigned>(backend::div_up(p.v_heads * a.step.tokens, kWavesPerBlk));
     return TS_LAUNCH((gdn_detail::gdn_out_norm_gate_kernel<128>), dim3(ng_blocks), dim3(128), 0, stream, p, a.step.tokens);
   }
+#if defined(TS_DEVICE_HIP)
+  if (fuse_norm)
+    return TS_LAUNCH(gdn_detail::gdn_recur_norm_kernel, dim3(32), dim3(512), 0, stream, p);
+#endif
   if (p.rows <= 2 && p.v_heads * p.rows <= 64) {
     if (p.rows == 1 && p.v_heads <= 32) {
       TS_RETURN_IF_ERROR(TS_LAUNCH((gdn_detail::gdn_recurrence_128_split_kernel<8>),
@@ -2383,6 +2701,65 @@ Status gdn_forward(backend::Stream& stream, const GdnArgs& a) {
   }
   return TS_LAUNCH(gdn_detail::gdn_recurrence_128_kernel, dim3(static_cast<unsigned>(p.v_heads), static_cast<unsigned>(p.rows)), dim3(512), 0, stream, p);
 }
+
+#if defined(TS_DEVICE_HIP)
+static Status try_gdn_recur_norm_impl(backend::Stream& stream, const GdnArgs& a, bool& launched,
+                                      const void* prefetch) {
+  launched = false;
+  const auto& sh = a.shape;
+  if (!a.step.decode || a.step.tokens != 1 || a.step.rows != 1 || a.save_steps ||
+      sh.k_heads != 16 || sh.v_heads != 32 || sh.head_dim != 128 || sh.conv_kernel != 4 || !sh.gate_sigmoid)
+    return Status::ok();
+  const char* arch = device_arch(stream);
+  if (std::strcmp(arch, "gfx1151") != 0 && std::strcmp(arch, "gfx1201") != 0) return Status::ok();
+  if (!a.step.row_seq || !a.step.row_ntok || !a.step.row_tok0 || a.seqs.max_seqs < 1 ||
+      a.qkv_ld < sh.qkv_dim() || a.z_ld < sh.v_dim() || a.a_ld < sh.v_heads || a.b_ld < sh.v_heads ||
+      a.out_ld < sh.v_dim() || a.layer_state_offset > a.fixed_stride ||
+      sh.layer_state_bytes() > a.fixed_stride - a.layer_state_offset)
+    return invalid_argument("gdn: invalid T1 row, strides or fixed state");
+  TS_RETURN_IF_ERROR(gdn_forward_impl(stream, a, true, prefetch));
+  launched = true;
+  return Status::ok();
+}
+
+Status try_gdn_recur_norm(backend::Stream& stream, const GdnArgs& a, bool& launched) {
+  return try_gdn_recur_norm_impl(stream, a, launched, nullptr);
+}
+
+Status try_gdn_prefetch(backend::Stream& stream, const GdnArgs& a, const MatrixDesc& w,
+                        uint16_t* y, int ldy, bool& launched) {
+  launched = false;
+  if (w.format != MatrixFormat::kFP8 || w.n != 2048 || w.k != 4096 || !w.data || !w.scales ||
+      !a.out || a.out_ld < 4096 || (a.out_ld & 7) || !y || ldy < 2048 ||
+      ((reinterpret_cast<uintptr_t>(w.data) | reinterpret_cast<uintptr_t>(a.out)) & 15u) ||
+      std::strcmp(device_arch(stream), "gfx1151") != 0)
+    return Status::ok();
+  // Reject overlap before the recurrence updates its history. Only the first row is live.
+  const auto input = reinterpret_cast<uintptr_t>(a.out);
+  const auto output = reinterpret_cast<uintptr_t>(y);
+  if (input <= output ? output - input < 4096 * sizeof(uint16_t) : input - output < 2048 * sizeof(uint16_t))
+    return invalid_argument("gdn prefetch: projection input and output overlap");
+  TS_RETURN_IF_ERROR(check_matrix(w, "gdn out_proj"));
+  TS_RETURN_IF_ERROR(try_gdn_recur_norm_impl(stream, a, launched, w.data));
+  if (!launched) return Status::ok();
+  Fp8Args proj;
+  proj.w = w;
+  proj.x = a.out;
+  proj.ldx = a.out_ld;
+  proj.tokens = 1;
+  proj.y = y;
+  proj.ldy = ldy;
+  proj.output_prefetched = true;
+  return fp8_gemv(stream, proj);
+}
+
+Status gdn_forward(backend::Stream& stream, const GdnArgs& a) {
+  bool launched = false;
+  TS_RETURN_IF_ERROR(try_gdn_recur_norm(stream, a, launched));
+  if (launched) return Status::ok();
+  return gdn_forward_impl(stream, a, false);
+}
+#endif
 
 Status apply_silu_gate(backend::Stream& stream, uint16_t* y, int ldy, const uint16_t* gate, int ldg, int tokens, int width) {
   if (!y || !gate || tokens < 1 || width < 1 || ldy < width || ldg < width)
@@ -2498,10 +2875,8 @@ struct CommitReplayParams {
 
 TS_GLOBAL void TS_LAUNCH_BOUNDS(512) gdn_commit_replay_kernel(CommitReplayParams p) {
   constexpr int D = 128;
-  constexpr int kMaxSteps = 6;  // up to kMaxMtpDraft + 1
-  constexpr size_t kReplayRecBytes = 528;
-  TS_SHARED float k_s[kMaxSteps][D];
-  TS_SHARED float dec_s[kMaxSteps];
+  TS_SHARED float k_s[kMaxReplaySteps][D];
+  TS_SHARED float dec_s[kMaxReplaySteps];
 
   const int bx = static_cast<int>(ts_block_x());
   const int by = static_cast<int>(ts_block_y());
@@ -2533,16 +2908,16 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(512) gdn_commit_replay_kernel(CommitReplayParams
       static_cast<size_t>(hv) * (D * D / 8);
 
   const int max_t = p.save_max_steps + 1;
-  const uint8_t* rec_base = p.save_steps + static_cast<size_t>(row * p.save_max_steps) * p.save_step_stride + layer_off +
-                            p.ssm_offset + (static_cast<size_t>(hv) * max_t) * kReplayRecBytes;
+  const auto* records = reinterpret_cast<const ReplayRecord*>(
+      p.save_steps + static_cast<size_t>(row * p.save_max_steps) * p.save_step_stride + layer_off + p.ssm_offset) +
+      static_cast<size_t>(hv) * max_t;
 
   // Preload all m steps of k_s[t][0..127] and dec_s[t] in parallel -> 1 single barrier for the whole kernel!
   for (int idx = tid; idx < m * D; idx += 512) {
     const int t = idx >> 7;
     const int d = idx & 127;
-    const uint8_t* rec = rec_base + static_cast<size_t>(t) * kReplayRecBytes;
-    k_s[t][d] = load_bf16(reinterpret_cast<const uint16_t*>(rec)[d]);
-    if (d == 0) dec_s[t] = *reinterpret_cast<const float*>(rec + 512);
+    k_s[t][d] = records[t].key[d];
+    if (d == 0) dec_s[t] = records[t].decay;
   }
 
   float S[32];
@@ -2558,8 +2933,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(512) gdn_commit_replay_kernel(CommitReplayParams
   ts_barrier();
 
   for (int t = 0; t < m; ++t) {
-    const uint8_t* rec = rec_base + static_cast<size_t>(t) * kReplayRecBytes;
-    const float delta = load_bf16(reinterpret_cast<const uint16_t*>(rec + 256)[dv]);
+    const float delta = records[t].delta[dv];
     const float decay = dec_s[t];
     const float* ks = k_s[t] + dk0;
 #pragma unroll
@@ -2585,6 +2959,8 @@ bool gdn_supports_commit_replay() { return true; }
 Status gdn_commit_replay(backend::Stream& stream, const GdnCommitArgs& a) {
   if (!a.fixed_data || !a.save_steps || a.batch < 1 || a.batch > 8 || a.num_gdn_layers < 1 || a.shape.head_dim != 128)
     return invalid_argument("gdn_commit_replay: bad arguments");
+  if (a.save_max_steps < 1 || a.save_max_steps >= gdn_detail::kMaxReplaySteps)
+    return invalid_argument("gdn_commit_replay: invalid replay capacity");
   gdn_detail::CommitReplayParams p{};
   p.fixed_base = static_cast<uint8_t*>(a.fixed_data);
   p.fixed_stride = a.fixed_stride;
@@ -2597,6 +2973,8 @@ Status gdn_commit_replay(backend::Stream& stream, const GdnCommitArgs& a) {
   p.v_heads = a.shape.v_heads;
   p.save_max_steps = a.save_max_steps;
   for (int i = 0; i < a.batch; ++i) {
+    if (a.m_steps[i] > a.save_max_steps + 1)
+      return invalid_argument("gdn_commit_replay: accepted prefix exceeds replay capacity");
     p.seqs[i] = a.seqs[i];
     p.m_steps[i] = a.m_steps[i];
   }

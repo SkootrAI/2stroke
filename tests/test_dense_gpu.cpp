@@ -229,9 +229,23 @@ int run_gemv(Device& d, Stream& s, const GemvCase& c, uint64_t seed) {
   for (size_t i = 0; i < res.size(); ++i) store_as(c.y_type, res_ref_raw.data(), i, res[i]);
   if (c.ep.mul) rep.mul = mul_raw.data();
   if (c.ep.residual) rep.residual = res_ref_raw.data();
+  const std::vector<float>* wf_ptr = &hw.f;
+  const std::vector<float>* wuf_ptr = glu ? &hu.f : nullptr;
+#if defined(TWOSTROKE_HAVE_METAL)
+  // Metal Q8 batched BF16 kernels use simdgroup_half8x8 MMA, which rounds dequantized weights to FP16.
+  std::vector<float> wf_f16;
+  const bool uses_metal_q8_mma =
+      c.wtype == WeightType::kQ8 && c.x_type == DType::kBF16 && !glu && (c.k & 31) == 0 && (ldx & 7) == 0 &&
+      (c.batch >= 8 || ((c.k & 127) == 0 && c.batch >= 2 && (c.group == 0 || (c.group >= 16 && (c.group & 15) == 0))));
+  if (uses_metal_q8_mma) {
+    wf_f16 = hw.f;
+    for (float& v : wf_f16) v = round_to(DType::kF16, v);
+    wf_ptr = &wf_f16;
+  }
+#endif
   std::vector<double> asum;
-  ref_dense(hw.f.data(), glu ? hu.f.data() : nullptr, c.n, c.k, x.data(), ldx, c.batch, rep, c.y_type, ref_raw.data(),
-            ldy, &asum);
+  ref_dense(wf_ptr->data(), wuf_ptr ? wuf_ptr->data() : nullptr, c.n, c.k, x.data(), ldx, c.batch, rep, c.y_type,
+            ref_raw.data(), ldy, &asum);
   for (size_t i = 0; i < ref.size(); ++i) ref[i] = load_as(c.y_type, ref_raw.data(), i);
 
   std::vector<float> got = download(d, dy, c.y_type, y0.size());
@@ -413,8 +427,14 @@ int run_gemm(Device& d, Stream& s, int m, int n, int k, int group, DType y_type,
   HostWeight hw = make_weight(WeightType::kQ8, n, k, group, seed);
   DeviceWeight dw = to_device(d, hw);
   // The kernel multiplies exact int8 values and scales the FP32 partial sums per group, so the
-  // reference is the plain float dequantization, as for the GEMV.
-  const std::vector<float>& wf = hw.f;
+  // reference is the plain float dequantization, as for the GEMV. On Metal, dense_q8_gemm_k
+  // uses simdgroup_half8x8 MMA, which rounds dequantized weights to FP16.
+  std::vector<float> wf = hw.f;
+#if defined(TWOSTROKE_HAVE_METAL)
+  if ((k % 32) == 0) {
+    for (float& v : wf) v = round_to(DType::kF16, v);
+  }
+#endif
 
   const int ldx = k + 8, ldy = n + 2, ld_aux = n + 4;
   std::vector<float> x = random_values(static_cast<size_t>(m) * ldx, seed + 1, 1.0);

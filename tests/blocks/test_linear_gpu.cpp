@@ -8,6 +8,10 @@
 // another order (decode and prefill path) are held to the same bar. Everything else is bit for bit.
 #include "linear_test_util.h"
 #if TS_BLOCKS_RECORD && !TS_BLOCKS_EMU
+#include "blocks/fp8.h"
+#include "blocks/gdn.h"
+#include "blocks/moe_ops.h"
+#include "blocks/qwen4_ops.h"
 #include "linear_fixed.h"
 #endif
 
@@ -16,6 +20,1024 @@ using namespace ts::blocks_test;
 #if TS_BLOCKS_RECORD
 using namespace ts::blocks;
 #endif
+
+static void check_gdn_proj_exact(const char* name, int tokens) {
+  Rig g(name);
+#if TS_BLOCKS_RECORD
+#if defined(TWOSTROKE_HAVE_HIP) && !TS_BLOCKS_EMU
+  const bool supported = tokens == 1 && (g.dev().info().arch == "gfx1151" || g.dev().info().arch == "gfx1201");
+#elif defined(TWOSTROKE_HAVE_CUDA) && !TS_BLOCKS_EMU
+  const bool supported = g.dev().info().arch == "sm_120";
+#else
+  const bool supported = false;
+#endif
+  g.save_value(supported);
+#else
+  const bool supported = g.load_as<int32_t>(1)[0] != 0;
+#endif
+  if (!supported) SKIP(tokens == 3 ? "requires sm_120" : "requires gfx1151, gfx1201 or sm_120");
+#if !TS_BLOCKS_RECORD || ((defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)) && !TS_BLOCKS_EMU)
+  const int rows = tokens == 3 ? 9 : 8;
+  constexpr int n = 12288, ld = n + 16, n_ab = 64, ld_ab = n_ab + 16;
+#if TS_BLOCKS_RECORD
+  constexpr int k = 2048, ldx = k + 16;
+  Fp8Args f;
+  f.w.format = MatrixFormat::kFP8;
+  f.w.n = n;
+  f.w.k = k;
+  f.w.data = g.up<uint8_t>(n * k, [](size_t i) {
+    uint32_t v = static_cast<uint32_t>(i) * 2654435769u;
+    v = (v ^ (v >> 16)) * 2246822519u;
+    return static_cast<uint8_t>((v >> 24) & 0xbf);
+  });
+  f.w.scales = g.up<float>(n, [](size_t i) { return (i % 19 + 1) / 256.0f; });
+  f.ldx = ldx;
+  f.ldy = ld;
+  LinearArgs ab;
+  ab.w.format = MatrixFormat::kBF16;
+  ab.w.n = n_ab;
+  ab.w.k = k;
+  ab.tokens = tokens;
+  ab.ldx = ldx;
+  ab.ldy = ld_ab;
+  // Mix magnitudes so a different K reduction order can perturb output bits.
+  auto bf16 = [](size_t i) {
+    uint32_t v = static_cast<uint32_t>(i) * 2654435769u;
+    v = (v ^ (v >> 16)) * 2246822519u;
+    return static_cast<uint16_t>((v & 0x807fu) | ((115u + ((v >> 16) % 16u)) << 7));
+  };
+  // With x = 1, four slices lose the 1 in (-2^25 + 1), eight slices sum to 1.
+  ab.w.data = g.up<uint16_t>(n_ab * k, [&](size_t i) {
+    if (i >= k) return bf16(i);
+    const float v = i == 0 ? 33554432.0f : i == 512 ? -33554432.0f : i == 768 ? 1.0f : 0.0f;
+    return kernels::dense::float_to_bf16_bits(v);
+  });
+  const auto* x = g.up<uint16_t>(rows * ldx, [&](size_t i) {
+    return i < k ? kernels::dense::float_to_bf16_bits(1.0f) : bf16(i + 911);
+  });
+  auto* out = g.filled<uint16_t>(2 * rows * ld, 0x55);
+  auto* aux = g.filled<uint16_t>(2 * rows * ld_ab, 0x55);
+  g.fill(out + rows * ld, rows * ld * sizeof(uint16_t), 0xaa);
+  g.fill(aux + rows * ld_ab, rows * ld_ab * sizeof(uint16_t), 0xaa);
+  bool launched = true;
+  f.tokens = 2;
+  f.x = x;
+  f.y = out;
+  REQUIRE_OK(try_fp8_gdn_proj(g.s(), f, ab.w, aux, ld_ab, launched));
+  REQUIRE(!launched);
+  f.tokens = tokens;
+  for (int r = 0; r < rows; r += tokens) {
+    f.x = ab.x = x + r * ldx;
+    f.y = out + r * ld;
+    ab.y = aux + r * ld_ab;
+    REQUIRE_OK(fp8_gemv(g.s(), f));
+    REQUIRE_OK(linear(g.s(), ab));
+    f.y = out + (rows + r) * ld;
+    REQUIRE_OK(try_fp8_gdn_proj(g.s(), f, ab.w, aux + (rows + r) * ld_ab, ld_ab, launched));
+    REQUIRE(launched);
+  }
+  g.save_value(g.dev().info().arch == "gfx1151" || (g.dev().info().arch == "sm_120" && tokens == 1));
+  g.save(out, 2 * rows * ld * sizeof(uint16_t));
+  g.save(aux, 2 * rows * ld_ab * sizeof(uint16_t));
+#else
+  const bool eight_slices = g.load_as<int32_t>(1)[0] != 0;
+  auto check = [&](int width, int stride) {
+    const auto bits = g.load_as<uint16_t>(2 * rows * stride);
+    if (width == n_ab) REQUIRE(bits[0] == (eight_slices ? 0x3f80u : 0u));
+    for (int i = 0; i < rows * stride; ++i) {
+      if (i % stride < width) {
+        REQUIRE(bits[i] == bits[rows * stride + i]);
+      } else {
+        REQUIRE(bits[i] == 0x5555u);
+        REQUIRE(bits[rows * stride + i] == 0xaaaau);
+      }
+    }
+  };
+  check(n, ld);
+  check(n_ab, ld_ab);
+#endif
+#endif
+}
+
+static void check_hc_packed_mix_exact(const char* name, int tokens) {
+  Rig g(name);
+#if TS_BLOCKS_RECORD
+#if defined(TWOSTROKE_HAVE_HIP) && !TS_BLOCKS_EMU
+  const bool supported = tokens == 1 && g.dev().info().arch == "gfx1151";
+#elif defined(TWOSTROKE_HAVE_CUDA) && !TS_BLOCKS_EMU
+  const bool supported = g.dev().info().arch == "sm_120";
+#else
+  const bool supported = false;
+#endif
+  g.save_value(supported);
+#else
+  const bool supported = g.load_as<int32_t>(1)[0] != 0;
+#endif
+  if (!supported) SKIP(tokens == 3 ? "requires sm_120" : "requires sm_120 or gfx1151");
+#if !TS_BLOCKS_RECORD || ((defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)) && !TS_BLOCKS_EMU)
+  constexpr int ld = 272, width = 2048, stride = width + 16;
+#if TS_BLOCKS_RECORD
+  auto matrix = [&](int n, int k) {
+    MatrixDesc m;
+    m.format = MatrixFormat::kFP8;
+    m.n = n;
+    m.k = k;
+    m.data = g.up<uint8_t>(n * k, [](size_t i) {
+      uint32_t v = static_cast<uint32_t>(i) * 2654435769u;
+      v = (v ^ (v >> 16)) * 2246822519u;
+      return static_cast<uint8_t>((v >> 24) & 0xbf);
+    });
+    m.scales = g.up<float>(n, [](size_t i) { return (i % 13 + 1) / 128.0f; });
+    return m;
+  };
+  Fp8Args down;
+  down.w = matrix(260, 8192);
+  const auto up = matrix(8192, 256);
+  down.x = g.up<uint16_t>(tokens * (8192 + 8), [](size_t i) { return value_bf16(291, i, 1.0f); });
+  down.ldx = 8192;
+  down.ldy = ld;
+  down.tokens = tokens;
+  const int dn_size = tokens * ld, out_size = tokens * stride;
+  auto* dn = g.filled<uint16_t>(2 * dn_size, 0x55);
+  auto* out = g.filled<uint16_t>(2 * out_size, 0x55);
+  g.fill(dn + dn_size, dn_size * sizeof(uint16_t), 0xaa);
+  g.fill(out + out_size, out_size * sizeof(uint16_t), 0xaa);
+  down.y = dn;
+  REQUIRE_OK(fp8_gemv(g.s(), down));
+  REQUIRE_OK(qwen4_hc_silu_up_mix_fp8(g.s(), down.x, dn, ld, up, out, stride, tokens, 4, width, 256));
+  bool launched = true;
+  down.y = dn + dn_size + 1;
+  REQUIRE_OK(try_fp8_hc_packed_mix(g.s(), down, up, out + out_size, stride, launched));
+  REQUIRE(!launched);
+  down.y = dn + dn_size;
+  if (tokens == 3) {
+    Fp8Args unsupported = down;
+    unsupported.ldy = 260;
+    REQUIRE_OK(try_fp8_hc_packed_mix(g.s(), unsupported, up, out + out_size, stride, launched));
+    REQUIRE(!launched);
+    unsupported = down;
+    unsupported.ldx += 8;
+    REQUIRE_OK(try_fp8_hc_packed_mix(g.s(), unsupported, up, out + out_size, stride, launched));
+    REQUIRE(!launched);
+  }
+#if defined(TWOSTROKE_HAVE_HIP)
+  Fp8Args unsupported = down;
+  unsupported.w.scales = nullptr;
+  REQUIRE_OK(try_fp8_hc_packed_mix(g.s(), unsupported, up, out + out_size, stride, launched));
+  REQUIRE(!launched);
+#endif
+  // Capture both candidate buffers before the successful launch overwrites them.
+  g.save(dn + dn_size, dn_size * sizeof(uint16_t));
+  g.save(out + out_size, out_size * sizeof(uint16_t));
+  // Exercise cacheable prefix reads with cold data. Correctness must not depend on residency.
+#if defined(TWOSTROKE_HAVE_HIP)
+  REQUIRE_OK(try_fp8_hc_packed_mix(g.s(), down, up, out + out_size, stride, launched, down.w.data));
+#else
+  REQUIRE_OK(try_fp8_hc_packed_mix(g.s(), down, up, out + out_size, stride, launched));
+#endif
+  REQUIRE(launched);
+  g.save(dn, 2 * dn_size * sizeof(uint16_t));
+  g.save(out, 2 * out_size * sizeof(uint16_t));
+
+  // Offset segment boundaries from stream boundaries. Use explicit per-row scales as the oracle.
+  auto segmented = up;
+  segmented.scales = nullptr;
+  segmented.num_segments = 4;
+  segmented.segments[0] = {0, 2032, 1, 1.0f / 128};
+  segmented.segments[1] = {2032, 4112, 1, 3.0f / 128};
+  segmented.segments[2] = {4112, 6128, 1, 7.0f / 128};
+  segmented.segments[3] = {6128, 8192, 1, 13.0f / 128};
+  auto expanded = up;
+  expanded.scales = g.up<float>(up.n, [](size_t i) {
+    return (i < 2032 ? 1 : i < 4112 ? 3 : i < 6128 ? 7 : 13) / 128.0f;
+  });
+  g.fill(out, out_size * sizeof(uint16_t), 0x55);
+  g.fill(out + out_size, out_size * sizeof(uint16_t), 0xaa);
+  REQUIRE_OK(qwen4_hc_silu_up_mix_fp8(g.s(), down.x, dn, ld, expanded, out, stride, tokens, 4, width, 256));
+  REQUIRE_OK(try_fp8_hc_packed_mix(g.s(), down, segmented, out + out_size, stride, launched));
+  REQUIRE(launched);
+  g.save(out, 2 * out_size * sizeof(uint16_t));
+#else
+  for (int pitch : {ld, stride}) {
+    const auto untouched = g.load_as<uint16_t>(tokens * pitch);
+    for (int i = 0; i < tokens * pitch; ++i) REQUIRE(untouched[i] == 0xaaaau);
+  }
+  auto check = [&](int first, int end, int pitch) {
+    const int size = tokens * pitch;
+    const auto bits = g.load_as<uint16_t>(2 * size);
+    for (int row = 0; row < size; row += pitch) {
+      for (int i = row + first; i < row + end; ++i) REQUIRE(bits[i] == bits[size + i]);
+      for (int i = row + end; i < row + pitch; ++i) {
+        REQUIRE(bits[i] == 0x5555u);
+        REQUIRE(bits[size + i] == 0xaaaau);
+      }
+    }
+  };
+  check(256, 260, ld);
+  check(0, width, stride);  // Per-row scales.
+  check(0, width, stride);  // Segmented scales.
+#endif
+#endif
+}
+
+TEST(fp8_hc_packed_mix_exact) { check_hc_packed_mix_exact("fp8_hc_packed_mix_exact", 1); }
+TEST(fp8_hc_packed_mix_t3_exact) { check_hc_packed_mix_exact("fp8_hc_packed_mix_t3_exact", 3); }
+
+// A speculative commit must reproduce an ordinary forward of the accepted prefix.
+// Separate T1 calls round the state after each token, so they are not the grouped reference.
+TEST(gdn_commit_replay_exact) {
+  Rig g("gdn_commit_replay_exact");
+#if TS_BLOCKS_RECORD
+#if !TS_BLOCKS_EMU && (defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA))
+  REQUIRE(gdn_supports_commit_replay());
+  g.save_value(1);
+#else
+  g.save_value(0);
+  SKIP("requires HIP or CUDA GDN replay");
+#endif
+#else
+  if (!g.load_as<int32_t>(1)[0]) SKIP("requires HIP or CUDA GDN replay");
+#endif
+#if !TS_BLOCKS_RECORD || (!TS_BLOCKS_EMU && (defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)))
+  // One Qwen4 sequence in slot 1. Each length selects the same split<8> recurrence.
+  constexpr int width = 4096;
+  for (int tokens = 2; tokens <= 6; ++tokens) {
+    for (int m = 1; m <= tokens; ++m) {
+#if TS_BLOCKS_RECORD
+      g.reset();
+      auto data = [&](size_t n, unsigned seed) {
+        return g.up<uint16_t>(n, [seed](size_t i) { return value_bf16(seed, i, 0.5f); });
+      };
+      GdnArgs a;
+      a.shape.v_heads = 32;
+      a.shape.gate_sigmoid = true;
+      a.step.decode = false;
+      a.step.rows = 1;
+      a.step.row_seq = g.up<int32_t>({1});
+      a.seqs.max_seqs = 2;
+      a.qkv_ld = a.z_ld = 12288;
+      a.a_ld = a.b_ld = 64;
+      a.out_ld = width;
+      a.conv_weight = data(8192 * 4, 31);
+      a.a_log_bf16 = data(32, 32);
+      a.dt_bias = data(32, 33);
+      a.norm_weight = data(128, 34);
+      a.a = data(64 * tokens, 35);
+      a.b = a.a + 32;
+      a.fixed_stride = a.shape.layer_state_bytes() + 256;
+      const size_t bytes = 2 * a.fixed_stride;
+      auto* expected = data(bytes / 2, 42);
+      auto* actual = data(bytes / 2, 42);
+      auto* out = g.filled<uint16_t>((tokens + m) * width, 0x55);
+      g.fill(out + tokens * width, m * width * sizeof(uint16_t), 0xaa);
+      auto forward = [&](int n, uint16_t* state, uint16_t* y) {
+        a.step.tokens = n;
+        a.step.row_ntok = g.up<int32_t>({n});
+        a.step.row_tok0 = g.up<int32_t>({0, n});
+        a.fixed_data = state;
+        a.qkv = data(a.qkv_ld * n, 43);  // Convolution overwrites its inputs.
+        a.z = a.qkv + 8192;
+        a.out = y;
+        REQUIRE_OK(gdn_forward(g.s(), a));
+      };
+      forward(m, expected, out + tokens * width);
+      a.save_max_steps = tokens - 1;
+      a.save_step_stride = a.fixed_stride;
+      a.save_steps = g.filled<uint8_t>(a.save_max_steps * a.save_step_stride, 0x5a);
+      forward(tokens, actual, out);
+      GdnCommitArgs c;
+      c.shape = a.shape;
+      c.fixed_data = actual;
+      c.fixed_stride = a.fixed_stride;
+      c.save_steps = a.save_steps;
+      c.save_step_stride = a.save_step_stride;
+      c.save_max_steps = a.save_max_steps;
+      c.num_gdn_layers = c.batch = 1;
+      c.seqs[0] = 1;
+      if (tokens == 2 && m == 1) {
+        c.m_steps[0] = tokens + 1;
+        REQUIRE(gdn_commit_replay(g.s(), c).code() == StatusCode::kInvalidArgument);
+        for (int capacity : {0, 6}) {
+          auto invalid = a;
+          invalid.save_max_steps = capacity;
+          REQUIRE(gdn_forward(g.s(), invalid).code() == StatusCode::kInvalidArgument);
+          auto commit = c;
+          commit.m_steps[0] = 1;
+          commit.save_max_steps = capacity;
+          REQUIRE(gdn_commit_replay(g.s(), commit).code() == StatusCode::kInvalidArgument);
+        }
+      }
+      c.m_steps[0] = m;
+      REQUIRE_OK(gdn_commit_replay(g.s(), c));
+      REQUIRE(g.equal(expected, actual, bytes));  // Includes convolution, SSM, padding and the inactive slot.
+      g.save(out, m * width * sizeof(uint16_t));
+      g.save(out + tokens * width, m * width * sizeof(uint16_t));
+#else
+      const auto verified = g.load_as<uint16_t>(m * width);
+      REQUIRE(verified == g.load_as<uint16_t>(m * width));
+#endif
+    }
+  }
+#endif
+}
+
+TEST(gdn_recur_norm_hip_t1_exact) {
+  Rig g("gdn_recur_norm_hip_t1_exact");
+#if TS_BLOCKS_RECORD
+#if defined(TWOSTROKE_HAVE_HIP) && !TS_BLOCKS_EMU
+  const bool supported = g.dev().info().arch == "gfx1151" || g.dev().info().arch == "gfx1201";
+#else
+  const bool supported = false;
+#endif
+  g.save_value(supported);
+#else
+  const bool supported = g.load_as<int32_t>(1)[0] != 0;
+#endif
+  if (!supported) SKIP("requires gfx1151 or gfx1201");
+#if !TS_BLOCKS_RECORD || (defined(TWOSTROKE_HAVE_HIP) && !TS_BLOCKS_EMU)
+  constexpr int slots[] = {-1, 1, 0, 1, 0};
+  constexpr int width = 4096, ld = width + 16;
+#if TS_BLOCKS_RECORD
+  GdnArgs a;
+  a.shape.v_heads = 32;
+  a.shape.gate_sigmoid = true;
+  a.step.rows = a.step.tokens = 1;
+  a.seqs.max_seqs = 3;
+  a.layer_state_offset = 256;
+  a.fixed_stride = a.shape.layer_state_bytes() + 512;
+  a.qkv_ld = a.z_ld = 12288;
+  a.a_ld = a.b_ld = 64;
+  a.out_ld = ld;
+  auto values = [&](size_t n, uint32_t seed) {
+    return g.up<uint16_t>(n, [seed](size_t i) {
+      uint32_t v = (static_cast<uint32_t>(i) ^ seed) * 2654435769u;
+      v = (v ^ (v >> 16)) * 2246822519u;
+      return kernels::dense::float_to_bf16_bits((int(v >> 24) - 128) / 256.0f);
+    });
+  };
+  a.conv_weight = values(8192 * 4, 31);
+  a.a_log_bf16 = values(32, 32);
+  a.dt_bias = values(32, 33);
+  a.norm_weight = values(128, 34);
+  const size_t bytes = a.fixed_stride * a.seqs.max_seqs;
+  const auto* initial = values(bytes / 2, 42);
+  auto* reference = values(bytes / 2, 42);
+  auto* candidate = values(bytes / 2, 42);
+  auto bypass = [&](GdnArgs args) {
+    bool launched = true;
+    REQUIRE_OK(try_gdn_recur_norm(g.s(), args, launched));
+    REQUIRE(!launched);
+  };
+  GdnArgs other = a;
+  other.step.decode = false;
+  bypass(other);
+  other = a;
+  other.step.tokens = other.step.rows = 2;
+  bypass(other);
+  other = a;
+  other.save_steps = candidate;
+  bypass(other);
+  other = a;
+  other.shape.gate_sigmoid = false;
+  bypass(other);
+  uint32_t step = 0;
+#endif
+  for (int slot : slots) {
+#if TS_BLOCKS_RECORD
+    const int live = slot >= 0 ? 1 : 0;
+    a.step.row_seq = g.up<int32_t>({slot});
+    a.step.row_ntok = g.up<int32_t>({live});
+    a.step.row_tok0 = g.up<int32_t>({0, live});
+    a.a = values(64, 100 + step);
+    a.b = a.a + 32;
+    auto* out = g.filled<uint16_t>(2 * ld, 0x55);
+    g.fill(out + ld, ld * sizeof(uint16_t), 0xaa);
+    // The separate norm pass reads the old output of an inactive row.
+    if (!live) g.fill(out + ld, width * sizeof(uint16_t), 0x55);
+    auto* qkv = values(a.qkv_ld, 200 + step);
+    a.qkv = qkv;
+    a.z = a.qkv + 8192;
+    a.fixed_data = reference;
+    a.out = out;
+    // Decode=false excludes the fused path. T=1 still selects split<8> and the standalone norm.
+    a.step.decode = false;
+    REQUIRE_OK(gdn_forward(g.s(), a));
+    a.step.decode = true;
+    a.fixed_data = candidate;
+    a.qkv = values(a.qkv_ld, 200 + step);
+    a.z = a.qkv + 8192;
+    a.out = out + ld;
+    bool launched = false;
+    REQUIRE_OK(try_gdn_recur_norm(g.s(), a, launched));
+    REQUIRE(launched);
+    REQUIRE(g.equal(qkv, a.qkv, a.qkv_ld * sizeof(uint16_t)));
+    REQUIRE(g.equal(reference, candidate, bytes));
+    if (!live) REQUIRE(g.equal(initial, candidate, bytes));
+    const size_t stride = a.fixed_stride / sizeof(uint16_t);
+    if (live) {
+      const size_t ssm = slot * stride + (a.layer_state_offset + a.shape.conv_state_bytes()) / sizeof(uint16_t);
+      REQUIRE(!g.equal(initial + ssm, candidate + ssm, a.shape.ssm_state_bytes()));
+    }
+    REQUIRE(g.equal(initial + 2 * stride, candidate + 2 * stride, a.fixed_stride));
+    for (int i = 0; i < 2; ++i) {
+      REQUIRE(g.equal(initial + i * stride, candidate + i * stride, 256));
+      REQUIRE(g.equal(initial + (i + 1) * stride - 128, candidate + (i + 1) * stride - 128, 256));
+    }
+    g.save(out, 2 * ld * sizeof(uint16_t));
+    ++step;
+#else
+    (void)slot;
+    const auto out = g.load_as<uint16_t>(2 * ld);
+    for (int i = 0; i < width; ++i) REQUIRE(out[i] == out[ld + i]);
+    for (int i = width; i < ld; ++i) {
+      REQUIRE(out[i] == 0x5555u);
+      REQUIRE(out[ld + i] == 0xaaaau);
+    }
+#endif
+  }
+#endif
+}
+
+TEST(fp8_gdn_proj_t1_exact) { check_gdn_proj_exact("fp8_gdn_proj_t1_exact", 1); }
+TEST(fp8_gdn_proj_t3_exact) { check_gdn_proj_exact("fp8_gdn_proj_t3_exact", 3); }
+
+static void check_shared_gate_router_exact(const char* name, int tokens) {
+  Rig g(name);
+#if TS_BLOCKS_RECORD
+#if defined(TWOSTROKE_HAVE_HIP) && !TS_BLOCKS_EMU
+  const bool supported = tokens == 1 && g.dev().info().arch == "gfx1151";
+#elif defined(TWOSTROKE_HAVE_CUDA) && !TS_BLOCKS_EMU
+  const bool supported = g.dev().info().arch == "sm_120";
+#else
+  const bool supported = false;
+#endif
+  g.save_value(supported);
+#else
+  const bool supported = g.load_as<int32_t>(1)[0] != 0;
+#endif
+  if (!supported) SKIP(tokens == 3 ? "requires sm_120" : "requires gfx1151 or sm_120");
+#if !TS_BLOCKS_RECORD || ((defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)) && !TS_BLOCKS_EMU)
+  const int rows = tokens == 3 ? 9 : 8;
+  constexpr int hidden = 512, experts = 257, ld = hidden + 16, ld_logits = 272;
+#if TS_BLOCKS_RECORD
+  constexpr int k = 2048, ldx = k + 16;
+  auto matrix = [&](uint32_t salt) {
+    MatrixDesc w;
+    w.format = MatrixFormat::kFP8;
+    w.n = hidden;
+    w.k = k;
+    w.data = g.up<uint8_t>(hidden * k, [salt](size_t i) {
+      uint32_t v = (static_cast<uint32_t>(i) ^ salt) * 2654435769u;
+      v = (v ^ (v >> 16)) * 2246822519u;
+      return static_cast<uint8_t>((v >> 24) & 0xbf);
+    });
+    w.scales = g.up<float>(hidden, [salt](size_t i) { return ((i + salt) % 17 + 1) / 256.0f; });
+    return w;
+  };
+  Fp8Args f;
+  f.w = matrix(13);
+  f.w_up = matrix(91);
+  f.glu = true;
+  f.ldx = ldx;
+  f.ldy = ld;
+  const auto* x = g.up<uint16_t>(rows * ldx, [](size_t i) {
+    if (i % ldx == 0) return kernels::dense::float_to_bf16_bits(float(i / ldx + 1));
+    return kernels::dense::float_to_bf16_bits((int((i * 65537u + 17u) % 127u) - 63) / 32.0f);
+  });
+  const auto* router = g.up<uint16_t>(experts * k, [](size_t i) {
+    // Shared gate row 256 selects the token's first input, including in the final half-full block.
+    if (i >= 256 * k) return kernels::dense::float_to_bf16_bits(i == 256 * k ? 1.0f : 0.0f);
+    const uint32_t v = static_cast<uint32_t>(i) * 2654435769u;
+    return kernels::dense::float_to_bf16_bits((int(v >> 24) - 128) / 512.0f);
+  });
+  // Different sentinels detect missing writes even if both paths skip the same row.
+  auto* out = g.filled<uint16_t>(2 * rows * ld, 0x55);
+  auto* logits = g.filled<uint16_t>(2 * rows * ld_logits, 0x55);
+  g.fill(out + rows * ld, rows * ld * sizeof(uint16_t), 0xaa);
+  g.fill(logits + rows * ld_logits, rows * ld_logits * sizeof(uint16_t), 0xaa);
+  f.x = x;
+  f.y = out;
+  f.tokens = 2;
+  REQUIRE(fp8_shared_gate_router(g.s(), f, router, logits, ld_logits).code() == StatusCode::kInvalidArgument);
+  f.tokens = tokens;
+  REQUIRE(fp8_shared_gate_router(g.s(), f, router, logits, 256).code() == StatusCode::kInvalidArgument);
+  for (int r = 0; r < rows; r += tokens) {
+    f.x = x + r * ldx;
+    f.y = out + r * ld;
+    REQUIRE_OK(fp8_gemv(g.s(), f));
+    REQUIRE_OK(qwen4_router_sgate_bf16(g.s(), router, f.x, ldx, logits + r * ld_logits, ld_logits, tokens, experts, k));
+    f.y = out + (rows + r) * ld;
+    REQUIRE_OK(fp8_shared_gate_router(g.s(), f, router, logits + (rows + r) * ld_logits, ld_logits));
+  }
+  g.save(out, 2 * rows * ld * sizeof(uint16_t));
+  g.save(logits, 2 * rows * ld_logits * sizeof(uint16_t));
+#else
+  auto check = [&](int width, int stride) {
+    const auto bits = g.load_as<uint16_t>(2 * rows * stride);
+    if (width == experts) {
+      for (int r = 0; r < rows; ++r)
+        REQUIRE(bits[r * stride + 256] == kernels::dense::float_to_bf16_bits(float(r + 1)));
+    }
+    for (int i = 0; i < rows * stride; ++i) {
+      if (i % stride < width) {
+        REQUIRE(bits[i] == bits[rows * stride + i]);
+      } else {
+        REQUIRE(bits[i] == 0x5555u);
+        REQUIRE(bits[rows * stride + i] == 0xaaaau);
+      }
+    }
+  };
+  check(hidden, ld);
+  check(experts, ld_logits);
+#endif
+#endif
+}
+
+TEST(fp8_shared_gate_router_t1_exact) { check_shared_gate_router_exact("fp8_shared_gate_router_t1_exact", 1); }
+TEST(fp8_shared_gate_router_t3_exact) { check_shared_gate_router_exact("fp8_shared_gate_router_t3_exact", 3); }
+
+static void check_router_down_exact(const char* name, int tokens, bool clear = false) {
+  Rig g(name);
+#if TS_BLOCKS_RECORD
+#if defined(TWOSTROKE_HAVE_HIP) && !TS_BLOCKS_EMU
+  const bool supported = !clear && fp8_router_down_tokens(tokens, g.dev().info().arch.c_str()) &&
+                         (g.dev().info().arch == "gfx1201" || g.dev().info().arch == "gfx1151");
+#elif defined(TWOSTROKE_HAVE_CUDA) && !TS_BLOCKS_EMU
+  const bool supported = tokens != 4 && g.dev().info().arch == "sm_120";
+#else
+  const bool supported = false;
+#endif
+  g.save_value(supported);
+#else
+  const bool supported = g.load_as<int32_t>(1)[0] != 0;
+#endif
+  if (!supported) SKIP("unsupported router/down configuration");
+#if !TS_BLOCKS_RECORD || ((defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)) && !TS_BLOCKS_EMU)
+  const int rows = tokens == 3 ? 129 : 128, top = 8, n = rows * top;
+#if TS_BLOCKS_RECORD
+  constexpr int ld = 272;
+  auto* logits = g.up<uint16_t>(rows * ld, [](size_t i) {
+    const int r = static_cast<int>(i / ld), e = static_cast<int>(i % ld);
+    // Equal probabilities, eight winners in one lane, underflow and repeated random logits.
+    uint32_t h = static_cast<uint32_t>(i) * 2654435769u;
+    h = (h ^ (h >> 16)) * 2246822519u;
+    float v = static_cast<float>(static_cast<int>(h >> 24) - 128) / 16.0f;
+    if (!r) v = 0;
+    if (r >= 1 && r <= 32) v = (e % 32 == r - 1) ? 4.0f : -4.0f;
+    if (r == 33) v = e == 255 ? 128.0f : -128.0f;
+    // Two winners above a tie spanning a wave boundary and the eight-entry local shortlist.
+    if (r == 34) v = (e == 189 || e == 220) ? 4.0f : (e >= 28 && e < 48 ? 0.0f : -4.0f);
+    // Unequal logits collapse to identical zero probabilities. Rank by probability, then expert ID.
+    if (r == 35) v = e >= 254 ? 128.0f : static_cast<float>(e - 256);
+    if (r == 36 && e < 256) return static_cast<uint16_t>((e & 1) ? 0x8000 : 0);  // -0 and +0
+    if (r == 37 && e < 256) return uint16_t{0xff00};  // Finite -2^127 is below the old max initializer.
+    if (r == 38 && e < 256) return uint16_t{0xff80};  // All -infinity.
+    if (r == 39 && e == 255) return uint16_t{0x7fc0};  // NaN in the last lane.
+    return kernels::dense::float_to_bf16_bits(e < 256 ? v : 1000.0f);
+  });
+#endif
+  for (int norm = 0; norm <= 1; ++norm) {
+#if TS_BLOCKS_RECORD
+    auto* ids = g.filled<int32_t>(2 * n, 0xff);
+    auto* weights = g.filled<float>(2 * n, 0xff);
+    Fp8Args f;
+    constexpr int width = 2048, k = 512, ldy = width + 16;
+    f.w.format = MatrixFormat::kFP8;
+    f.w.n = width;
+    f.w.k = k;
+    f.w.data = g.up<uint8_t>(width * k, [](size_t i) {
+      const uint32_t v = static_cast<uint32_t>(i) * 2654435769u;
+      return static_cast<uint8_t>((v >> 24) & 0xbf);
+    });
+    f.w.scales = g.up<float>(width, [](size_t i) { return (i % 19 + 1) * 0.03125f; });
+    f.tokens = tokens;
+    f.ldx = tokens >= 3 ? k + 16 : k;
+    f.ldy = ldy;
+    const auto* input = g.up<uint16_t>(rows * f.ldx, [](size_t i) {
+      return kernels::dense::float_to_bf16_bits((int((i * 65537u + 17u) % 127u) - 63) * 0.125f);
+    });
+    auto* out = g.filled<uint16_t>(2 * rows * ldy, 0x55);
+    // Pad both ends of each independent accumulator, including between consecutive calls.
+    const int stride = tokens * width + 8;
+    auto* accum = clear ? g.filled<float>((rows / tokens) * stride, 0x55) : nullptr;
+    REQUIRE_OK(moe_topk(g.s(), logits, ld, ids, weights, rows, 256, top, norm != 0));
+    for (int r = 0; r < rows; r += tokens) {
+      f.x = input + r * f.ldx;
+      f.y = out + r * ldy;
+      REQUIRE_OK(fp8_gemv(g.s(), f));
+      f.y = out + (rows + r) * ldy;
+      REQUIRE_OK(fp8_router_down(g.s(), f, logits + r * ld, ld, ids + n + r * top, weights + n + r * top,
+                                 norm != 0, clear ? accum + (r / tokens) * stride + 4 : nullptr));
+    }
+    g.save(out, 2 * rows * ldy * sizeof(uint16_t));
+    g.save(ids, 2 * n * sizeof(int32_t));
+    g.save(weights, 2 * n * sizeof(float));
+    if (clear) g.save(accum, (rows / tokens) * stride * sizeof(float));
+#else
+    constexpr int width = 2048, ldy = width + 16;
+    const auto out = g.load_as<uint16_t>(2 * rows * ldy);
+    for (int i = 0; i < rows * ldy; ++i) {
+      REQUIRE(out[i] == out[rows * ldy + i]);
+      if (i % ldy >= width) REQUIRE(out[i] == 0x5555u);
+    }
+    const auto ids = g.load_as<int32_t>(2 * n);
+    const auto weights = g.load_as<uint32_t>(2 * n);  // Compare FP32 bits, including the sign of zero.
+    if (clear) {
+      const int stride = tokens * width + 8;
+      const auto bits = g.load_as<uint32_t>((rows / tokens) * stride);
+      for (int i = 0; i < (rows / tokens) * stride; ++i) {
+        const int pos = i % stride;
+        REQUIRE(bits[i] == (pos < 4 || pos >= stride - 4 ? 0x55555555u : 0u));
+      }
+    }
+    for (int i = 0; i < n; ++i) {
+      REQUIRE(ids[i] >= 0 && ids[i] < 256);
+      REQUIRE(ids[i] == ids[n + i]);
+      REQUIRE(weights[i] == weights[n + i]);
+      const int r = i / top, j = i % top;
+      if (!r || (r >= 36 && r <= 39)) REQUIRE(ids[i] == j);
+      if (r == 37) REQUIRE(weights[i] == (norm ? 0x3e000000u : 0x3b800000u));  // 1/8 or 1/256.
+      if (r == 38 || r == 39) REQUIRE(weights[i] == 0u);
+      if (r >= 1 && r <= 32) REQUIRE(ids[i] == r - 1 + j * 32);
+      if (r == 33) REQUIRE(ids[i] == (j ? j - 1 : 255));
+      if (r == 34) REQUIRE(ids[i] == (j == 0 ? 189 : j == 1 ? 220 : 28 + j - 2));
+      if (r == 35) {
+        REQUIRE(ids[i] == (j < 2 ? 254 + j : j - 2));
+        REQUIRE(weights[i] == (j < 2 ? 0x3f000000u : 0u));
+      }
+    }
+#endif
+  }
+#endif
+}
+
+TEST(moe_fp8_router_down_t1_exact) { check_router_down_exact("moe_fp8_router_down_t1_exact", 1); }
+TEST(moe_fp8_router_down_t3_exact) { check_router_down_exact("moe_fp8_router_down_t3_exact", 3); }
+TEST(moe_fp8_router_down_t4_exact) { check_router_down_exact("moe_fp8_router_down_t4_exact", 4); }
+TEST(moe_fp8_router_down_t3_clear) { check_router_down_exact("moe_fp8_router_down_t3_clear", 3, true); }
+
+TEST(moe_nvfp4_gfx1151_gate_scales_t1) {
+  Rig g("moe_nvfp4_gfx1151_gate_scales_t1");
+#if TS_BLOCKS_RECORD
+  const bool enabled = g.dev().info().arch == "gfx1151";
+  g.save_value(enabled ? 2 : 0);
+#else
+  const int mode = g.load_as<int32_t>(1)[0];
+  const bool enabled = mode != 0;
+#endif
+  if (!enabled) SKIP("requires gfx1151");
+#if !TS_BLOCKS_EMU
+  constexpr int top = 8, hidden = 512, count = top * hidden;
+#if TS_BLOCKS_RECORD
+  constexpr int experts = 256, n = 2 * hidden, k = 2048;
+  constexpr size_t code_bytes = n * k / 2, scale_bytes = n * k / 16;
+  constexpr int32_t ids[top] = {255, 1, 127, 63, 128, 0, 241, 32};
+  // Reserve full descriptors in the rig arena, but upload only the eight routed experts.
+  auto* codes = static_cast<uint8_t*>(g.raw(experts * code_bytes));
+  auto* aligned = static_cast<uint8_t*>(g.raw(experts * scale_bytes));
+  auto* shifted = static_cast<uint8_t*>(g.raw(experts * scale_bytes + 2)) + 2;
+  REQUIRE((reinterpret_cast<uintptr_t>(aligned) & 7u) == 0u);
+  REQUIRE((reinterpret_cast<uintptr_t>(shifted) & 7u) == 2u);
+  for (int e : ids) {
+    g.put(codes + e * code_bytes, code_bytes, [e](size_t i) {
+      return static_cast<uint8_t>(((static_cast<uint32_t>(i) + 17u * e) * 2654435769u) >> 24);
+    });
+    auto scale = [e](size_t i) {
+      const uint32_t h = (static_cast<uint32_t>(i) + 31u * e) * 2246822519u;
+      return static_cast<uint8_t>(0x28 + (h >> 27));
+    };
+    g.put(aligned + e * scale_bytes, scale_bytes, scale);
+    g.put(shifted + e * scale_bytes, scale_bytes, scale);
+  }
+  const auto* globals = g.up<float>(experts, [](size_t e) { return (1 + e % 7) / 256.0f; });
+  const auto* routes = g.up<int32_t>(top, [&](size_t i) { return ids[i]; });
+  const auto* x = g.up<uint16_t>(k, [](size_t i) { return value_bf16(296, i, 1.0f); });
+  auto* act = g.filled<uint16_t>(2 * count, 0x55);
+  g.fill(act + count, count * sizeof(uint16_t), 0xaa);
+  MoeExpertsDesc gate{MoeExpertFormat::kNVFP4, experts, n, k, codes, shifted, globals};
+  // The generic path needs two-byte alignment. Staged loads require eight.
+  REQUIRE_OK(moe_gate_up_silu(g.s(), x, k, gate, routes, act, 1, top));
+  gate.scales = aligned;
+#if defined(TWOSTROKE_HAVE_HIP)
+  if (enabled) {
+    // Force the same eight experts in the same order as the generic control.
+    const auto* logits = g.up<uint16_t>(experts, [&](size_t i) {
+      for (int j = 0; j < top; ++j)
+        if (static_cast<int>(i) == ids[j]) return kernels::dense::float_to_bf16_bits(float(top - j));
+      return uint16_t{0};
+    });
+    Fp8Args down;
+    down.w.format = MatrixFormat::kFP8;
+    down.w.n = down.ldy = k;
+    down.w.k = down.ldx = hidden;
+    down.w.data = g.up<uint8_t>(k * hidden, [](size_t i) { return uint8_t(i & 0xbf); });
+    down.w.scales = g.up<float>(k, [](size_t i) { return (1 + i % 7) / 256.0f; });
+    down.tokens = 1;
+    down.x = g.up<uint16_t>(hidden, [](size_t i) { return value_bf16(397, i, 1.0f); });
+    auto* shared = g.filled<uint16_t>(2 * k, 0x55);
+    auto* selected = g.filled<int32_t>(2 * top, 0xff);
+    auto* weights = g.filled<float>(2 * top, 0xff);
+    auto* planes = g.filled<uint16_t>(k, 0xff);
+    down.y = shared;
+    REQUIRE_OK(fp8_router_down(g.s(), down, logits, experts, selected, weights, true));
+    down.y = shared + k;
+    g.fill(down.y, k * sizeof(uint16_t), 0xaa);
+    bool launched = true;
+    auto run = [&](uint16_t* scratch) {
+      return try_moe_router_gate(g.s(), down, logits, experts, selected + top, weights + top, true, x, gate,
+                                 act + count, scratch, launched);
+    };
+    gate.scales = shifted;
+    REQUIRE_OK(run(planes));
+    REQUIRE(!launched);
+    gate.scales = aligned;
+    // Both shifted scratch spans are in-bounds and 16-byte aligned but overlap live destinations.
+    REQUIRE_OK(run(act + count + 8));
+    REQUIRE(!launched);
+    REQUIRE_OK(run(shared + k - 8));
+    REQUIRE(!launched);
+    REQUIRE_OK(run(planes));
+    REQUIRE(launched);
+    g.save(shared, 2 * k * sizeof(uint16_t));
+    g.save(selected, 2 * top * sizeof(int32_t));
+    g.save(weights, 2 * top * sizeof(float));
+  } else
+#endif
+  {
+    REQUIRE_OK(moe_gate_up_silu(g.s(), x, k, gate, routes, act + count, 1, top));
+  }
+  g.save(act, 2 * count * sizeof(uint16_t));
+#else
+  if (mode == 2) {
+    constexpr int k = 2048;
+    const auto shared = g.load_as<uint16_t>(2 * k);
+    for (int i = 0; i < k; ++i) REQUIRE(shared[i] == shared[k + i]);
+    const auto selected = g.load_as<int32_t>(2 * top);
+    for (int i = 0; i < top; ++i) REQUIRE(selected[i] == selected[top + i]);
+    const auto weights = g.load_as<uint32_t>(2 * top);
+    for (int i = 0; i < top; ++i) REQUIRE(weights[i] == weights[top + i]);
+  }
+  const auto bits = g.load_as<uint16_t>(2 * count);
+  for (int t = 0; t < top; ++t) {
+    bool nonzero = false;
+    for (int i = t * hidden; i < (t + 1) * hidden; ++i) {
+      REQUIRE(bits[i] == bits[count + i]);
+      REQUIRE((bits[i] & 0x7f80u) != 0x7f80u);
+      nonzero |= (bits[i] & 0x7fffu) != 0;
+    }
+    REQUIRE(nonzero);
+  }
+#endif
+#endif
+}
+
+TEST(moe_nvfp4_gfx1151_down_transpose_t1) {
+  Rig g("moe_nvfp4_gfx1151_down_transpose_t1");
+#if TS_BLOCKS_RECORD
+  const bool enabled = g.dev().info().arch == "gfx1151";
+  g.save_value(enabled);
+#else
+  const bool enabled = g.load_as<int32_t>(1)[0] != 0;
+#endif
+  if (!enabled) SKIP("requires gfx1151");
+#if !TS_BLOCKS_EMU
+  constexpr int width = 2048, ld = width + 16;
+#if TS_BLOCKS_RECORD
+  constexpr int experts = 256, top = 8, k = 512;
+  constexpr size_t code_bytes = width * k / 2, scale_bytes = width * k / 16;
+  constexpr int32_t ids[top] = {254, 1, 127, 63, 128, 0, 241, 32};
+  auto* codes = static_cast<uint8_t*>(g.raw(experts * code_bytes));
+  auto* scales = static_cast<uint8_t*>(g.raw(experts * scale_bytes));
+  for (int e : ids) {
+    g.put(codes + e * code_bytes, code_bytes, [e](size_t i) {
+      // Row zero isolates the gated shared contribution.
+      const uint32_t h = (static_cast<uint32_t>(i) + 17u * e) * 2654435769u;
+      return static_cast<uint8_t>(i < k / 2 ? 0 : h >> 24);
+    });
+    g.put(scales + e * scale_bytes, scale_bytes, [e](size_t i) {
+      const uint32_t h = (static_cast<uint32_t>(i) + 31u * e) * 2246822519u;
+      return static_cast<uint8_t>(0x28 + (h >> 27));
+    });
+  }
+  const auto* globals = g.up<float>(experts, [](size_t e) { return (1 + e % 11) / 271.0f; });
+  const auto* routes = g.up<int32_t>(top, [&](size_t i) { return ids[i]; });
+  const auto* weights = g.up<float>(top, [](size_t i) { return (top - i) / 36.0f; });
+  const auto* act = g.up<uint16_t>(top * k, [](size_t i) { return value_bf16(304, i, 1.0f); });
+  const auto* shared = g.up<uint16_t>(ld, [](size_t i) {
+    return kernels::dense::float_to_bf16_bits(i == 0 ? 1.0f : (i & 1 ? -0.125f : 0.125f));
+  });
+  const auto* gate = g.up<uint16_t>(1, [](size_t) { return kernels::dense::float_to_bf16_bits(1.0f); });
+  auto* out = g.filled<uint16_t>(2 * ld, 0x55);
+  g.fill(out + ld, ld * sizeof(uint16_t), 0xaa);
+  // Only expert 255 is excluded from the generic call. All eight routes remain valid.
+  MoeExpertsDesc down{MoeExpertFormat::kNVFP4, experts - 1, width, k, codes, scales, globals};
+  REQUIRE_OK(moe_down_combine(g.s(), act, down, routes, weights, shared, ld, gate, 1, out, ld, 1, top));
+  down.num_experts = experts;
+  REQUIRE_OK(moe_down_combine(g.s(), act, down, routes, weights, shared, ld, gate, 1, out + ld, ld, 1, top));
+  g.save(out, 2 * ld * sizeof(uint16_t));
+#else
+  const auto bits = g.load_as<uint16_t>(2 * ld);
+  REQUIRE(bits[0] == kernels::dense::float_to_bf16_bits(1.0f / (1.0f + std::exp(-1.0f))));
+  for (int d = 0; d < width; ++d) {
+    REQUIRE(bits[d] == bits[ld + d]);
+    REQUIRE((bits[d] & 0x7f80u) != 0x7f80u);
+  }
+  for (int d = width; d < ld; ++d) {
+    REQUIRE(bits[d] == 0x5555u);
+    REQUIRE(bits[ld + d] == 0xaaaau);
+  }
+#endif
+#endif
+}
+
+template <int tokens>
+static void check_ordered_moe(const char* name, const char* arch) {
+  Rig g(name);
+#if TS_BLOCKS_RECORD
+  const bool supported = g.dev().info().arch == arch;
+  g.save_value(supported);
+#else
+  const bool supported = g.load_as<int32_t>(1)[0] != 0;
+#endif
+  if (!supported) SKIP(arch);
+#if !TS_BLOCKS_EMU
+  constexpr int top = 8, slots = tokens * top, experts = 256, width = 2048, ld = width + 16;
+  constexpr int32_t ids[] = {
+      0, 1, 0, -1, 256, -1, 256, -1,
+      0, 0, 1, -1, 256, -1, 256, -1,
+      -1, 256, -1, 256, -1, 256, -1, 256,
+      255, 0, 0, 0, 1, -1, 256, 255};
+  // Tiny terms live in FP32 routing weights. In token 0 the tiny term rounds away before
+  // cancellation, in token 1 it survives. Expert 0 spans two chunks of the packed kernel.
+  constexpr float tiny = 0x1p-26f;
+  constexpr float weights[] = {
+      1, tiny, 1, 1, 1, 1, 1, 1,
+      1, 1, tiny, 1, 1, 1, 1, 1,
+      1, 1, 1, 1, 1, 1, 1, 1,
+      0.25f, 1, 0.5f, 0.25f, 1, 1, 1, 0.5f};
+  const auto activation = [](int tk) { return tk == 2 || tk == 9 ? -1.0f : 1.0f; };
+  const auto gain = [](int e) { return e == 255 ? 2.0f : 1.0f; };
+  constexpr float stale = 73.0f;
+#if TS_BLOCKS_RECORD
+  constexpr int k = 512;
+  // moe_pack_smallb_warp_kernel encodes (expert, start, count) in first-occurrence order.
+  std::vector<int32_t> offsets(experts + 1), packed(slots, -1);
+  int used = 0;
+  for (int e : {0, 1, 255}) {
+    const int start = used;
+    for (int tk = 0; tk < slots; ++tk)
+      if (ids[tk] == e) packed[used++] = tk;
+    if (used == start) continue;
+    offsets[++offsets[0]] = (e << 16) | (start << 8) | (used - start);
+  }
+  // All codes are +1 except odd rows of expert 0 (-1). Only column zero is active.
+  constexpr size_t plane = width * k / 2;
+  auto* codes = g.filled<uint8_t>(experts * plane, 0x22);
+  g.put(codes, plane, [](size_t i) -> uint8_t { return (i / (k / 2)) % 2 ? 0xaa : 0x22; });
+  auto* scales = g.filled<uint8_t>(experts * width * k / 16, 0x38);
+  auto* globals = g.up<float>(experts, [&](size_t e) { return gain(static_cast<int>(e)); });
+  MoeExpertsDesc down{MoeExpertFormat::kNVFP4, experts, width, k, codes, scales, globals};
+  auto* act = g.up<uint16_t>(slots * k, [&](size_t i) {
+    return kernels::dense::float_to_bf16_bits(i % k ? 0.0f : activation(static_cast<int>(i / k)));
+  });
+  auto* routes = g.up<int32_t>(slots, [&](size_t i) { return ids[i]; });
+  auto* coeff = g.up<float>(slots, [&](size_t i) { return weights[i]; });
+  auto* partial = g.up<float>(slots * width, [=](size_t) { return stale; });
+  MoeScratch scratch{g.up(offsets), g.up(packed), partial};
+  scratch.smallb_packed = true;
+  scratch.ordered_tokens = tokens;
+#endif
+  Out y(g, DType::kBF16, tokens, width, ld);
+#if TS_BLOCKS_RECORD
+  REQUIRE_OK(moe_down_combine(g.s(), act, down, routes, coeff, nullptr, 0, nullptr, 0, y.bf16(), ld,
+                              tokens, top, &scratch));
+  g.save(partial, slots * width * sizeof(float));
+  y.save(g);
+#else
+  const auto partial = g.load_as<float>(slots * width);
+  size_t broken = 0;
+  const auto got = y.read(g, &broken);
+  CHECK_EQ(broken, 0u);
+  for (int t = 0; t < tokens; ++t) {
+    for (int d = 0; d < width; ++d) {
+      float sum = 0.0f;
+      for (int j = 0; j < top; ++j) {
+        const int tk = t * top + j, e = ids[tk];
+        const bool valid = e >= 0 && e < experts;
+        const float sign = e == 0 && d % 2 ? -1.0f : 1.0f;
+        const float v = valid ? weights[tk] * gain(e) * sign * activation(tk) : stale;
+        REQUIRE(partial[tk * width + d] == v);
+        if (valid) sum += v;
+      }
+      REQUIRE(got[t * width + d] == to_float(kernels::dense::float_to_bf16_bits(sum)));
+    }
+  }
+#endif
+#endif
+}
+
+TEST(moe_nvfp4_gfx1201_ordered_t4) {
+  check_ordered_moe<4>("moe_nvfp4_gfx1201_ordered_t4", "gfx1201");
+}
+
+TEST(moe_nvfp4_gfx1151_ordered_t3) {
+  check_ordered_moe<3>("moe_nvfp4_gfx1151_ordered_t3", "gfx1151");
+}
+
+TEST(moe_nvfp4_gfx1151_ordered_t4) {
+  check_ordered_moe<4>("moe_nvfp4_gfx1151_ordered_t4", "gfx1151");
+}
+
+static void signed_fp8_dot(const char* name, int n, int k, int tokens = 1) {
+  Rig g(name);
+#if TS_BLOCKS_RECORD
+  const auto& arch = g.dev().info().arch;
+  const bool single = ((arch == "gfx1201" || arch == "sm_120") && n == 2048 && k == 4096) ||
+                      (arch == "sm_120" && k == 2048 && (n == 9216 || n == 248080)) ||
+                      (arch == "gfx1201" && (n == 12288 || n == 260));
+  const bool supported = (tokens == 1 && single) ||
+                         (arch == "gfx1201" && (tokens == 3 || tokens == 4) && (n == 2048 || n == 9216)) ||
+                         (arch == "gfx1151" && (n == 2048 || n == 260 || n == 9216));
+  g.save_value(supported);
+#else
+  const bool supported = g.load_as<int32_t>(1)[0] != 0;
+#endif
+  if (!supported) SKIP("requires a supported GPU for this projection");
+#if !TS_BLOCKS_EMU
+  const int ld = n + 128;
+  uint32_t state = 391;
+  auto next = [&]() { return state = state * 1664525u + 1013904223u; };
+  auto scale = [](size_t r) { return float(1 + r % 23) / 32.0f; };
+  std::vector<int> x(tokens * k);
+  for (int& v : x) v = (next() >> 31) ? 1 : -1;
+#if TS_BLOCKS_RECORD
+  Fp8Args a;
+  a.w.format = MatrixFormat::kFP8;
+  a.w.n = n;
+  a.w.k = k;
+  a.w.data = g.up<uint8_t>(n * k, [&](size_t) {
+    const unsigned bits = next() >> 30;
+    return static_cast<uint8_t>(((bits & 1) ? 0x40 : 0x38) | ((bits & 2) ? 0x80 : 0));
+  });
+  a.w.scales = g.up<float>(n, scale);
+  a.x = g.up<uint16_t>(x.size(), [&](size_t j) { return kernels::dense::float_to_bf16_bits(float(x[j])); });
+  a.tokens = tokens;
+  a.ldx = k;
+  a.ldy = ld;
+#else
+  std::vector<float> expected(tokens * n);
+  std::vector<int> sums(tokens);
+  for (int r = 0; r < n; ++r) {
+    std::fill(sums.begin(), sums.end(), 0);
+    constexpr int weights[] = {1, 2, -1, -2};
+    for (int c = 0; c < k; ++c) {
+      const int w = weights[next() >> 30];
+      for (int t = 0; t < tokens; ++t) sums[t] += x[t * k + c] * w;
+    }
+    for (int t = 0; t < tokens; ++t) expected[t * n + r] = float(sums[t]) * scale(r);
+  }
+#endif
+  for (DType type : {DType::kF32, DType::kBF16}) {
+    Out y(g, type, tokens, n, ld);
+#if TS_BLOCKS_RECORD
+    a.y = y.ptr();
+    a.y_type = type;
+    REQUIRE_OK(fp8_gemv(g.s(), a));
+    y.save(g);
+#else
+    size_t broken = 0;
+    const auto got = y.read(g, &broken);
+    CHECK_EQ(broken, 0u);
+    for (int r = 0; r < tokens * n; ++r) {
+      const float ref = type == DType::kF32 ? expected[r] : to_float(kernels::dense::float_to_bf16_bits(expected[r]));
+      CHECK_EQ(got[r], ref);
+    }
+#endif
+  }
+#endif
+}
+
+// Exercises paired verify reads on gfx1151 (with LDS activation reads) and gfx1201.
+TEST(fp8_gemv_verify_t3_signed_dot) { signed_fp8_dot("fp8_gemv_verify_t3_signed_dot", 2048, 2048, 3); }
+TEST(fp8_gemv_verify_qkv_signed_dot) { signed_fp8_dot("fp8_gemv_verify_qkv_signed_dot", 9216, 2048, 4); }
+TEST(fp8_gemv_verify_t4_signed_dot) { signed_fp8_dot("fp8_gemv_verify_t4_signed_dot", 2048, 4096, 4); }
+
+// The gfx1151 packed dot perturbs signed sums even when every intermediate is exactly representable.
+// N=2048 reaches the two-row wave kernel. Rows 21, 102 and 110 land exactly halfway between BF16 values.
+TEST(fp8_gemv_gfx1151_signed_dot) { signed_fp8_dot("fp8_gemv_gfx1151_signed_dot", 2048, 2048); }
+
+// Exercises the wide one-row wave BF16 path on gfx1201.
+TEST(fp8_gemv_gfx1201_wide_signed_dot) { signed_fp8_dot("fp8_gemv_gfx1201_wide_signed_dot", 12288, 2048); }
+
+// Exercises paired BF16 output projection loads on gfx1151, gfx1201, and sm_120.
+TEST(fp8_gemv_out_signed_dot) { signed_fp8_dot("fp8_gemv_out_signed_dot", 2048, 4096); }
+
+// Exercises paired BF16 QKV rows and paired FP32 head logits on sm_120 (plus generic path for the other output type).
+TEST(fp8_gemv_qkv_signed_dot) { signed_fp8_dot("fp8_gemv_qkv_signed_dot", 9216, 2048); }
+TEST(fp8_gemv_head_signed_dot) { signed_fp8_dot("fp8_gemv_head_signed_dot", 248080, 2048); }
+
+// Exercises the specialized BF16 hyper-connection down path on gfx1201/gfx1151; FP32 uses the generic split reduction.
+TEST(fp8_gemv_hc_down_signed_dot) { signed_fp8_dot("fp8_gemv_hc_down_signed_dot", 260, 8192); }
 
 // ---- embed ------------------------------------------------------------------------------------------------
 
@@ -1235,3 +2257,112 @@ TEST(split_copy_151669x1024) { split_copy_matches("split_copy_head06", 151669, 1
 
 #endif  // !TS_BLOCKS_EMU
 #endif  // TS_BLOCKS_RECORD
+
+template <int tokens>
+static void check_strix_prefill(const char* name) {
+  Rig g(name);
+#if TS_BLOCKS_RECORD
+  const bool supported = g.dev().info().arch == "gfx1151";
+  g.save_value(supported);
+#else
+  const bool supported = g.load_as<int32_t>(1)[0] != 0;
+#endif
+  if (!supported) SKIP("requires gfx1151");
+#if TS_BLOCKS_RECORD && !TS_BLOCKS_EMU
+  constexpr int top = 8, width = 2048, hidden = 512, experts = 256;
+  constexpr int slots = tokens * top, acts = slots * hidden, outputs = tokens * width;
+  // Exercise the two tails around a full tile, plus experts spanning multiple stripes.
+  constexpr int tile = tokens == 4096 ? 128 : 64;
+  auto* ids = g.up<int32_t>(slots, [](size_t i) {
+    const int j = i % top;
+    return j < 3 && i / top >= static_cast<size_t>(tile - 1 + j) ? j + 8 : j;
+  });
+  auto* weights = g.zeros<float>(slots);
+  // Share storage across both descriptors. Only experts 0..10 are referenced.
+  constexpr size_t plane = 2 * hidden * width;
+  auto* codes = static_cast<uint8_t*>(g.raw(experts * plane / 2));
+  auto* scales = static_cast<uint8_t*>(g.raw(experts * plane / 16));
+  g.put(codes, 11 * plane / 2, [](size_t i) {
+    return static_cast<uint8_t>((static_cast<uint32_t>(i) * 2654435769u) >> 24);
+  });
+  g.put(scales, 11 * plane / 16, [](size_t i) { return static_cast<uint8_t>(0x30 + i % 9); });
+  auto* globals = g.up<float>(experts, [](size_t) { return 1.0f / 16; });
+  MoeExpertsDesc gate{MoeExpertFormat::kNVFP4, experts, 2 * hidden, width, codes, scales, globals};
+  MoeExpertsDesc down{MoeExpertFormat::kNVFP4, experts, width, hidden, codes, scales, globals};
+  auto* x = g.up<uint16_t>(outputs, [](size_t i) { return value_bf16(409, i, 0.25f); });
+  auto* a = g.up<uint16_t>(acts, [](size_t i) {
+    return kernels::dense::float_to_bf16_bits((static_cast<uint32_t>(i) * 2246822519u) >> 31 ? 1.f : -1.f);
+  });
+  auto* act = g.filled<uint16_t>(2 * acts, 0x55);
+  g.fill(act + acts, acts * sizeof(uint16_t), 0xaa);
+  auto* y = g.filled<uint16_t>(2 * outputs, 0x55);
+  g.fill(y + outputs, outputs * sizeof(uint16_t), 0xaa);
+  auto* sums = g.zeros<float>(2 * outputs);
+  MoeScratch scratch{g.zeros<int32_t>(experts + 1), g.zeros<int32_t>(slots), sums};
+  REQUIRE(((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(a)) & 15u) == 0);
+  // Compare each rank separately to avoid comparing two different atomic orders.
+  // Then bound both full sums by the measured magnitudes of the eight partials.
+  std::vector<double> ref(outputs), magnitude(outputs);
+  for (int rank = 0; rank <= top; ++rank) {
+    g.put(weights, slots, [rank](size_t i) {
+      const int j = i % top;
+      return rank == top || j == rank ? (1 + j) / 16.0f : 0.0f;
+    });
+    // The 1024-token control stays below the threshold even with split flags enabled.
+    for (int count : {1024, tokens}) {
+      for (int t = 0; t < tokens; t += count) {
+        const int dst = (count == tokens ? tokens : 0) + t;
+        scratch.down_accum = sums + dst * width;
+        REQUIRE_OK(moe_gate_up_silu(g.s(), x + t * width, width, gate, ids + t * top,
+                                    act + dst * top * hidden, count, top, &scratch));
+        REQUIRE_OK(moe_down_combine(g.s(), a + t * top * hidden, down, ids + t * top, weights + t * top,
+                                    nullptr, 0, nullptr, 0, y + dst * width, width, count, top, &scratch));
+      }
+    }
+    g.sync();
+    if (rank < top) {
+      REQUIRE(g.equal(sums, sums + outputs, outputs * sizeof(float)));
+      REQUIRE(g.equal(y, y + outputs, outputs * sizeof(uint16_t)));
+      const auto* v = reinterpret_cast<const float*>(g.peek(sums, outputs * sizeof(float)));
+      for (int i = 0; i < outputs; ++i) {
+        ref[i] += v[i];
+        magnitude[i] += std::abs(v[i]);
+      }
+    }
+  }
+  g.save_value(g.equal(act, act + acts, acts * sizeof(uint16_t)));
+  for (int base : {0, outputs}) {
+    double err2 = 0, norm2 = 0;
+    bool ok = true;
+    // Keep the two simultaneous reads within the existing 32 MiB staging buffer.
+    constexpr int chunk = 2048 * width;
+    static_assert(outputs % chunk == 0);
+    for (int off = 0; off < outputs; off += chunk) {
+      const auto* v = reinterpret_cast<const float*>(g.peek(sums + base + off, chunk * sizeof(float)));
+      const auto* bits = reinterpret_cast<const uint16_t*>(
+          g.peek(y + base + off, chunk * sizeof(uint16_t), chunk * sizeof(float)));
+      for (int i = 0; i < chunk; ++i) {
+        const double delta = v[i] - ref[off + i];
+        err2 += delta * delta;
+        norm2 += ref[off + i] * ref[off + i];
+        if (std::abs(delta) > 2e-6 * magnitude[off + i] ||
+            bits[i] != kernels::dense::float_to_bf16_bits(v[i]))
+          ok = false;
+      }
+    }
+    g.save_value(ok && norm2 > 0 && err2 <= 4e-12 * norm2);
+  }
+#elif !TS_BLOCKS_RECORD && !TS_BLOCKS_EMU
+  CHECK_EQ(g.load_as<int32_t>(1)[0], 1);
+  CHECK_EQ(g.load_as<int32_t>(1)[0], 1);
+  CHECK_EQ(g.load_as<int32_t>(1)[0], 1);
+#endif
+}
+
+TEST(moe_nvfp4_gfx1151_prefill_exact) {
+  check_strix_prefill<2048>("moe_nvfp4_gfx1151_prefill_exact");
+}
+
+TEST(moe_nvfp4_gfx1151_prefill4096_exact) {
+  check_strix_prefill<4096>("moe_nvfp4_gfx1151_prefill4096_exact");
+}

@@ -29,7 +29,7 @@ constexpr const char* kAllowTemplateFlag = "allow-unknown-template";
 const char* const kFlags[] = {
     "model", "device", "host", "port", "api-key-file", "max-seqs", "max-context", "served-model-name", "kv-dtype", "kv-gb",
     "ngram-offload",
-    "default-max-tokens", "prefill-budget", "prefill-chunk", "max-queued", "prefix-cache", "prefix-cache-ttl", "warm-graphs",
+    "default-max-tokens", "prefill-budget", "prefill-chunk", "max-queued", "prefix-cache", "prefix-cache-headroom", "prefix-cache-ttl", "warm-graphs",
     "max-connections", "max-body", "constrained", "tenant-header", "tenant-from-user", "single-tenant", "default-reasoning",
     "default-reasoning-effort", "default-reasoning-budget", "max-reasoning-budget", "reasoning-answer-reserve",
     "reasoning-none", "reasoning-off", "reasoning-conflicts", "debug-log", "debug-log-file", kAllowUntestedFlag,
@@ -184,6 +184,7 @@ Result<std::unique_ptr<FolderPlan>> plan_folder(const Config& cfg, const std::ve
   TS_ASSIGN_OR_RETURN(so.max_queued, int_flag(cfg, "max-queued", 1024, 1, 1 << 20));
   TS_ASSIGN_OR_RETURN(so.prefill_budget, int_flag(cfg, "prefill-budget", 512, 1, 1 << 20));
   TS_ASSIGN_OR_RETURN(so.prefix_cache, cfg.get_bool("prefix-cache", true));
+  TS_ASSIGN_OR_RETURN(so.prefix_cache_headroom, int_flag(cfg, "prefix-cache-headroom", so.prefix_cache_headroom, 0, 1 << 24));
   TS_ASSIGN_OR_RETURN(const int ttl, int_flag(cfg, "prefix-cache-ttl", 30, 0, 10080));
   so.prefix_cache_ttl_s = 60.0 * ttl;
   TS_ASSIGN_OR_RETURN(so.single_tenant, cfg.get_bool("single-tenant", false));
@@ -436,7 +437,7 @@ FolderServer::~FolderServer() { stop(0); }
 const char* folder_usage() {
   return "  a model folder takes: --model --device --host --port --api-key-file --max-seqs --max-context --served-model-name\n"
          "  --kv-dtype --kv-gb --ngram-offload=auto|gpu|ram|disk --default-max-tokens --prefill-budget --prefill-chunk --max-queued --prefix-cache\n"
-         "  --prefix-cache-ttl --warm-graphs --max-connections --max-body --constrained --tenant-header --tenant-from-user\n"
+         "  --prefix-cache-headroom --prefix-cache-ttl --warm-graphs --max-connections --max-body --constrained --tenant-header --tenant-from-user\n"
          "  --single-tenant --debug-log --debug-log-file, the reasoning flags, --allow-untested-model,\n"
          "  --allow-unknown-template, and --default-{temperature,top-p,top-k,min-p,presence-penalty,frequency-penalty,\n"
          "  repetition-penalty}\n";

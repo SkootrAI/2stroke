@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -15,6 +16,7 @@
 #include <vector>
 
 #include "blocks/embed.h"
+#include "blocks/fp8.h"
 #include "blocks/gdn.h"
 #include "blocks/kv_codecs_split.h"
 #include "blocks/linear.h"
@@ -25,6 +27,7 @@
 #include "blocks/qwen4_ops.h"
 #include "blocks/qwen_vision.h"
 #include "core/log.h"
+#include "family/qsa_policy.h"
 #include "lm/attention.h"
 #include "lm/block_ops.h"
 #include "lm/block_sampler.h"
@@ -78,7 +81,25 @@ size_t host_ram_bytes() {
   return static_cast<size_t>(pages) * static_cast<size_t>(psize);
 }
 
-void madvise_range(const uint8_t* ptr, size_t nbytes, int advice) {
+#if defined(__linux__) && defined(MADV_POPULATE_READ)
+size_t host_mem_available_bytes() {
+  std::FILE* f = std::fopen("/proc/meminfo", "r");
+  if (!f) return 0;
+  char line[256];
+  size_t avail_bytes = 0;
+  while (std::fgets(line, sizeof(line), f)) {
+    unsigned long long kb = 0;
+    if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+      avail_bytes = static_cast<size_t>(kb) * 1024u;
+      break;
+    }
+  }
+  std::fclose(f);
+  return avail_bytes;
+}
+#endif
+
+void madvise_range(const uint8_t* ptr, size_t nbytes, int& advice) {
   if (!ptr || nbytes == 0) return;
   const long ps = ::sysconf(_SC_PAGESIZE);
   if (ps <= 0) return;
@@ -86,6 +107,26 @@ void madvise_range(const uint8_t* ptr, size_t nbytes, int advice) {
   const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
   const uintptr_t aligned = addr & ~pmask;
   const size_t len = static_cast<size_t>((addr + nbytes) - aligned);
+#if defined(__linux__) && defined(MADV_POPULATE_READ)
+  if (advice == MADV_POPULATE_READ) {
+    // A single WILLNEED may read only the device read-ahead limit. Queue
+    // smaller requests, then finish populating each window before advancing.
+    const size_t chunk = std::max<size_t>(128u << 10, ps);
+    const size_t window = std::max<size_t>(8u << 20, chunk);
+    for (size_t off = 0; off < len; off += window) {
+      const size_t count = std::min(window, len - off);
+      if (count > chunk) {
+        for (size_t i = 0; i < count; i += chunk) {
+          (void)::madvise(reinterpret_cast<void*>(aligned + off + i), std::min(chunk, count - i), MADV_WILLNEED);
+        }
+      }
+      if (::madvise(reinterpret_cast<void*>(aligned + off), count, advice) != 0) break;
+      if (off + count == len) return;
+    }
+    TS_LOG_WARN("qwen4: PLE MADV_POPULATE_READ failed, falling back to MADV_WILLNEED");
+    advice = MADV_WILLNEED;
+  }
+#endif
   (void)::madvise(reinterpret_cast<void*>(aligned), len, advice);
 }
 
@@ -305,7 +346,16 @@ class Qwen4NgramTable {
   }
 
   void advise_host(NgramOffload mode) {
-    const int advice = (mode == NgramOffload::kDisk) ? MADV_RANDOM : MADV_WILLNEED;
+    int advice = (mode == NgramOffload::kDisk) ? MADV_RANDOM : MADV_WILLNEED;
+#if defined(__linux__) && defined(MADV_POPULATE_READ)
+    // The weight upload has synchronized. Fault in RAM-backed shards when host MemAvailable has >= 8 GiB headroom.
+    constexpr size_t kPlePopulateHeadroom = size_t{8} << 30;
+    const size_t ple_bytes = table_bytes();
+    const size_t mem_avail = (mode == NgramOffload::kRam) ? host_mem_available_bytes() : 0;
+    if (mode == NgramOffload::kRam && mem_avail >= ple_bytes && (mem_avail - ple_bytes) >= kPlePopulateHeadroom) {
+      advice = MADV_POPULATE_READ;
+    }
+#endif
     for (const auto& sv : shards_) {
       const size_t elem_b = (sv.dtype == StDType::kBF16) ? 2 : 1;
       madvise_range(sv.data, static_cast<size_t>(sv.rows) * static_cast<size_t>(sv.cols) * elem_b, advice);
@@ -625,7 +675,110 @@ struct MtpWeights {
   HcWeights final_mixer;                         // mtp.hyper_connection_mixer
 };
 
+#if defined(TWOSTROKE_HAVE_HIP)
+struct PackedHead7 {
+  backend::Buffer tiles, packets, overflow;
+};
+
+// One 512-byte FP8 tile per wave. Keep seven bits per code in naturally aligned
+// planes. Restore bit 6 from a mask, predicting it set unless a correction says otherwise.
+struct alignas(16) HeadTile7 {
+  uint32_t first[32][2];
+  uint32_t third[32];
+  uint16_t last[32];
+};
+struct alignas(16) HeadPacket7 {
+  uint32_t active, multi, lo, hi;
+};
+static_assert(sizeof(HeadTile7) == 448 && sizeof(HeadPacket7) == 16);
+
+// Store the seven-bit body and return the bit-6 corrections for this lane.
+uint32_t pack_lane7(const uint8_t* src, HeadTile7& tile, unsigned lane) {
+  constexpr uint32_t bit6 = 0x40404040u;
+  auto squeeze = [](uint32_t x) { return (x & 0x0f0fu) | ((x >> 12) & 0xf0f0u); };
+  uint32_t w[4];
+  std::memcpy(w, src + 16 * lane, sizeof(w));
+  const uint32_t a = w[0], b = w[1], c = w[2], d = w[3];
+  tile.first[lane][0] = (a & ~bit6) | ((d << 6) & bit6);
+  tile.first[lane][1] = (b & ~bit6) | ((d << 5) & bit6);
+  tile.third[lane] = (c & ~bit6) | ((d << 4) & bit6);
+  tile.last[lane] = uint16_t(squeeze(((d >> 3) & 0x07070707u) | ((d >> 4) & 0x08080808u)));
+  const uint32_t m = squeeze(((a & bit6) >> 6) | ((b & bit6) >> 5) |
+                             ((c & bit6) >> 4) | ((d & bit6) >> 3)) ^ 0xffffu;
+  return m;
+}
+
+HeadPacket7 pack_tile7(const uint8_t* src, HeadTile7& tile, std::vector<uint16_t>& overflow) {
+  uint32_t active = 0, multi = 0, shift = 0;
+  uint64_t payload = 0;
+  uint16_t masks[32];
+  for (unsigned lane = 0; lane < 32; ++lane) {
+    const uint32_t m = pack_lane7(src, tile, lane);
+    masks[lane] = uint16_t(m);
+    if (!m) continue;
+    active |= 1u << lane;
+    const bool many = (m & (m - 1)) != 0;
+    if (many) multi |= 1u << lane;
+    const unsigned len = many ? 16 : 4;
+    if (shift + len <= 64) payload |= uint64_t(many ? m : uint32_t(__builtin_ctz(m))) << shift;
+    shift += len;
+  }
+  if (shift <= 64) return {active, multi, uint32_t(payload), uint32_t(payload >> 32)};
+  const uint32_t index = uint32_t(overflow.size() / 32);
+  overflow.insert(overflow.end(), masks, masks + 32);
+  return {0, ~0u, index, 0};
+}
+
+Status pack_head7(backend::Device& dev, backend::Stream& stream, const StTensor& w, PackedHead7& dst) {
+  constexpr size_t rows = 248080, width = 2048, count = rows * width / 512;
+  if (dev.info().arch != "gfx1151" || !w.data || w.dtype != StDType::kF8E4M3 || w.shape.size() != 2 ||
+      w.shape[0] < static_cast<int64_t>(rows) || w.shape[1] != width ||
+      w.nbytes % width != 0 || w.nbytes / width != static_cast<uint64_t>(w.shape[0]))
+    return invalid_argument("qwen4: invalid packed FP8 head input");
+
+  PackedHead7 packed;
+  TS_ASSIGN_OR_RETURN(packed.tiles, dev.alloc(count * sizeof(HeadTile7)));
+  TS_ASSIGN_OR_RETURN(packed.packets, dev.alloc(count * sizeof(HeadPacket7)));
+  constexpr size_t chunk = 32768;
+  constexpr size_t pin_bytes = chunk * (sizeof(HeadTile7) + sizeof(HeadPacket7));
+  TS_ASSIGN_OR_RETURN(backend::Buffer pin, dev.alloc(pin_bytes, backend::MemoryKind::kHostPinned));
+  auto upload = [&](backend::Buffer& buf, size_t offset, const void* src, size_t size) -> Status {
+    TS_RETURN_IF_ERROR(dev.copy_to_device_async(buf, offset, src, size, stream));
+    return stream.synchronize();
+  };
+  auto* tiles = pin.as<uint8_t>();
+  auto* packets = tiles + chunk * sizeof(HeadTile7);
+  std::vector<uint16_t> overflow;
+  overflow.reserve(2 * count);
+  for (size_t base = 0; base < count; base += chunk) {
+    const size_t n = std::min(chunk, count - base);
+    for (size_t i = 0; i < n; ++i) {
+      HeadTile7 tile;
+      const auto packet = pack_tile7(w.data + (base + i) * 512, tile, overflow);
+      std::memcpy(tiles + i * sizeof(tile), &tile, sizeof(tile));
+      std::memcpy(packets + i * sizeof(packet), &packet, sizeof(packet));
+    }
+    TS_RETURN_IF_ERROR(upload(packed.tiles, base * sizeof(HeadTile7), tiles, n * sizeof(HeadTile7)));
+    TS_RETURN_IF_ERROR(upload(packed.packets, base * sizeof(HeadPacket7), packets, n * sizeof(HeadPacket7)));
+  }
+  // Keep a valid pointer even if every tile fit inline.
+  if (overflow.empty()) overflow.resize(32);
+  const size_t bytes = overflow.size() * sizeof(uint16_t);
+  TS_ASSIGN_OR_RETURN(packed.overflow, dev.alloc(bytes));
+  for (size_t off = 0; off < bytes; off += pin_bytes) {
+    const size_t n = std::min(pin_bytes, bytes - off);
+    std::memcpy(tiles, reinterpret_cast<const uint8_t*>(overflow.data()) + off, n);
+    TS_RETURN_IF_ERROR(upload(packed.overflow, off, tiles, n));
+  }
+  dst = std::move(packed);
+  return Status::ok();
+}
+#endif
+
 struct Qwen4ModelData {
+#if defined(TWOSTROKE_HAVE_HIP)
+  PackedHead7 packed_head;
+#endif
   int width = 0, hc_count = 4, hc_lowrank = 256;
   int num_experts = 256, top_k = 8, moe_ffn = 512, shared_ffn = 512;
   bool norm_topk_prob = true;
@@ -658,6 +811,7 @@ struct UploadEntry {
   bool pack_nvfp4_scales = false;
   bool deinterleave_q = false;
   bool convert_f32_to_bf16 = false;
+  bool expand_bf16_scales = false;
   int heads = 0, head_dim = 0;
 };
 
@@ -720,8 +874,9 @@ class Qwen4ImageBuilder {
       if (!sc) sc = tl_.find(base + ".weight_scale_inv");
       if (!sc) return invalid_argument("qwen4: FP8 '%s' missing weight_scale", base.c_str());
       // Support scalar or per-row FP8 natively; for block-128 2D linears, dequantize to BF16 on load for exactness.
-      const bool is_block = (sc->shape.size() == 2 && sc->shape[1] > 1);
-      if (!is_block) {
+      const auto scale = qwen4_fp8_scale(*sc, n, k);
+      if (scale == Qwen4Fp8Scale::kInvalid) return invalid_argument("qwen4: invalid FP8 scales for '%s'", base.c_str());
+      if (scale != Qwen4Fp8Scale::kBlock128) {
         d.format = blocks::MatrixFormat::kFP8;
         UploadEntry ew;
         ew.src = w; ew.nbytes = w->nbytes; ew.offset = up256(total_bytes_);
@@ -729,9 +884,10 @@ class Qwen4ImageBuilder {
         total_bytes_ = ew.offset + ew.nbytes;
         entries_.push_back(ew);
         d.data = reinterpret_cast<const void*>(ew.offset);
-        if (!sc->shape.empty() && sc->shape[0] == n) {
+        if (scale == Qwen4Fp8Scale::kRow) {
           UploadEntry es;
-          es.src = sc; es.nbytes = sc->nbytes; es.offset = up256(total_bytes_);
+          es.src = sc; es.nbytes = static_cast<size_t>(n) * sizeof(float); es.offset = up256(total_bytes_);
+          es.expand_bf16_scales = sc->dtype == StDType::kBF16;
           es.deinterleave_q = deinterleave_q; es.heads = heads; es.head_dim = head_dim;
           total_bytes_ = es.offset + es.nbytes;
           entries_.push_back(es);
@@ -820,14 +976,17 @@ class Qwen4ImageBuilder {
         res[i].sc = tl_.find(sp.base + ".weight_scale");
         if (!res[i].sc) res[i].sc = tl_.find(sp.base + ".weight_scale_inv");
         if (!res[i].sc) return invalid_argument("qwen4: FP8 '%s' missing weight_scale", sp.base.c_str());
-        res[i].fp8_block = (res[i].sc->shape.size() == 2 && res[i].sc->shape[1] > 1);
+        const auto scale = qwen4_fp8_scale(*res[i].sc, sp.n, k);
+        if (scale == Qwen4Fp8Scale::kInvalid)
+          return invalid_argument("qwen4: invalid FP8 scales for '%s'", sp.base.c_str());
+        res[i].fp8_block = scale == Qwen4Fp8Scale::kBlock128;
         if (res[i].fp8_block) {
           res[i].kind = Kind::kBF16;
           res[i].code_bytes = static_cast<size_t>(sp.n) * static_cast<size_t>(k) * 2;
-        } else if (!res[i].sc->shape.empty() && res[i].sc->shape[0] == sp.n) {
+        } else if (scale == Qwen4Fp8Scale::kRow) {
           res[i].kind = Kind::kFP8Row;
           res[i].code_bytes = w->nbytes;
-          res[i].scale_bytes = res[i].sc->nbytes;
+          res[i].scale_bytes = static_cast<size_t>(sp.n) * sizeof(float);
         } else {
           res[i].kind = Kind::kFP8Seg;
           res[i].code_bytes = w->nbytes;
@@ -896,6 +1055,7 @@ class Qwen4ImageBuilder {
         es.nbytes = r.scale_bytes;
         es.offset = scale_offs[i];
         es.pack_nvfp4_scales = (kind == Kind::kNVFP4);
+        es.expand_bf16_scales = kind == Kind::kFP8Row && r.sc->dtype == StDType::kBF16;
         es.deinterleave_q = sp.deinterleave_q;
         es.heads = sp.heads;
         es.head_dim = sp.head_dim;
@@ -984,7 +1144,8 @@ class Qwen4ImageBuilder {
     };
     std::vector<uint8_t> stage;
     for (const UploadEntry& e : entries_) {
-      if (!e.pack_nvfp4_codes && !e.pack_nvfp4_scales && !e.deinterleave_q && !e.convert_f32_to_bf16) {
+      if (!e.pack_nvfp4_codes && !e.pack_nvfp4_scales && !e.deinterleave_q && !e.convert_f32_to_bf16 &&
+          !e.expand_bf16_scales) {
         TS_RETURN_IF_ERROR(upload_pinned(e.offset, e.src->data, e.nbytes));
         continue;
       }
@@ -1000,6 +1161,10 @@ class Qwen4ImageBuilder {
           std::memcpy(&f, e.src->data + i * 4, 4);
           dst16[i] = f32_to_bf16(f);
         }
+        src_ptr = tmp.data();
+      } else if (e.expand_bf16_scales) {
+        tmp.resize(e.nbytes);
+        qwen4_expand_bf16_scales(src_ptr, tmp.data(), e.nbytes / sizeof(float));
         src_ptr = tmp.data();
       }
       if (e.deinterleave_q) {
@@ -1269,13 +1434,56 @@ class Qwen4MoeForward final : public lm::ForwardModel {
     TS_ASSIGN_OR_RETURN(moe_act_, dev.alloc(T * m_.top_k * m_.moe_ffn * 2));
     TS_ASSIGN_OR_RETURN(moe_expert_offsets_, dev.alloc(static_cast<size_t>(m_.num_experts + 1) * sizeof(int32_t)));
     TS_ASSIGN_OR_RETURN(moe_expert_tks_, dev.alloc(T * m_.top_k * sizeof(int32_t)));
-    TS_ASSIGN_OR_RETURN(moe_down_accum_, dev.alloc(T * m_.width * sizeof(float)));
+    size_t accum_rows = T;
+#if defined(TWOSTROKE_HAVE_METAL)
+    fuse_shared_gate_router_t3_ = m_.num_experts == 256 && m_.width == 2048 && m_.shared_ffn == 512;
+    if (m_.width == 2048 && m_.moe_ffn == 512 && m_.top_k == 8 && T > 16) {
+      moe_scratch_.ordered_tokens = std::min(l.max_tokens, 128);
+      accum_rows = std::max(T, static_cast<size_t>(moe_scratch_.ordered_tokens) * m_.top_k);
+    }
+#endif
+#if defined(TWOSTROKE_HAVE_HIP)
+    const bool is_gfx1151 = dev.info().arch == "gfx1151";
+    const bool is_gfx1201 = dev.info().arch == "gfx1201";
+    prefetch_attn_ = is_gfx1151 && m_.width == 2048 && m_.attention.heads == 16 &&
+                     m_.attention.kv_heads == 2 && m_.attention.head_dim == 256;
+    packed_hc_ = is_gfx1151 && m_.width == 2048 && m_.hc_count == 4 && m_.hc_lowrank == 256;
+    fuse_router_down_ = (is_gfx1201 || is_gfx1151) && m_.width == 2048 && m_.shared_ffn == 512 &&
+                        m_.num_experts == 256 && m_.top_k == 8;
+    fuse_shared_gate_router_ = is_gfx1151 && m_.width == 2048 && m_.shared_ffn == 512 && m_.num_experts == 256;
+    fuse_gdn_proj_ = (is_gfx1201 || is_gfx1151) && m_.width == 2048 && m_.gdn.v_heads == 32 &&
+                     m_.gdn.qkv_dim() == 8192 && m_.gdn.v_dim() == 4096;
+    if (((T >= 4 && is_gfx1201) || (T >= 3 && is_gfx1151)) && m_.width == 2048 && m_.moe_ffn == 512 &&
+        m_.top_k == 8 && m_.num_experts == 256) {
+      moe_scratch_.ordered_tokens = T >= 4 ? 4 : 3;
+      accum_rows = std::max(accum_rows, static_cast<size_t>(moe_scratch_.ordered_tokens) * m_.top_k);
+    }
+#elif defined(TWOSTROKE_HAVE_CUDA)
+    const bool is_sm120 = dev.info().arch == "sm_120";
+    const bool can_pack = is_sm120 && m_.width == 2048 && m_.hc_count == 4 && m_.hc_lowrank == 256;
+    packed_hc_ = can_pack;
+    packed_hc_t3_ = can_pack;
+    if (is_sm120 && m_.width == 2048 && m_.gdn.v_heads == 32 &&
+        m_.gdn.qkv_dim() == 8192 && m_.gdn.v_dim() == 4096) {
+      fuse_gdn_proj_ = 3;
+    }
+    const bool can_share = is_sm120 && m_.width == 2048 && m_.shared_ffn == 512 && m_.num_experts == 256;
+    fuse_shared_gate_router_ = can_share;
+    fuse_shared_gate_router_t3_ = can_share;
+    fuse_router_down_ = can_share && m_.top_k == 8;
+#endif
+    TS_ASSIGN_OR_RETURN(moe_down_accum_, dev.alloc(accum_rows * m_.width * sizeof(float)));
     moe_scratch_.expert_offsets = moe_expert_offsets_.as<int32_t>();
     moe_scratch_.expert_tks = moe_expert_tks_.as<int32_t>();
     moe_scratch_.down_accum = moe_down_accum_.as<float>();
     TS_ASSIGN_OR_RETURN(shared_mlp_, dev.alloc(T * ld_shared_ffn_ * 2));
     TS_ASSIGN_OR_RETURN(shared_out_, dev.alloc(T * ld_ * 2));
     TS_ASSIGN_OR_RETURN(shared_gate_, dev.alloc(T * ld_sgate_ * 2));
+#if defined(TWOSTROKE_HAVE_HIP)
+    if (m_.packed_head.tiles.valid()) {
+      TS_ASSIGN_OR_RETURN(head_planes_, dev.alloc(5120));
+    }
+#endif
     TS_ASSIGN_OR_RETURN(head_h_, dev.alloc(static_cast<size_t>(l.max_rows) * ld_ * 2));
 
     if (m_.ngram_table) {
@@ -1336,7 +1544,9 @@ class Qwen4MoeForward final : public lm::ForwardModel {
       qsa_max_blocks_ = (l.max_context + m_.indexer_compress_ratio - 1) / m_.indexer_compress_ratio;
       qsa_layer_k_elems_ =
           static_cast<size_t>(l.max_seqs) * static_cast<size_t>(qsa_max_blocks_) * static_cast<size_t>(m_.indexer_head_dim);
-      qsa_layer_ring_elems_ = static_cast<size_t>(l.max_seqs) * 4u * static_cast<size_t>(m_.indexer_head_dim);
+      qsa_continuous_ = qsa_continuous_enabled(std::getenv("TS_QWEN4_QSA_CONTINUOUS"));
+      qsa_layer_ring_elems_ = static_cast<size_t>(l.max_seqs) * (qsa_continuous_ ? kQsaContinuousRing : 4) *
+                              static_cast<size_t>(m_.indexer_head_dim);
       const size_t qk_bytes = T * static_cast<size_t>(ld_qsa_qk_) * 2u;
       const size_t cache_bytes = static_cast<size_t>(m_.num_qsa_layers) * qsa_layer_k_elems_ * 2u;
       const size_t ring_bytes = static_cast<size_t>(m_.num_qsa_layers) * qsa_layer_ring_elems_ * sizeof(float);
@@ -1354,6 +1564,7 @@ class Qwen4MoeForward final : public lm::ForwardModel {
         qsa_tile_scratch_ints_ = static_cast<int>(tile_scratch_ints);
         qsa_valid_pos_.assign(static_cast<size_t>(l.max_seqs), 0);
         qsa_enabled_ = true;
+        if (qsa_continuous_) TS_LOG_INFO("qwen4: continuous QSA indexing enabled for decode and verify");
         TS_LOG_INFO("qwen4: QSA block-%d sparse prefill indexer active (%d layers, budget=%d, max_blocks=%d, %.1f MiB)",
                     m_.indexer_compress_ratio, m_.num_qsa_layers, m_.indexer_budget, qsa_max_blocks_,
                     static_cast<double>(qk_bytes + cache_bytes + ring_bytes + tile_scratch_bytes) / (1024.0 * 1024.0));
@@ -1369,10 +1580,14 @@ class Qwen4MoeForward final : public lm::ForwardModel {
     using kernels::dense::DType;
     const int T = a.step.tokens;
     auto run_lin = [&](const blocks::MatrixDesc& w, const uint16_t* in, int ldin, void* out, DType out_t,
-                       int ldout) -> Status {
+                       int ldout, [[maybe_unused]] backend::Buffer* scratch = nullptr) -> Status {
       blocks::LinearArgs la;
       la.w = w; la.x = in; la.ldx = ldin; la.tokens = T;
       la.y = out; la.y_type = out_t; la.ldy = ldout; la.residual = nullptr;
+#if defined(TWOSTROKE_HAVE_HIP)
+      // After each HC mix, hc_up_ is dead until the next projection overwrites it on this stream.
+      if (T == 4096 && w.format == blocks::MatrixFormat::kFP8) la.fp8_prefill_scratch = scratch;
+#endif
       return blocks::linear(s, la);
     };
 
@@ -1400,6 +1615,9 @@ class Qwen4MoeForward final : public lm::ForwardModel {
 
     const uint16_t* active_inj = hc_inj_.as<uint16_t>();
     int active_ld_inj = ld_inj_;
+#if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)
+    const void* prefetched_hc = nullptr;
+#endif
     auto run_hc_mix = [&](const HcWeights& hc, uint16_t* mixed_out, int ld_mixed, bool do_inject,
                           bool skip_norm) -> Status {
       if (!skip_norm) {
@@ -1413,16 +1631,55 @@ class Qwen4MoeForward final : public lm::ForwardModel {
       const bool use_down_inject =
           do_inject && (hc.down_inject.data != nullptr) && (use_fused_up_mix ? (T <= 3) : (T == 1));
       const int ld_down_use = use_down_inject ? ld_lowrank_ : m_.hc_lowrank;
+      bool joined = false;
+#if defined(TWOSTROKE_HAVE_HIP)
+      if (packed_hc_ && do_inject && use_fused_up_mix_fp8 && (T == 3 || T == 4)) {
+        blocks::Fp8Args down;
+        down.w = use_down_inject ? hc.down_inject : hc.down;
+        down.x = hc_norm_.as<uint16_t>();
+        down.ldx = hc_dim_;
+        down.tokens = T;
+        down.y = hc_down_.data();
+        down.ldy = ld_down_use;
+        TS_RETURN_IF_ERROR(blocks::try_fp8_verify_hc_join(s, down, hc.inject, hc_inj_.as<uint16_t>(), ld_inj_, joined));
+      }
+#endif
       if (use_down_inject) {
-        TS_RETURN_IF_ERROR(
-            run_lin(hc.down_inject, hc_norm_.as<uint16_t>(), hc_dim_, hc_down_.data(), DType::kBF16, ld_down_use));
         active_inj = hc_down_.as<uint16_t>() + m_.hc_lowrank;
         active_ld_inj = ld_down_use;
+#if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)
+        if (use_fused_up_mix_fp8 && ((T == 1 && packed_hc_) || (T == 3 && packed_hc_t3_))) {
+          blocks::Fp8Args down;
+          down.w = hc.down_inject;
+          down.x = hc_norm_.as<uint16_t>();
+          down.ldx = hc_dim_;
+          down.tokens = T;
+          down.y = hc_down_.data();
+          down.ldy = ld_down_use;
+          bool launched = false;
+          TS_RETURN_IF_ERROR(blocks::try_fp8_hc_packed_mix(s, down, hc.up, mixed_out, ld_mixed, launched,
+                                                             prefetched_hc));
+          if (launched) return Status::ok();
+        }
+#endif
+        if (!joined)
+          TS_RETURN_IF_ERROR(
+              run_lin(hc.down_inject, hc_norm_.as<uint16_t>(), hc_dim_, hc_down_.data(), DType::kBF16, ld_down_use));
       } else {
-        TS_RETURN_IF_ERROR(
-            run_lin(hc.down, hc_norm_.as<uint16_t>(), hc_dim_, hc_down_.data(), DType::kBF16, ld_down_use));
+#if defined(TWOSTROKE_HAVE_HIP)
+        if (packed_hc_ && do_inject && T == 4096) {
+          TS_RETURN_IF_ERROR(blocks::try_fp8_hc_down_inject_4096(
+              s, hc.down, hc.inject, hc_norm_.as<uint16_t>(), hc_down_.as<uint16_t>(),
+              hc_inj_.as<uint16_t>(), ld_inj_, joined));
+        }
+#endif
+        if (!joined) {
+          TS_RETURN_IF_ERROR(
+              run_lin(hc.down, hc_norm_.as<uint16_t>(), hc_dim_, hc_down_.data(), DType::kBF16, ld_down_use));
+          if (do_inject)
+            TS_RETURN_IF_ERROR(run_lin(hc.inject, hc_norm_.as<uint16_t>(), hc_dim_, hc_inj_.data(), DType::kBF16, ld_inj_));
+        }
         if (do_inject) {
-          TS_RETURN_IF_ERROR(run_lin(hc.inject, hc_norm_.as<uint16_t>(), hc_dim_, hc_inj_.data(), DType::kBF16, ld_inj_));
           active_inj = hc_inj_.as<uint16_t>();
           active_ld_inj = ld_inj_;
         }
@@ -1438,15 +1695,37 @@ class Qwen4MoeForward final : public lm::ForwardModel {
       }
       TS_RETURN_IF_ERROR(blocks::qwen4_silu_scale_inplace(s, hc_down_.as<uint16_t>(), T * m_.hc_lowrank,
                                                           1.0f / static_cast<float>(m_.hc_count)));
+#if defined(TWOSTROKE_HAVE_HIP)
+      if (packed_hc_ && T == 4096 && hc.up.format == blocks::MatrixFormat::kFP8 && hc.up.n == 8192 &&
+          hc.up.k == 256 && ld_mixed >= 2048) {
+        return blocks::fp8_hc_up_mix_4096(s, hc.up, hc_down_.as<uint16_t>(), hc_norm_.as<uint16_t>(),
+                                          mixed_out, ld_mixed);
+      }
+#endif
       TS_RETURN_IF_ERROR(run_lin(hc.up, hc_down_.as<uint16_t>(), m_.hc_lowrank, hc_up_.data(), DType::kBF16, hc_dim_));
       return blocks::qwen4_hc_mix_streams(s, hc_norm_.as<uint16_t>(), hc_up_.as<uint16_t>(), mixed_out, ld_mixed, T,
                                           m_.hc_count, m_.width);
     };
 
     bool hc_norm_ready = false;
-    auto run_hc_inject = [&](const uint16_t* next_norm) -> Status {
+    auto run_hc_inject = [&](const uint16_t* next_norm, const HcWeights* next) -> Status {
+#if defined(TWOSTROKE_HAVE_HIP)
+      prefetched_hc = nullptr;
+#else
+      (void)next;
+#endif
       if (next_norm) {
         hc_norm_ready = true;
+#if defined(TWOSTROKE_HAVE_HIP)
+        if (packed_hc_ && T == 1 && next && next->hc_norm == next_norm &&
+            next->up.format == blocks::MatrixFormat::kFP8 && next->up.n == 8192 && next->up.k == 256 &&
+            next->up.data && !(reinterpret_cast<uintptr_t>(next->up.data) & 15u)) {
+          return blocks::qwen4_hc_inject_rmsnorm(s, hyper_.as<uint16_t>(), sub_out_.as<uint16_t>(), ld_, active_inj,
+                                                 active_ld_inj, next_norm, hc_norm_.as<uint16_t>(), T, m_.hc_count,
+                                                 m_.width, static_cast<float>(m_.rms_eps), 1.0f,
+                                                 &next->down_inject, prefetched_hc);
+        }
+#endif
         return blocks::qwen4_hc_inject_rmsnorm(s, hyper_.as<uint16_t>(), sub_out_.as<uint16_t>(), ld_, active_inj,
                                                active_ld_inj, next_norm, hc_norm_.as<uint16_t>(), T, m_.hc_count,
                                                m_.width, static_cast<float>(m_.rms_eps), 1.0f);
@@ -1460,7 +1739,13 @@ class Qwen4MoeForward final : public lm::ForwardModel {
     bool qsa_step_active = false;
     bool qsa_step_update = false;
     int qsa_step_valid_blocks = -1;
-    if (qsa_enabled_ && !a.step.decode && !a.save_steps && a.host_row_seq) {
+    if (qsa_enabled_ && qsa_continuous_) {
+      if (a.save_steps && !qsa_can_rollback(a.save_max_steps))
+        return invalid_argument("qwen4: verify step exceeds QSA rollback capacity");
+      // Every target step writes its own positions. Only a normal single-row prefill may select sparse tiles.
+      qsa_step_active = true;
+      qsa_step_update = true;
+    } else if (qsa_enabled_ && !a.step.decode && !a.save_steps && a.host_row_seq) {
       if (a.step.rows == 1 && a.host_row_npast && a.host_row_ntok) {
         const int seq = a.host_row_seq[0];
         const int npast = a.host_row_npast[0];
@@ -1486,6 +1771,16 @@ class Qwen4MoeForward final : public lm::ForwardModel {
         }
       }
     }
+
+    // A deferred scoring head still needs the mixer even when logits is null.
+    const bool state_only = a.prefill_state_only && !a.logits && !a.save_steps && !a.step.decode;
+    const bool trim_final = a.logits && a.step.row_logit && a.step.rows > 0 && a.step.rows < T;
+    // Bound in-flight HSA AQL queue depth during long HIP prefills to avoid silent queue stalls on USB4/RDNA4.
+    auto finish_layer = [&](size_t l) -> Status {
+      if (is_hip_ && !a.step.decode && !a.save_steps && ((l + 1) % 4 == 0))
+        return s.synchronize();
+      return Status::ok();
+    };
 
     // 2. Walk layers.
     for (size_t l = 0; l < m_.layers.size(); ++l) {
@@ -1517,13 +1812,32 @@ class Qwen4MoeForward final : public lm::ForwardModel {
       }
 
       // 2a. Attention Hyper-Connection + GDN or Full Attention + Inject.
-      TS_RETURN_IF_ERROR(run_hc_mix(ly.attn_hc, h_.as<uint16_t>(), ld_, true, hc_norm_ready));
+      // MTP consumes hyper_ after the last MLP. Otherwise the final KV or GDN update is sufficient.
+      const bool last_state = state_only && !m_.mtp.present && l + 1 == m_.layers.size();
+      TS_RETURN_IF_ERROR(run_hc_mix(ly.attn_hc, h_.as<uint16_t>(), ld_, !last_state, hc_norm_ready));
       if (ly.is_linear) {
         uint16_t* gdn_z_ptr = gdn_z_.as<uint16_t>();
         int gdn_z_ld = ld_gdn_v_;
+        bool projected = false;
         if (ly.in_proj_qkvz.data) {
-          TS_RETURN_IF_ERROR(
-              run_lin(ly.in_proj_qkvz, h_.as<uint16_t>(), ld_, gdn_qkv_.data(), DType::kBF16, ld_gdn_qkv_));
+#if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)
+          const bool fuse = (T == 1 && (fuse_gdn_proj_ & 1)) || (T == 3 && (fuse_gdn_proj_ & 2));
+          if (fuse && ly.in_proj_ab.data) {
+            blocks::Fp8Args qkvz;
+            qkvz.w = ly.in_proj_qkvz;
+            qkvz.x = h_.as<uint16_t>();
+            qkvz.ldx = ld_;
+            qkvz.tokens = T;
+            qkvz.y = gdn_qkv_.data();
+            qkvz.ldy = ld_gdn_qkv_;
+            TS_RETURN_IF_ERROR(blocks::try_fp8_gdn_proj(s, qkvz, ly.in_proj_ab, gdn_a_.as<uint16_t>(),
+                                                       ld_gdn_ab_, projected));
+          }
+#endif
+          if (!projected) {
+            TS_RETURN_IF_ERROR(
+                run_lin(ly.in_proj_qkvz, h_.as<uint16_t>(), ld_, gdn_qkv_.data(), DType::kBF16, ld_gdn_qkv_, &hc_up_));
+          }
           gdn_z_ptr = gdn_qkv_.as<uint16_t>() + m_.gdn.qkv_dim();
           gdn_z_ld = ld_gdn_qkv_;
         } else {
@@ -1533,7 +1847,10 @@ class Qwen4MoeForward final : public lm::ForwardModel {
         }
         uint16_t* gdn_b_ptr = gdn_b_.as<uint16_t>();
         if (ly.in_proj_ab.data) {
-          TS_RETURN_IF_ERROR(run_lin(ly.in_proj_ab, h_.as<uint16_t>(), ld_, gdn_a_.data(), DType::kBF16, ld_gdn_ab_));
+          if (!projected) {
+            TS_RETURN_IF_ERROR(
+                run_lin(ly.in_proj_ab, h_.as<uint16_t>(), ld_, gdn_a_.data(), DType::kBF16, ld_gdn_ab_));
+          }
           gdn_b_ptr = gdn_a_.as<uint16_t>() + m_.gdn.v_heads;
         } else {
           TS_RETURN_IF_ERROR(run_lin(ly.in_proj_a, h_.as<uint16_t>(), ld_, gdn_a_.data(), DType::kBF16, ld_gdn_ab_));
@@ -1559,16 +1876,24 @@ class Qwen4MoeForward final : public lm::ForwardModel {
         ga.a = gdn_a_.as<uint16_t>(); ga.a_ld = ld_gdn_ab_;
         ga.b = gdn_b_ptr; ga.b_ld = ld_gdn_ab_;
         ga.out = att_.as<uint16_t>(); ga.out_ld = ld_att_;
-        TS_RETURN_IF_ERROR(blocks::gdn_forward(s, ga).with_context("qwen4 gdn"));
-        TS_RETURN_IF_ERROR(run_lin(ly.out_proj, att_.as<uint16_t>(), ld_att_, sub_out_.data(), DType::kBF16, ld_));
+        bool out_projected = false;
+#if defined(TWOSTROKE_HAVE_HIP)
+        if (T == 1 && a.step.decode)
+          TS_RETURN_IF_ERROR(blocks::try_gdn_prefetch(s, ga, ly.out_proj, sub_out_.as<uint16_t>(), ld_, out_projected));
+#endif
+        if (!out_projected) {
+          TS_RETURN_IF_ERROR(blocks::gdn_forward(s, ga).with_context("qwen4 gdn"));
+          if (last_state) return finish_layer(l);
+          TS_RETURN_IF_ERROR(run_lin(ly.out_proj, att_.as<uint16_t>(), ld_att_, sub_out_.data(), DType::kBF16, ld_, &hc_up_));
+        }
       } else {
         uint16_t* qkv = qkv_.as<uint16_t>();
         const int q_out = ly.q.n;
         const int q_dim = m_.attention.out_width();
-        if (ly.qkv.data) {
-          TS_RETURN_IF_ERROR(run_lin(ly.qkv, h_.as<uint16_t>(), ld_, qkv, DType::kBF16, ld_qkv_));
+        if (ly.qkv.data && !last_state) {
+          TS_RETURN_IF_ERROR(run_lin(ly.qkv, h_.as<uint16_t>(), ld_, qkv, DType::kBF16, ld_qkv_, &hc_up_));
         } else {
-          TS_RETURN_IF_ERROR(run_lin(ly.q, h_.as<uint16_t>(), ld_, qkv, DType::kBF16, ld_qkv_));
+          if (!last_state) TS_RETURN_IF_ERROR(run_lin(ly.q, h_.as<uint16_t>(), ld_, qkv, DType::kBF16, ld_qkv_));
           TS_RETURN_IF_ERROR(run_lin(ly.k, h_.as<uint16_t>(), ld_, qkv + q_out, DType::kBF16, ld_qkv_));
           TS_RETURN_IF_ERROR(run_lin(ly.v, h_.as<uint16_t>(), ld_, qkv + q_out + ly.k.n, DType::kBF16, ld_qkv_));
         }
@@ -1593,15 +1918,47 @@ class Qwen4MoeForward final : public lm::ForwardModel {
           at.qsa.budget = m_.indexer_budget;
           at.qsa.valid_blocks = qsa_step_valid_blocks;
           at.qsa.update_cache = qsa_step_update;
+          if (qsa_continuous_) {
+            at.qsa.ring_size = kQsaContinuousRing;
+            at.qsa.budget = qsa_selection_budget(m_.indexer_budget, limits_.max_context, a.step.rows,
+                                                 a.save_steps != nullptr);
+          }
           at.qsa.tile_scratch = qsa_tile_scratch_.as<int32_t>();
           at.qsa.tile_scratch_ints = qsa_tile_scratch_ints_;
         }
+        at.kv_write_only = last_state;
+#if defined(TWOSTROKE_HAVE_HIP)
+        blocks::AttnPrefetch prefetch{ly.o.data};
+        if (prefetch_attn_ && T == 1 && a.step.decode && a.step.rows == 1 && !a.save_steps &&
+            a.kv.codec == blocks::kKvTurboQuant && ly.o.format == blocks::MatrixFormat::kFP8 &&
+            ly.o.n == 2048 && ly.o.k == 4096 && ly.o.data && ly.o.scales && ld_att_ >= 4096 &&
+            !(ld_att_ & 7) && ld_ >= 2048 && !(reinterpret_cast<uintptr_t>(at.out) & 15u)) {
+          TS_RETURN_IF_ERROR(blocks::check_matrix(ly.o, "attention output projection"));
+          at.prefetch = &prefetch;
+        }
+#endif
         TS_RETURN_IF_ERROR(attention_->run(s, at).with_context("qwen4 attn"));
+        if (last_state) return finish_layer(l);
         // Sigmoid output gate (apply_silu_gate applies y *= sigmoid(gate)).
         TS_RETURN_IF_ERROR(blocks::apply_silu_gate(s, att_.as<uint16_t>(), ld_att_, qkv + q_dim, ld_qkv_, T, q_dim));
-        TS_RETURN_IF_ERROR(run_lin(ly.o, att_.as<uint16_t>(), ld_att_, sub_out_.data(), DType::kBF16, ld_));
+#if defined(TWOSTROKE_HAVE_HIP)
+        if (prefetch.launched) {
+          blocks::Fp8Args proj;
+          proj.w = ly.o;
+          proj.x = at.out;
+          proj.ldx = ld_att_;
+          proj.tokens = 1;
+          proj.y = sub_out_.data();
+          proj.ldy = ld_;
+          proj.output_prefetched = true;
+          TS_RETURN_IF_ERROR(blocks::fp8_gemv(s, proj));
+        } else
+#endif
+        {
+          TS_RETURN_IF_ERROR(run_lin(ly.o, att_.as<uint16_t>(), ld_att_, sub_out_.data(), DType::kBF16, ld_, &hc_up_));
+        }
       }
-      TS_RETURN_IF_ERROR(run_hc_inject(ly.mlp_hc.hc_norm));
+      TS_RETURN_IF_ERROR(run_hc_inject(ly.mlp_hc.hc_norm, &ly.mlp_hc));
 
       // 2b. MLP Hyper-Connection + Sparse MoE + Shared Expert + Inject.
       TS_RETURN_IF_ERROR(run_hc_mix(ly.mlp_hc, h_.as<uint16_t>(), ld_, true, hc_norm_ready));
@@ -1611,20 +1968,56 @@ class Qwen4MoeForward final : public lm::ForwardModel {
       sg.gate = ly.shared_gate; sg.up = ly.shared_up;
       sg.h = h_.as<uint16_t>(); sg.ldh = ld_; sg.tokens = T;
       sg.y = shared_mlp_.as<uint16_t>(); sg.ldy = ld_shared_ffn_;
-      TS_RETURN_IF_ERROR(blocks::swiglu(s, sg).with_context("qwen4 shared swiglu"));
-      TS_RETURN_IF_ERROR(run_lin(ly.shared_down, shared_mlp_.as<uint16_t>(), ld_shared_ffn_, shared_out_.data(),
-                                 DType::kBF16, ld_));
+      const bool shared_step = (T == 1 && fuse_shared_gate_router_) || (T == 3 && fuse_shared_gate_router_t3_);
+      const bool joint = shared_step && !(ld_ & 7) && ld_router_ >= 257 &&
+#if defined(TWOSTROKE_HAVE_METAL)
+                         sg.gate.scales && sg.up.scales && sg.ldh >= 2048 && !(sg.ldh & 15) && sg.ldy >= 512 &&
+                         !((reinterpret_cast<uintptr_t>(sg.h) | reinterpret_cast<uintptr_t>(sg.gate.data) |
+                            reinterpret_cast<uintptr_t>(sg.up.data) | reinterpret_cast<uintptr_t>(ly.router_sgate.data)) & 15u) &&
+#endif
+                         sg.gate.format == blocks::MatrixFormat::kFP8 &&
+                         sg.up.format == blocks::MatrixFormat::kFP8 && sg.gate.n == 512 && sg.gate.k == 2048 &&
+                         sg.up.n == 512 && sg.up.k == 2048 && ly.router_sgate.data &&
+                         ly.router_sgate.format == blocks::MatrixFormat::kBF16 && ly.router_sgate.n == 257 &&
+                         ly.router_sgate.k == 2048;
+#if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA) || defined(TWOSTROKE_HAVE_METAL)
+      if (joint) {
+        blocks::Fp8Args glu;
+        glu.w = sg.gate;
+        glu.w_up = sg.up;
+        glu.glu = true;
+        glu.x = sg.h;
+        glu.ldx = sg.ldh;
+        glu.tokens = sg.tokens;
+        glu.y = sg.y;
+        glu.ldy = sg.ldy;
+        TS_RETURN_IF_ERROR(blocks::fp8_shared_gate_router(s, glu, static_cast<const uint16_t*>(ly.router_sgate.data),
+                                                         router_logits_.as<uint16_t>(), ld_router_));
+      } else
+#endif
+      {
+        TS_RETURN_IF_ERROR(blocks::swiglu(s, sg).with_context("qwen4 shared swiglu"));
+      }
+      const bool fuse = fuse_router_down_ && blocks::fp8_router_down_tokens(T, dev_->info().arch.c_str()) &&
+                        ly.shared_down.format == blocks::MatrixFormat::kFP8 && ly.shared_down.n == 2048 &&
+                        ly.shared_down.k == 512;
+      if (!fuse) {
+        TS_RETURN_IF_ERROR(run_lin(ly.shared_down, shared_mlp_.as<uint16_t>(), ld_shared_ffn_, shared_out_.data(),
+                                   DType::kBF16, ld_, &hc_up_));
+      }
 
       const uint16_t* sgate_ptr = shared_gate_.as<uint16_t>();
       int sgate_ld = ld_sgate_;
       if (ly.router_sgate.data && T <= 8) {
-        if (ly.router_sgate.format == blocks::MatrixFormat::kBF16 && (ly.router_sgate.k & 7) == 0 && (ld_ & 7) == 0) {
-          TS_RETURN_IF_ERROR(blocks::qwen4_router_sgate_bf16(
-              s, static_cast<const uint16_t*>(ly.router_sgate.data), h_.as<uint16_t>(), ld_,
-              router_logits_.as<uint16_t>(), ld_router_, T, ly.router_sgate.n, ly.router_sgate.k));
-        } else {
-          TS_RETURN_IF_ERROR(
-              run_lin(ly.router_sgate, h_.as<uint16_t>(), ld_, router_logits_.data(), DType::kBF16, ld_router_));
+        if (!joint) {
+          if (ly.router_sgate.format == blocks::MatrixFormat::kBF16 && (ly.router_sgate.k & 7) == 0 && (ld_ & 7) == 0) {
+            TS_RETURN_IF_ERROR(blocks::qwen4_router_sgate_bf16(
+                s, static_cast<const uint16_t*>(ly.router_sgate.data), h_.as<uint16_t>(), ld_,
+                router_logits_.as<uint16_t>(), ld_router_, T, ly.router_sgate.n, ly.router_sgate.k));
+          } else {
+            TS_RETURN_IF_ERROR(
+                run_lin(ly.router_sgate, h_.as<uint16_t>(), ld_, router_logits_.data(), DType::kBF16, ld_router_));
+          }
         }
         sgate_ptr = router_logits_.as<uint16_t>() + m_.num_experts;
         sgate_ld = ld_router_;
@@ -1635,34 +2028,103 @@ class Qwen4MoeForward final : public lm::ForwardModel {
       }
 
       // Sparse MoE top-k + gate_up_silu + down_combine.
-      TS_RETURN_IF_ERROR(blocks::moe_topk(s, router_logits_.as<uint16_t>(), ld_router_, topk_ids_.as<int32_t>(),
-                                                topk_weights_.as<float>(), T, m_.num_experts, m_.top_k,
-                                                m_.norm_topk_prob));
-      TS_RETURN_IF_ERROR(blocks::moe_gate_up_silu(s, h_.as<uint16_t>(), ld_, ly.gate_up, topk_ids_.as<int32_t>(),
-                                                        moe_act_.as<uint16_t>(), T, m_.top_k, &moe_scratch_));
-      TS_RETURN_IF_ERROR(blocks::moe_down_combine(
-          s, moe_act_.as<uint16_t>(), ly.down, topk_ids_.as<int32_t>(), topk_weights_.as<float>(),
-          shared_out_.as<uint16_t>(), ld_, sgate_ptr, sgate_ld, sub_out_.as<uint16_t>(), ld_, T, m_.top_k,
-          &moe_scratch_));
-
-      const bool trim_final = (a.logits != nullptr && a.step.row_logit != nullptr && a.step.rows > 0 && a.step.rows < T);
+      bool gate_done = false;
+#if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)
+      float* clear_accum = nullptr;
+      if (fuse) {
+#if defined(TWOSTROKE_HAVE_CUDA)
+        if (dev_->info().arch == "sm_120" && T == 3 && ly.gate_up.format == blocks::MoeExpertFormat::kNVFP4 &&
+            ly.down.format == blocks::MoeExpertFormat::kNVFP4 && ly.down.k == 512 && ly.down.n == 2048 &&
+            ly.down.num_experts == 256 && moe_down_accum_.size() >= 3 * 2048 * sizeof(float) &&
+            !(reinterpret_cast<uintptr_t>(moe_scratch_.down_accum) & 15u))
+          clear_accum = moe_scratch_.down_accum;
+#endif
+        blocks::Fp8Args down;
+        down.w = ly.shared_down;
+        down.tokens = T;
+        down.x = shared_mlp_.as<uint16_t>();
+        down.ldx = ld_shared_ffn_;
+        down.y = shared_out_.data();
+        down.ldy = ld_;
+#if defined(TWOSTROKE_HAVE_HIP)
+        if (T == 4 && m_.moe_ffn == 512 && a.save_steps && a.save_max_steps == 3 && !a.step.decode && a.step.rows == 1) {
+          TS_RETURN_IF_ERROR(blocks::try_moe_verify_router_gate(
+              s, down, router_logits_.as<uint16_t>(), ld_router_, topk_ids_.as<int32_t>(), topk_weights_.as<float>(),
+              m_.norm_topk_prob, h_.as<uint16_t>(), ld_, ly.gate_up, moe_act_.as<uint16_t>(), moe_scratch_, gate_done));
+        }
+        // HC injection has consumed sub_out_. The next writer is moe_down_combine on this stream.
+        if (T == 1 && ld_ >= 2048 && !(ld_ & 7) && sub_out_.size() >= 2048 * sizeof(uint16_t)) {
+          TS_RETURN_IF_ERROR(blocks::try_moe_router_gate(
+              s, down, router_logits_.as<uint16_t>(), ld_router_, topk_ids_.as<int32_t>(), topk_weights_.as<float>(),
+              m_.norm_topk_prob, h_.as<uint16_t>(), ly.gate_up, moe_act_.as<uint16_t>(), sub_out_.as<uint16_t>(),
+              gate_done));
+        }
+#endif
+        if (!gate_done) {
+          TS_RETURN_IF_ERROR(blocks::fp8_router_down(s, down, router_logits_.as<uint16_t>(), ld_router_,
+                                                     topk_ids_.as<int32_t>(), topk_weights_.as<float>(),
+                                                     m_.norm_topk_prob, clear_accum));
+        }
+      } else
+#endif
+      {
+        TS_RETURN_IF_ERROR(blocks::moe_topk(s, router_logits_.as<uint16_t>(), ld_router_, topk_ids_.as<int32_t>(),
+                                                  topk_weights_.as<float>(), T, m_.num_experts, m_.top_k,
+                                                  m_.norm_topk_prob));
+      }
+      if (!gate_done) {
+        TS_RETURN_IF_ERROR(blocks::moe_gate_up_silu(s, h_.as<uint16_t>(), ld_, ly.gate_up, topk_ids_.as<int32_t>(),
+                                                  moe_act_.as<uint16_t>(), T, m_.top_k, &moe_scratch_));
+      }
       const uint16_t* next_norm = nullptr;
       if (l + 1 < m_.layers.size()) {
         if (!m_.layers[l + 1].ple.present) next_norm = m_.layers[l + 1].attn_hc.hc_norm;
-      } else if (!trim_final) {
+      } else if (!trim_final && !state_only) {
         next_norm = m_.final_mixer.hc_norm;
       }
-      TS_RETURN_IF_ERROR(run_hc_inject(next_norm));
-      // Bound in-flight HSA AQL queue depth during long HIP prefills to avoid silent queue stalls on USB4/RDNA4.
-      if (is_hip_ && !a.step.decode && !a.save_steps && ((l + 1) % 4 == 0)) {
-        TS_RETURN_IF_ERROR(s.synchronize());
+#if defined(TWOSTROKE_HAVE_CUDA)
+      bool deferred_finalize = false;
+      const bool request_finalize =
+          dev_->info().arch == "sm_120" && T == 3 && next_norm && m_.hc_count == 4 && m_.width == 2048 &&
+          active_inj && active_ld_inj >= 4 && hyper_.valid() && hc_norm_.valid() && sub_out_.valid() &&
+          shared_out_.valid() && moe_scratch_.down_accum && sgate_ptr && sgate_ld > 0 &&
+          !((reinterpret_cast<uintptr_t>(active_inj) | reinterpret_cast<uintptr_t>(sgate_ptr)) & 1u) &&
+          hyper_.size() >= 3 * 4 * 2048 * sizeof(uint16_t) && hc_norm_.size() >= 3 * 4 * 2048 * sizeof(uint16_t) &&
+          shared_out_.size() >= 3 * static_cast<size_t>(ld_) * sizeof(uint16_t) &&
+          moe_down_accum_.size() >= 3 * 2048 * sizeof(float) &&
+          !((reinterpret_cast<uintptr_t>(next_norm) | reinterpret_cast<uintptr_t>(hyper_.data()) |
+             reinterpret_cast<uintptr_t>(hc_norm_.data())) & 15u);
+#endif
+      TS_RETURN_IF_ERROR(blocks::moe_down_combine(
+          s, moe_act_.as<uint16_t>(), ly.down, topk_ids_.as<int32_t>(), topk_weights_.as<float>(),
+          shared_out_.as<uint16_t>(), ld_, sgate_ptr, sgate_ld, sub_out_.as<uint16_t>(), ld_, T, m_.top_k,
+#if defined(TWOSTROKE_HAVE_CUDA)
+          &moe_scratch_, request_finalize ? &deferred_finalize : nullptr, clear_accum));
+#else
+          &moe_scratch_));
+#endif
+#if defined(TWOSTROKE_HAVE_CUDA)
+      if (deferred_finalize) {
+        TS_RETURN_IF_ERROR(blocks::qwen4_moe_finalize_hc(
+            s, hyper_.as<uint16_t>(), shared_out_.as<uint16_t>(), ld_, active_inj, active_ld_inj, next_norm,
+            hc_norm_.as<uint16_t>(), static_cast<float>(m_.rms_eps), moe_scratch_.down_accum, sgate_ptr, sgate_ld));
+        hc_norm_ready = true;
+      } else
+#endif
+      {
+        const HcWeights* next = nullptr;
+        if (next_norm && l + 1 < m_.layers.size() && !(state_only && !m_.mtp.present && l + 2 == m_.layers.size()))
+          next = &m_.layers[l + 1].attn_hc;
+        TS_RETURN_IF_ERROR(run_hc_inject(next_norm, next));
       }
+      TS_RETURN_IF_ERROR(finish_layer(l));
     }
+    if (state_only) return Status::ok();
 
     // 3. Final hyper_connection_mixer -> lm_head.
     // Prompt tail trimming: when logits are requested for a strict subset of rows (e.g. final prefill chunk),
     // gather only those rows of hyper_ before running final_mixer instead of mixing all T tokens.
-    if (a.logits != nullptr && a.step.row_logit != nullptr && a.step.rows > 0 && a.step.rows < T) {
+    if (trim_final) {
       const int B = a.step.rows;
       if (B > limits_.max_rows) return invalid_argument("qwen4: head of %d rows", B);
       TS_RETURN_IF_ERROR(blocks::qwen4_gather_bf16_rows(s, hyper_.as<uint16_t>(), a.step.row_logit,
@@ -1725,7 +2187,15 @@ class Qwen4MoeForward final : public lm::ForwardModel {
     }
 
     TS_RETURN_IF_ERROR(run_hc_mix(m_.final_mixer, x_.as<uint16_t>(), ld_, false, hc_norm_ready));
-    return a.logits ? head(s, a) : Status::ok();
+    if (!a.logits) return Status::ok();
+    // A single-token forward already has its only row in x_. Standalone head()
+    // calls during verification can still select a row from a longer forward.
+    if (T == 1 && a.step.rows == 1) {
+      auto direct = a;
+      direct.step.row_logit = nullptr;
+      return head(s, direct);
+    }
+    return head(s, a);
   }
 
   Status head(backend::Stream& s, const lm::ForwardArgs& a) override {
@@ -1748,6 +2218,13 @@ class Qwen4MoeForward final : public lm::ForwardModel {
     la.w.n = m_.head_rows;
     if (la.w.num_segments == 1) la.w.segments[0].row_end = m_.head_rows;
     la.x = head_in;
+#if defined(TWOSTROKE_HAVE_HIP)
+    if (B == 1 && head_planes_.valid() && !(reinterpret_cast<uintptr_t>(head_in) & 15u)) {
+      const auto& packed = m_.packed_head;
+      return blocks::fp8_head7(s, head_in, head_planes_.data(), packed.tiles.data(), packed.packets.data(),
+                               packed.overflow.as<uint16_t>(), static_cast<const float*>(la.w.scales), a.logits, true);
+    }
+#endif
     la.ldx = ld_;
     la.tokens = B;
     la.y = a.logits;
@@ -1765,11 +2242,17 @@ class Qwen4MoeForward final : public lm::ForwardModel {
     return blocks::transpose_i32(s, src, dst, rows, cols);
   }
 
-  Status mtp_sync_kv(backend::Stream& s, const lm::ForwardArgs& a) override {
+  Status mtp_sync_kv(backend::Stream& s, const lm::ForwardArgs& a, int previous_seq) override {
     using kernels::dense::DType;
     if (!m_.mtp.present || !hyper_.valid()) return Status::ok();
     const int T = a.step.tokens;
     if (T < 1 || T > limits_.max_tokens) return invalid_argument("qwen4 mtp_sync_kv: invalid tokens=%d", T);
+    const uint16_t* hidden = hyper_.as<uint16_t>();
+    if (previous_seq >= 0) {
+      if (T != 1 || previous_seq >= limits_.max_seqs)
+        return invalid_argument("qwen4 mtp_sync_kv: invalid previous sequence %d for %d tokens", previous_seq, T);
+      hidden = last_hyper_.as<uint16_t>() + static_cast<size_t>(previous_seq) * hc_dim_;
+    }
 
     auto run_lin_n = [&](const blocks::MatrixDesc& w, const uint16_t* in, int ldin, void* out, DType out_t, int ldout,
                          int n_tok) -> Status {
@@ -1779,15 +2262,15 @@ class Qwen4MoeForward final : public lm::ForwardModel {
       return blocks::linear(s, la);
     };
 
-    // 1. Embed paired next token IDs -> pre_fc_norm_embed -> fc_embedding into sub_out_[0..T).
+    // 1. Keep x_ intact for deferred prompt scoring. Reuse sub_out_ once normalization has read it.
     blocks::EmbedArgs e;
     e.table = m_.embedding; e.table_rows = m_.embed_rows; e.width = m_.width;
     e.table_q8_0 = m_.embedding_q8_0; e.step = a.step; e.seqs = a.seqs;
-    e.x = x_.data(); e.x_type = DType::kBF16; e.ldx = ld_;
+    e.x = sub_out_.data(); e.x_type = DType::kBF16; e.ldx = ld_;
     TS_RETURN_IF_ERROR(blocks::embed(s, e).with_context("qwen4 mtp_sync_kv embed"));
 
     blocks::NormArgs ne;
-    ne.x = x_.data(); ne.x_type = DType::kBF16; ne.ldx = ld_;
+    ne.x = sub_out_.data(); ne.x_type = DType::kBF16; ne.ldx = ld_;
     ne.gain = m_.mtp.pre_fc_norm_embed; ne.width = m_.width;
     ne.eps = static_cast<float>(m_.rms_eps); ne.gain_bias = 1.0f;
     ne.step = a.step; ne.seqs = a.seqs;
@@ -1795,8 +2278,8 @@ class Qwen4MoeForward final : public lm::ForwardModel {
     TS_RETURN_IF_ERROR(blocks::rmsnorm(s, ne).with_context("qwen4 mtp_sync_kv pre_fc_norm_embed"));
     TS_RETURN_IF_ERROR(run_lin_n(m_.mtp.fc_embedding, h_.as<uint16_t>(), ld_, sub_out_.data(), DType::kBF16, ld_, T));
 
-    // 2. Fuse target hidden states hyper_[0..T) -> pre_fc_norm_hidden -> fc_hidden + broadcast(sub_out_) into hc_up_.
-    TS_RETURN_IF_ERROR(blocks::qwen4_grouped_rmsnorm(s, hyper_.as<uint16_t>(), m_.mtp.pre_fc_norm_hidden,
+    // 2. Fuse target hidden states -> pre_fc_norm_hidden -> fc_hidden + broadcast(sub_out_) into hc_up_.
+    TS_RETURN_IF_ERROR(blocks::qwen4_grouped_rmsnorm(s, hidden, m_.mtp.pre_fc_norm_hidden,
                                                      hc_norm_.as<uint16_t>(), T, m_.hc_count, m_.width,
                                                      static_cast<float>(m_.rms_eps), 1.0f));
     TS_RETURN_IF_ERROR(run_lin_n(m_.mtp.fc_hidden, hc_norm_.as<uint16_t>(), m_.width, hc_up_.data(), DType::kBF16,
@@ -1804,7 +2287,7 @@ class Qwen4MoeForward final : public lm::ForwardModel {
     TS_RETURN_IF_ERROR(blocks::qwen4_hc_add_broadcast(s, hc_up_.as<uint16_t>(), sub_out_.as<uint16_t>(), ld_, T,
                                                       m_.hc_count, m_.width));
 
-    // 3. MTP attn_hc mix -> QKV -> attention_->run (populates KV cache for ly.sub_index; skips MoE and lm_head).
+    // 3. MTP attention mixer and KV projection for future drafts.
     const Qwen4Layer& ly = m_.mtp.layer;
     const HcWeights& hc = ly.attn_hc;
     TS_RETURN_IF_ERROR(blocks::qwen4_grouped_rmsnorm(s, hc_up_.as<uint16_t>(), hc.hc_norm, hc_norm_.as<uint16_t>(), T,
@@ -1831,19 +2314,17 @@ class Qwen4MoeForward final : public lm::ForwardModel {
 
     uint16_t* qkv = qkv_.as<uint16_t>();
     const int q_out = ly.q.n;
-    if (ly.qkv.data) {
-      TS_RETURN_IF_ERROR(run_lin_n(ly.qkv, h_.as<uint16_t>(), ld_, qkv, DType::kBF16, ld_qkv_, T));
-    } else {
-      TS_RETURN_IF_ERROR(run_lin_n(ly.q, h_.as<uint16_t>(), ld_, qkv, DType::kBF16, ld_qkv_, T));
-      TS_RETURN_IF_ERROR(run_lin_n(ly.k, h_.as<uint16_t>(), ld_, qkv + q_out, DType::kBF16, ld_qkv_, T));
-      TS_RETURN_IF_ERROR(run_lin_n(ly.v, h_.as<uint16_t>(), ld_, qkv + q_out + ly.k.n, DType::kBF16, ld_qkv_, T));
-    }
+    // The individual descriptors alias the stacked weights. Leave the query and gate columns untouched.
+    TS_RETURN_IF_ERROR(run_lin_n(ly.k, h_.as<uint16_t>(), ld_, qkv + q_out, DType::kBF16, ld_qkv_, T));
+    TS_RETURN_IF_ERROR(run_lin_n(ly.v, h_.as<uint16_t>(), ld_, qkv + q_out + ly.k.n, DType::kBF16, ld_qkv_, T));
 
     lm::AttentionArgs at;
     at.step = a.step; at.seqs = a.seqs; at.kv = a.kv; at.kv_layer = ly.sub_index;
     at.q_gain = ly.q_norm; at.k_gain = ly.k_norm;
     at.qkv = qkv; at.qkv_ld = ld_qkv_; at.k_off = q_out; at.v_off = q_out + ly.k.n;
     at.out = att_.as<uint16_t>(); at.out_ld = ld_att_;
+    // Only future drafts consume this KV. No downstream layer reads att_ during cache sync.
+    at.kv_write_only = true;
     return attention_->run(s, at).with_context("qwen4 mtp_sync_kv attn");
   }
 
@@ -2061,6 +2542,14 @@ class Qwen4MoeForward final : public lm::ForwardModel {
   std::unique_ptr<lm::Attention> attention_;
   std::unique_ptr<blocks::QwenVisionEncoder> vision_;
   backend::Device* dev_ = nullptr;
+#if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)
+  int fuse_gdn_proj_ = 0;  // Bit 0 for one token, bit 1 for three tokens.
+  bool packed_hc_ = false;
+  bool packed_hc_t3_ = false;
+#endif
+  bool fuse_router_down_ = false;
+  bool fuse_shared_gate_router_ = false;
+  bool fuse_shared_gate_router_t3_ = false;
   lm::Limits limits_;
   int ld_ = 0, hc_dim_ = 0, ld_hc_ = 0, ld_lowrank_ = 0, ld_inj_ = 0;
   int ld_qkv_ = 0, ld_qsa_qk_ = 0, ld_att_ = 0, ld_gdn_qkv_ = 0, ld_gdn_v_ = 0, ld_gdn_ab_ = 0;
@@ -2069,11 +2558,16 @@ class Qwen4MoeForward final : public lm::ForwardModel {
   backend::Buffer qkv_, att_, gdn_qkv_, gdn_z_, gdn_a_, gdn_b_;
   backend::Buffer qsa_qk_, qsa_k_cache_, qsa_k_ring_, qsa_tile_scratch_;
   bool qsa_enabled_ = false;
+  bool qsa_continuous_ = false;
   bool is_hip_ = false;
   int qsa_max_blocks_ = 0;
   int qsa_tile_scratch_ints_ = 0;
   size_t qsa_layer_k_elems_ = 0, qsa_layer_ring_elems_ = 0;
   std::vector<int> qsa_valid_pos_;
+#if defined(TWOSTROKE_HAVE_HIP)
+  backend::Buffer head_planes_;
+  bool prefetch_attn_ = false;
+#endif
   backend::Buffer router_logits_, topk_ids_, topk_weights_, moe_act_, shared_mlp_, shared_out_, shared_gate_, head_h_;
   backend::Buffer moe_expert_offsets_, moe_expert_tks_, moe_down_accum_;
   blocks::MoeScratch moe_scratch_;
@@ -2132,7 +2626,8 @@ Result<Description> describe_qwen4_moe(const weights::HfModel& m, const CreateOp
           : up256(static_cast<size_t>((q4.ple_conv_kernel_size - 1) * q4.ngram_size) *
                   static_cast<size_t>(q4.hc_count * c.hidden_size) * 2);
 
-  const int total_kv_layers = n_kv + (h.has_mtp ? 1 : 0);
+  // Keep the KV layout in sync with the optional drafter loaded below.
+  const int total_kv_layers = n_kv + (options.spec_enabled && h.has_mtp ? 1 : 0);
   TS_ASSIGN_OR_RETURN(s.state.kv, lm::kv_layout(options.kv_type, total_kv_layers, s.kv_heads, s.head_dim));
   s.state.fixed.bytes_per_seq = static_cast<size_t>(n_gdn) * gs.layer_state_bytes() + ple_state_bytes;
 
@@ -2388,7 +2883,7 @@ Family qwen4_moe_family(Qwen3BlockOptions o) {
     }
 
     // Optional native MTP drafter (mtp.layers.0 + pre_fc norms + fc_embedding/fc_hidden + hyper_connection_mixer).
-    if (hyb.has_mtp) {
+    if (options.spec_enabled && hyb.has_mtp) {
       const StTensor* pfe = tl.find("mtp.pre_fc_norm_embedding.weight");
       const StTensor* pfh = tl.find("mtp.pre_fc_norm_hidden.weight");
       if (!pfe || !pfh) return not_found("qwen4: missing mtp.pre_fc_norm_{embedding,hidden}.weight");
@@ -2475,6 +2970,18 @@ Family qwen4_moe_family(Qwen3BlockOptions o) {
           md.ngram_table->advise_host(effective_offload);
         }
       }
+#if defined(TWOSTROKE_HAVE_HIP)
+      // Preserve the raw head for prefill and verification. Reserve room for KV and capture.
+      if (device.info().arch == "gfx1151" && !o.all_logits && md.head_rows == 248080 && md.width == 2048 &&
+          md.head.format == blocks::MatrixFormat::kFP8 && md.head.scales && !tl.find("lm_head.weight_packed")) {
+        size_t free_bytes = 0, total_bytes = 0;
+        const auto* w = tl.find("lm_head.weight");
+        if (w && device.memory_usage(&free_bytes, &total_bytes).is_ok() && free_bytes >= (size_t{9} << 30)) {
+          TS_RETURN_IF_ERROR(pack_head7(device, *stream, *w, md.packed_head));
+          TS_LOG_INFO("qwen4: lossless FP8 head ready for gfx1151");
+        }
+      }
+#endif
     }
     const uint8_t* base = image.as<uint8_t>();
 

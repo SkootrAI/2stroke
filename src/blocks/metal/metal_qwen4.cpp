@@ -13,7 +13,6 @@ constexpr const char* kLib = "qwen4_ops";
 
 constexpr const char* kQwen4Msl = R"msl(
 #include <metal_stdlib>
-#include <metal_simdgroup_matrix>
 using namespace metal;
 
 inline float bf16_to_f32(uint16_t u) { return as_type<float>(uint32_t(u) << 16); }
@@ -26,11 +25,6 @@ inline uint16_t f32_to_bf16(float f) {
 inline float sigmoid_f(float x) { return 1.0f / (1.0f + exp(-x)); }
 inline float silu_f(float x) { return x / (1.0f + exp(-x)); }
 
-constant float kE2M1[16] = {
-  0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
-  -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
-};
-inline float e2m1_f(uint32_t code) { return kE2M1[code & 15u]; }
 inline float e4m3_raw_f(uint8_t b) {
   uint16_t h = uint16_t(((uint32_t(b) & 0x7fu) << 7) | ((uint32_t(b) & 0x80u) << 8));
   return float(as_type<half>(h));
@@ -44,9 +38,6 @@ inline half4 e4m3x4_to_h4_raw(uint32_t w) {
 }
 inline uint32_t pack_bf16x2(float a, float b) {
   return uint32_t(f32_to_bf16(a)) | (uint32_t(f32_to_bf16(b)) << 16);
-}
-inline half4 bf16x4_to_h4(uint2 v) {
-  return half4(as_type<float4>(uint4(v.x << 16, v.x & 0xffff0000u, v.y << 16, v.y & 0xffff0000u)));
 }
 
 struct HcExpandP { int32_t ldx, tokens, hc_count, width; };
@@ -517,6 +508,53 @@ inline float hc_fp8_seg_scale_m(constant HcSiluUpMixFp8P& p, int row) {
   }
   return 1.0f;
 }
+// Qwen4 single-token mix. Each 16-lane group covers all 256 inputs in one pass.
+kernel void hc_silu_up_mix_fp8_fixed_k(device const uint16_t* h_norm [[buffer(0)]],
+                                       device const uint16_t* hc_down [[buffer(1)]],
+                                       device const uint8_t* up_w [[buffer(2)]],
+                                       device const float* row_scale [[buffer(3)]],
+                                       device uint16_t* out [[buffer(4)]],
+                                       constant HcSiluUpMixFp8P& p [[buffer(5)]],
+                                       uint bid [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]]) {
+  (void)p;
+  const float inv_c = 0.25f;
+  const int slane = int(tid & 15u);
+  const int d = int(bid) * 8 + int(tid >> 4);
+
+  threadgroup half s_act[256];
+  #pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const int k = int(tid) + 128 * i;
+    const float v = bf16_to_f32(hc_down[k]) * inv_c;
+    s_act[k] = half(bf16_to_f32(f32_to_bf16(silu_f(v))));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup const half4* xb = reinterpret_cast<threadgroup const half4*>(s_act) + slane * 4;
+
+  float acc = 0.0f;
+  #pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    const int row = c * 2048 + d;
+    const uint4 q = reinterpret_cast<device const uint4*>(up_w)[row * 16 + slane];
+    const half4 pr = fma(e4m3x4_to_h4_raw(q.x), xb[0],
+                     fma(e4m3x4_to_h4_raw(q.y), xb[1],
+                     fma(e4m3x4_to_h4_raw(q.z), xb[2],
+                         e4m3x4_to_h4_raw(q.w) * xb[3])));
+    float dot = float(pr.x) + float(pr.y) + float(pr.z) + float(pr.w);
+    dot += simd_shuffle_xor(dot, ushort(8));
+    dot += simd_shuffle_xor(dot, ushort(4));
+    dot += simd_shuffle_xor(dot, ushort(2));
+    dot += simd_shuffle_xor(dot, ushort(1));
+    if (slane == 0) {
+      const float sc = 256.0f * row_scale[row];
+      const float up_c = bf16_to_f32(f32_to_bf16(dot * sc));
+      acc = fma(sigmoid_f(up_c), bf16_to_f32(h_norm[row]), acc);
+    }
+  }
+  if (slane == 0) out[d] = f32_to_bf16(acc * inv_c);
+}
+
 // Fast T==1 specialization: 1 KB TG memory, zero register arrays/spills.
 kernel void hc_silu_up_mix_fp8_t1_k(device const uint16_t* h_norm [[buffer(0)]],
                                     device const uint16_t* hc_down [[buffer(1)]],
@@ -583,6 +621,73 @@ kernel void hc_silu_up_mix_fp8_t1_k(device const uint16_t* h_norm [[buffer(0)]],
     }
   }
   if (slane == 0) out[d] = f32_to_bf16(acc * inv_c);
+}
+
+// Three-token verification shares one FP8 weight vector across all three activations.
+kernel void hc_silu_up_mix_fp8_t3_k(device const uint16_t* h_norm [[buffer(0)]],
+                                    device const uint16_t* hc_down [[buffer(1)]],
+                                    device const uint8_t* up_w [[buffer(2)]],
+                                    device const float* row_scale [[buffer(3)]],
+                                    device uint16_t* out [[buffer(4)]],
+                                    constant HcSiluUpMixFp8P& p [[buffer(5)]],
+                                    uint bid [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup half s_act[3][256];
+  const float inv_c = 1.0f / float(4);
+  const int T = 3;
+  for (int b = 0; b < T; ++b) {
+    device const uint16_t* dp = hc_down + size_t(b) * p.ld_down;
+    for (int k = int(tid); k < 256; k += 256) {
+      const float v = bf16_to_f32(dp[k]) * inv_c;
+      const float act = bf16_to_f32(f32_to_bf16(silu_f(v)));
+      s_act[b][k] = half(act);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int sub = int(tid >> 4);
+  const int slane = int(tid & 15u);
+  const int d = int(bid) * 16 + sub;
+
+  float acc[3];
+  for (int b = 0; b < T; ++b) acc[b] = 0.0f;
+
+  #pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    const int row = c * 2048 + d;
+    const float sc = 256.0f * row_scale[row];
+    device const uint4* wr4 = reinterpret_cast<device const uint4*>(up_w + size_t(row) * size_t(256));
+    float dot[3];
+    for (int b = 0; b < T; ++b) dot[b] = 0.0f;
+    {
+      const int k16 = slane;
+      const uint4 q = wr4[k16];
+      const half4 d0 = e4m3x4_to_h4_raw(q.x);
+      const half4 d1 = e4m3x4_to_h4_raw(q.y);
+      const half4 d2 = e4m3x4_to_h4_raw(q.z);
+      const half4 d3 = e4m3x4_to_h4_raw(q.w);
+      for (int b = 0; b < T; ++b) {
+        threadgroup const half4* xb = reinterpret_cast<threadgroup const half4*>(s_act[b]) + k16 * 4;
+        const half4 pr = fma(d0, xb[0], fma(d1, xb[1], fma(d2, xb[2], d3 * xb[3])));
+        dot[b] += float(pr.x) + float(pr.y) + float(pr.z) + float(pr.w);
+      }
+    }
+    for (int b = 0; b < T; ++b) {
+      float v = dot[b];
+      v += simd_shuffle_xor(v, uint16_t(8));
+      v += simd_shuffle_xor(v, uint16_t(4));
+      v += simd_shuffle_xor(v, uint16_t(2));
+      v += simd_shuffle_xor(v, uint16_t(1));
+      if (slane == 0) {
+        const float up_c = bf16_to_f32(f32_to_bf16(v * sc));
+        const float hn = bf16_to_f32(h_norm[(size_t(b) * 4 + c) * 2048 + d]);
+        acc[b] = fma(sigmoid_f(up_c), hn, acc[b]);
+      }
+    }
+  }
+  if (slane == 0) {
+    for (int b = 0; b < T; ++b) out[size_t(b) * p.ld_out + d] = f32_to_bf16(acc[b] * inv_c);
+  }
 }
 
 // Fused HC silu_scale + FP8 (E4M3FN) up_proj + hc_mix_streams: 3 launches -> 1 launch.
@@ -946,6 +1051,8 @@ Status qwen4_hc_silu_up_mix_fp8(backend::Stream& s, const uint16_t* h_norm, cons
   if (up_w.format != MatrixFormat::kFP8)
     return invalid_argument("qwen4_hc_silu_up_mix_fp8: expected FP8 matrix");
   if (hc_lowrank > 512) return unimplemented("qwen4_hc_silu_up_mix_fp8: hc_lowrank %d > 512", hc_lowrank);
+  const bool fixed_shape = hc_count == 4 && width == 2048 && hc_lowrank == 256 &&
+                           up_w.n == 8192 && up_w.k == 256 && up_w.scales;
   struct HcFp8P {
     int32_t ld_down, ld_out, tokens, hc_count, width, hc_lowrank;
     int32_t has_row_scale, seg_num;
@@ -980,8 +1087,12 @@ Status qwen4_hc_silu_up_mix_fp8(backend::Stream& s, const uint16_t* h_norm, cons
     mtl::BytesArg bytes[1] = {{5, &p, sizeof(p)}};
     mtl::Dispatch d;
     d.library_name = kLib; d.msl_source = kQwen4Msl;
-    d.kernel_name = (nb == 1) ? "hc_silu_up_mix_fp8_t1_k" : "hc_silu_up_mix_fp8_k";
-    d.grid[0] = backend::div_up<uint32_t>(width, 8); d.tg[0] = 128;
+    const bool use_t3 = fixed_shape && tokens == 3;
+    if (fixed_shape && tokens == 1) d.kernel_name = "hc_silu_up_mix_fp8_fixed_k";
+    else if (use_t3) d.kernel_name = "hc_silu_up_mix_fp8_t3_k";
+    else d.kernel_name = nb == 1 ? "hc_silu_up_mix_fp8_t1_k" : "hc_silu_up_mix_fp8_k";
+    d.grid[0] = backend::div_up<uint32_t>(width, use_t3 ? 16 : 8);
+    d.tg[0] = use_t3 ? 256 : 128;
     d.bufs = bufs; d.num_bufs = 5; d.bytes = bytes; d.num_bytes = 1;
     TS_RETURN_IF_ERROR(mtl::dispatch(s, d));
   }

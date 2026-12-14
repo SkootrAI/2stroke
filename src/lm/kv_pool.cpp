@@ -121,6 +121,23 @@ Status KvPool::reserve(backend::Device& device, int seq, int cap) {
   return s;
 }
 
+Status KvPool::clear_layer(backend::Device& device, backend::Stream& stream, int seq, int layer) {
+  if (seq < 0 || seq >= opt_.max_seqs || layer < 0 || layer >= layout_.layers)
+    return invalid_argument("KV pool: slot %d, layer %d", seq, layer);
+  const auto& held = held_[static_cast<size_t>(seq)];
+  const size_t count = held.size() / static_cast<size_t>(layout_.layers);
+  if (!count) return invalid_argument("KV pool: slot %d has no reservation", seq);
+  const size_t end = (layer + 1) * count;
+  for (size_t i = end - count; i < end;) {
+    size_t j = i + 1;
+    while (j < end && held[j] == held[j - 1] + 1) ++j;
+    TS_RETURN_IF_ERROR(device.fill_bytes_async(pool_, static_cast<size_t>(held[i]) * layout_.block_bytes, 0,
+                                               (j - i) * layout_.block_bytes, stream));
+    i = j;
+  }
+  return Status::ok();
+}
+
 void KvPool::release(int seq) {
   std::vector<int32_t>& held = held_[static_cast<size_t>(seq)];
   free_.insert(free_.end(), held.rbegin(), held.rend());

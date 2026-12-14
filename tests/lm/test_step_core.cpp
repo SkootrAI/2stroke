@@ -56,6 +56,234 @@ TEST(core_graph_equals_eager) {
   CHECK(out[1] == out[3]);
 }
 
+TEST(core_mtp_plain_decode_before_speculation) {
+  for (bool graphs : {false, true}) {
+    FakeModelConfig c;
+    c.mtp = c.sync_mtp_on_decode = true;
+    CoreOptions o = core_options();
+    o.graphs = graphs;
+    Rig r(c, o);
+    Seq other(r, 32, ids(1)), a(r, 32, ids(1, 1));
+    // A batched step leaves the single-row optimization idle.
+    decode(r, {&other, &a});
+    CHECK(r.probe->mtp_decode_ids.empty());
+    Hist consumed;
+    for (int i = 0; i < 3; ++i) {
+      consumed.push_back(a.last);
+      decode(r, {&a});
+    }
+    CHECK(r.probe->mtp_decode_ids == consumed);
+    Hist out;
+    uint32_t error = 0;
+    REQUIRE_OK(r.core->speculate(a.id, 2, {}, &out, &error));
+    REQUIRE_OK(r.core->stream().synchronize());
+    CHECK(r.probe->mtp_positions == Hist({2, 3, 4, 5}));  // three plain inputs, then draft zero
+    CHECK_EQ(error, 0u);
+    CHECK(r.clean());
+  }
+}
+
+TEST(core_mtp_offset_one_prefill_boundaries) {
+  for (bool graphs : {false, true}) {
+    FakeModelConfig c;
+    c.mtp = true;
+    c.fixed_bytes = 16;
+    c.prefill_chunk = 3;
+    c.mtp_prompt = ids(12);
+    CoreOptions o = core_options();
+    o.graphs = graphs;
+    Rig r(c, o);
+    auto reserved = r.core->add_sequence(32);
+    REQUIRE_OK(reserved.status());
+    auto seq = r.core->add_sequence(32);
+    REQUIRE_OK(seq.status());
+    REQUIRE(*seq == 1);
+    const auto* prompt = c.mtp_prompt.data();
+    StepTokens t;
+    // The first call ends on a state-only chunk. The last two extend sampled prefixes.
+    REQUIRE_OK(r.core->prefill(*seq, prompt, 6, false, nullptr));
+    REQUIRE_OK(r.core->prefill(*seq, prompt + 6, 1, false, &t));
+    REQUIRE_OK(r.core->prefill(*seq, prompt + 7, 4, false, &t));
+    REQUIRE_OK(r.core->prefill(*seq, prompt + 11, 1, false, &t));
+    Hist out;
+    uint32_t error = 0;
+    REQUIRE_OK(r.core->speculate(*seq, 2, {}, &out, &error));
+    REQUIRE_OK(r.core->stream().synchronize());
+    CHECK_EQ(error, 0u);
+    CHECK(out == Hist(3, 201));
+    CHECK(r.probe->mtp_decode_ids == Hist({prompt[3], prompt[6], prompt[7], prompt[10], prompt[11]}));
+    CHECK(r.probe->mtp_positions == Hist({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}));
+    CHECK_EQ(r.probe->committed_tokens, 15);
+    CHECK(r.clean());
+  }
+}
+
+TEST(core_mtp_offset_one_extension_after_scoring) {
+  FakeModelConfig c;
+  c.mtp = true;
+  c.mtp_prompt = ids(4);
+  Rig r(c);
+  Seq a(r, 32, ids(2));
+  REQUIRE_OK(r.core->score_decode({a.id}, {c.mtp_prompt[2]}, [](auto&, auto, int, const auto&) {
+    return Status::ok();
+  }));
+  a.hist.push_back(c.mtp_prompt[2]);
+  a.prefill({c.mtp_prompt[3]});
+  CHECK(r.probe->mtp_decode_ids == Hist({c.mtp_prompt[3]}));
+  CHECK_EQ(r.probe->committed_tokens, 4);
+  CHECK(r.clean());
+}
+
+TEST(core_mtp_offset_one_clears_reused_position_zero) {
+  FakeModelConfig c;
+  c.mtp = c.sync_mtp_on_decode = true;
+  Rig r(c);
+  const auto& kv = r.core->kv().view();
+  REQUIRE(kv.layers == 3);
+  const int block = kv.block_tokens;
+  const int available = r.core->kv().blocks_free();
+  r.dev->fail(Op::kFillAsync, 2);
+  CHECK(!r.core->add_sequence(block).is_ok());
+  CHECK_EQ(r.core->kv().blocks_free(), available);
+  // Shrinking from three to two blocks per layer remaps the fifth block from
+  // a populated target layer to the offset-one draft layer's unwritten slot.
+  Seq live(r, block, ids(1));
+  Seq old(r, 3 * block, Hist(3 * block, 201));
+  REQUIRE_OK(r.core->stream().synchronize());
+  const auto preserved = r.kv_bytes(live.id);
+  auto* used = kv_block(kv, old.id, 1, block);
+  auto* tail = kv_block(kv, old.id, 1, 2 * block);
+  REQUIRE(used && tail && kv_get(kv, used, 0) != 0 && kv_get(kv, tail, block - 1) != 0);
+  REQUIRE_OK(r.core->remove_sequence(old.id));
+  auto fresh = r.core->add_sequence(2 * block);
+  REQUIRE_OK(fresh.status());
+  REQUIRE_OK(r.core->stream().synchronize());
+  REQUIRE(kv_block(kv, *fresh, 2, 0) == used);
+  REQUIRE(kv_block(kv, *fresh, 2, block) == tail);
+  for (const auto* b : {used, tail})
+    CHECK(std::all_of(b, b + kv.block_bytes, [](uint8_t v) { return v == 0; }));
+  CHECK(r.kv_bytes(live.id) == preserved);
+  CHECK(r.clean());
+}
+
+TEST(core_mtp_lookup_then_draft) {
+  for (bool graphs : {false, true}) {
+    auto run = [&](Hist prompt, Hist accepted) {
+      FakeModelConfig c;
+      c.mtp = true;
+      c.mtp_prompt = prompt;
+      c.token_base = 202;  // Prompt samples 202. Slot 1 verifies and drafts 201.
+      c.token_mod = 1;
+      CoreOptions o = core_options();
+      o.graphs = graphs;
+      o.spec_prompt_lookup = true;
+      Rig r(c, o);
+      auto reserved = r.core->add_sequence(32);
+      REQUIRE_OK(reserved.status());
+      Seq a(r, 64, prompt);
+      REQUIRE(a.id == 1);
+      auto round = [&](int count) {
+        Hist out;
+        uint32_t error = 0;
+        REQUIRE_OK(r.core->speculate(a.id, 2, {}, &out, &error));
+        CHECK_EQ(error, 0u);
+        CHECK(out == Hist(count, 201));
+      };
+      for (int n : accepted) round(n + 1);
+      round(3);  // Miss: ordinary draft zero writes the next position.
+      REQUIRE_OK(r.core->stream().synchronize());
+      Hist anchors(accepted.size(), 201);
+      anchors.front() = 202;
+      CHECK(r.probe->mtp_decode_ids == anchors);
+      Hist positions;
+      for (int pos = 1; pos < r.core->npast(a.id); ++pos) positions.push_back(pos);
+      CHECK(r.probe->mtp_positions == positions);
+      CHECK(r.clean());
+    };
+    // A four-token suffix matches the earlier 202. The 99 forces a rejection.
+    run({11, 12, 13, 202, 99, 11, 12, 13}, {0});
+    run({11, 12, 13, 202, 201, 99, 11, 12, 13}, {1});
+    run({11, 12, 13, 202, 99, 12, 13, 202, 201, 99, 11, 12, 13}, {0, 0});
+  }
+}
+
+TEST(core_spec_metadata_tracks_active_shape) {
+  for (bool graphs : {false, true}) for (bool host : {false, true}) {
+    FakeModelConfig c;
+    c.prefill_chunk = 8192;
+    c.mtp = true;
+    c.host_verify = host;
+    CoreOptions o = core_options();
+    o.graphs = graphs;
+    Rig r(c, o);
+    Seq a(r, 256, ids(7)), b(r, 256, ids(11));
+    CHECK_EQ(r.core->metadata_bytes(), 4u * (4 * 6 + 3 * (7 + 6 + 11 + 10)));
+    auto round = [&](const std::vector<int>& seqs, int k) {
+      std::vector<Hist> ids_out;
+      std::vector<uint32_t> errors;
+      const auto before = r.core->metadata_bytes();
+      const auto copies = r.dev->count(Op::kCopyToHostAsync);
+      REQUIRE_OK(r.core->speculate_batch(seqs, k, {}, &ids_out, &errors));
+      // Draft ids, target ids and errors. Host verification already read the drafts before prepare_step.
+      CHECK_EQ(r.dev->count(Op::kCopyToHostAsync) - copies, 3u);
+      for (size_t i = 0; i < seqs.size(); ++i) {
+        CHECK_EQ(errors[i], 0u);
+        CHECK(ids_out[i] == Hist(k + 1, 200 + seqs[i]));
+      }
+      const size_t B = seqs.size(), T = B * (k + 1);
+      const size_t draft = k * (8 * B + 1), verify = 5 * B + 1 + 2 * T, head = 2 * T;
+      // Batched sync retains the gap after each row to match target hidden states.
+      const size_t sync = 5 * B + 1 + (B == 1 ? 3 * (T - 1) : 3 * T - 1);
+      CHECK_EQ(r.core->metadata_bytes() - before, 4 * (draft + verify + head + sync));
+    };
+    round({a.id}, 2);
+    round({a.id, b.id}, 5);
+    round({b.id}, 2);
+    round({b.id, a.id}, 5);
+    CHECK_OK(r.core->stream().synchronize());
+    CHECK(r.clean());
+  }
+}
+
+// The next speculate can rebind pf_ immediately, even after a different sequence's failed launch.
+TEST(core_spec_reuses_pinned_rows_after_restart_and_errors) {
+  enum class Case { restart, history_error, prefill_error, spec_error, batch_error };
+  for (Case test : {Case::restart, Case::history_error, Case::prefill_error, Case::spec_error, Case::batch_error}) {
+    FakeModelConfig c;
+    c.mtp = true;
+    CoreOptions o = core_options();
+    o.graphs = false;
+    Rig r(c, o);
+    Seq a(r, 100, ids(12)), b(r, 100, ids(3)), live(r, 100, ids(1));
+    Hist out;
+    uint32_t error = 0;
+    if (test == Case::restart || test == Case::history_error) {
+      lm::SampleParams params;
+      params.repetition_penalty = 1.2f;
+      if (test == Case::history_error) r.dev->fail(Op::kKernel, 2);  // add_prompt after reset and upload
+      CHECK_EQ(r.core->start_request(a.id, params).is_ok(), test == Case::restart);
+    } else {
+      r.dev->fail(Op::kKernel);
+      if (test == Case::prefill_error) {
+        CHECK(!r.core->prefill(a.id, a.hist.data(), 3, false, nullptr).is_ok());
+      } else if (test == Case::spec_error) {
+        CHECK(!r.core->speculate(a.id, 2, {}, &out, &error).is_ok());
+      } else {
+        std::vector<Hist> rows;
+        std::vector<uint32_t> errors;
+        CHECK(!r.core->speculate_batch({a.id, b.id}, 2, {}, &rows, &errors).is_ok());
+      }
+    }
+    CHECK(r.core->stream().idle());
+    const auto syncs = r.dev->count(Op::kSynchronize);
+    REQUIRE_OK(r.core->speculate(live.id, 5, {}, &out, &error));
+    CHECK_EQ(r.dev->count(Op::kSynchronize) - syncs, 1u);
+    CHECK(out == Hist(6, 200 + live.id));
+    CHECK_OK(r.core->stream().synchronize());
+    CHECK(r.clean());
+  }
+}
+
 TEST(core_prefill_chunks_equal_one_shot) {
   FakeModelConfig c;
   c.prefill_chunk = 1024;
@@ -84,13 +312,31 @@ TEST(core_prefill_slices) {
   const uint64_t reads = r.dev->count(Op::kCopyToHostAsync);
   CHECK_OK(r.core->prefill(*s, p.data(), 100, false, nullptr));
   CHECK_OK(r.core->prefill(*s, p.data() + 100, 133, false, nullptr));
+  CHECK_EQ(r.probe->state_only.load(), r.probe->forwards.load());
   CHECK_EQ(r.probe->heads - heads, 0);
   CHECK_EQ(r.dev->count(Op::kCopyToHostAsync), reads);
   StepTokens t;
   CHECK(!r.core->decode({*s}, {}, &t).is_ok());  // nothing sampled yet
   CHECK_OK(r.core->prefill(*s, p.data() + 233, 67, false, &t));
+  CHECK_EQ(r.probe->state_only.load(), r.probe->forwards.load() - 1);
   CHECK_EQ(r.probe->heads - heads, 1);
   CHECK_EQ(t.ids[0], fake_token(p, r.cfg));
+  CHECK(r.clean());
+}
+
+TEST(core_scoring_needs_deferred_head) {
+  Rig r;
+  auto s = r.core->add_sequence(500);
+  REQUIRE_OK(s.status());
+  const Hist p = ids(300);
+  int rows = 0;
+  CHECK_OK(r.core->score_prompt(*s, p.data(), 300, {0, 299},
+      [&](backend::Stream&, const float*, int, const std::vector<int>& positions) {
+        rows += static_cast<int>(positions.size());
+        return Status::ok();
+      }));
+  CHECK_EQ(rows, 2);
+  CHECK_EQ(r.probe->state_only.load(), 0);
   CHECK(r.clean());
 }
 
@@ -921,8 +1167,8 @@ TEST(core_destroyed_with_work_in_flight) {
     const Hist h = ids(10);
     CHECK_OK(core->prefill(s, h.data(), 10, false, &t));
     CHECK_OK(core->decode({s}, {}, &t));
-    d->fail(Op::kCopyToHostAsync);
-    CHECK(!core->decode({s}, {}, &t).is_ok());  // the graph was launched and nobody waited
+    CHECK_OK(core->start_request(s, {}));  // sampler reset is queued without a history upload
+    CHECK(!core->stream().idle());
   }
   CHECK_EQ(d->violations(), 0u);
   CHECK_EQ(d->live_buffers(), 0u);

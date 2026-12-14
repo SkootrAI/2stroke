@@ -60,6 +60,9 @@ struct Params {
   bool v_norm;
 #if defined(TS_ATTN_KV)
   const float* pair_scales;
+#if defined(TS_ATTN_PREFETCH)
+  const ts_u32x4* weights;
+#endif
 #endif
 };
 
@@ -128,8 +131,25 @@ struct Shape {
 #endif
 };
 
-template <class S, class Codec>
+template <class S, class Codec, bool Prefetch = false>
 TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) decode_kernel(Params p) {
+#if defined(TS_ATTN_PREFETCH)
+  if constexpr (Prefetch) {
+    // The first 16 groups run attention. Each extra group reads four FP8 rows into cache.
+    if (blockIdx.y >= 16) {
+      static_assert(kThreads == 512 && kOutputPrefetchRows == 256);
+      const auto* src = p.weights + (blockIdx.y - 16) * 1024 + threadIdx.x;
+      const ts_u32x4 a = src[0], b = src[512];
+#if defined(__HIP_DEVICE_COMPILE__)
+      __asm__ volatile("" : : "v"(a), "v"(b) : "memory");
+#else
+      (void)a;
+      (void)b;
+#endif
+      return;
+    }
+  }
+#endif
   constexpr int kMaxR = S::kMaxR, kMaxD = S::kMaxD;
   constexpr int kMaxRD = kMaxR * kMaxD;
   constexpr int kMergeLds = kWaves * kMaxRD < kMergeFloats ? kWaves * kMaxRD : kMergeFloats;
@@ -1106,6 +1126,17 @@ Status attn_decode_kv(backend::Stream& stream, const AttnShape& shape, const Att
                       const AttnKvArgs& kv) {
   Params p = make_params(shape, options, args);
   p.pair_scales = kv.pair_scales;
+#if defined(TS_ATTN_PREFETCH)
+  if (kv.prefetch && kv.prefetch->weights && !(reinterpret_cast<uintptr_t>(kv.prefetch->weights) & 15u) &&
+      p.nsplit == 1 && p.rows == 1 && p.D == 256 && p.R == 8 && p.G == 2 &&
+      !p.q_codes && p.out && p.out_ld >= 4096 && p.block_bytes >= KvTurbo4::block_bytes(2, 256)) {
+    p.weights = static_cast<const ts_u32x4*>(kv.prefetch->weights);
+    const dim3 grid(1, 16 + kOutputPrefetchRows / 4);
+    TS_RETURN_IF_ERROR(TS_LAUNCH((decode_kernel<Shape<0, 256, 1>, TS_ATTN_KV, true>), grid, dim3(kThreads), 0, stream, p));
+    kv.prefetch->launched = true;
+    return Status::ok();
+  }
+#endif
   if (p.D == 512) return launch_d512(stream, p);
   // At low CTA count (short/medium context, small batch), split Q-heads 1-per-CTA for higher SM occupancy,
   // 3x smaller LDS (no wave-pair merge), and zero register spills while KV stays L2-resident.

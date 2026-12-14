@@ -18,6 +18,7 @@
 #include "core/test.h"
 #include "family/family.h"
 #include "family/qwen3_dense.h"
+#include "family/qwen4_moe.h"
 #include "lm/fake_blocks.h"
 #include "lm/lm_engine.h"
 
@@ -237,6 +238,53 @@ MakeBlocks fake_blocks(std::shared_ptr<test_lm::FakeProbe> probe, int* calls) {
 }
 
 }  // namespace
+
+TEST(family_qwen4_fp8_scale_layout) {
+  using weights::StDType;
+  using Layout = Qwen4Fp8Scale;
+  weights::StTensor sc;
+  const uint16_t raw[12] = {0x3f80, 0x3e00, 0x0080, 0x7f7f};
+  sc.data = reinterpret_cast<const uint8_t*>(raw);
+  for (auto dtype : {StDType::kF32, StDType::kBF16}) {
+    sc.dtype = dtype;
+    const size_t elem = dtype == StDType::kF32 ? 4 : 2;
+    sc.shape = {};
+    sc.nbytes = elem;
+    CHECK(qwen4_fp8_scale(sc, 4, 8192) == Layout::kScalar);
+    sc.shape = {1};
+    CHECK(qwen4_fp8_scale(sc, 4, 8192) == Layout::kScalar);
+    // All FP8 projection shapes in the Qwen4 premix, including the vocabulary head.
+    const int shapes[][2] = {{248320, 2048}, {256, 8192}, {8192, 256}, {8192, 2048}, {4096, 2048},
+                             {2048, 4096}, {2048, 512}, {512, 2048}, {2048, 2048}, {4, 8192}};
+    for (const auto& shape : shapes) {
+      const int n = shape[0], k = shape[1];
+      sc.shape = {n};
+      sc.nbytes = n * elem;
+      CHECK(qwen4_fp8_scale(sc, n, k) == Layout::kRow);
+      sc.shape = {n, 1};
+      CHECK(qwen4_fp8_scale(sc, n, k) == Layout::kRow);
+    }
+    sc.shape = {4, 1};
+    sc.nbytes = 4 * elem;
+    CHECK(qwen4_fp8_scale(sc, 5, 8192) == Layout::kInvalid);
+    --sc.nbytes;
+    CHECK(qwen4_fp8_scale(sc, 4, 8192) == Layout::kInvalid);
+  }
+  uint32_t out[4] = {};
+  qwen4_expand_bf16_scales(sc.data, reinterpret_cast<uint8_t*>(out), 4);
+  for (int i = 0; i < 4; ++i) CHECK_EQ(out[i], static_cast<uint32_t>(raw[i]) << 16);
+  sc.shape = {2, 3};
+  sc.nbytes = 24;
+  sc.dtype = StDType::kF32;
+  CHECK(qwen4_fp8_scale(sc, 129, 257) == Layout::kBlock128);
+  sc.dtype = StDType::kBF16;
+  sc.nbytes = 12;
+  CHECK(qwen4_fp8_scale(sc, 129, 257) == Layout::kInvalid);
+  sc.dtype = StDType::kF32;
+  sc.shape = {2, 1};
+  sc.nbytes = 8;
+  CHECK(qwen4_fp8_scale(sc, 129, 128) == Layout::kBlock128);
+}
 
 // The texts are the published files (the 0.6B's are of its pinned revision).
 TEST(family_published_configs) {

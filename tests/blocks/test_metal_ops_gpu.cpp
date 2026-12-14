@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -10,8 +11,12 @@
 #include <vector>
 
 #include "backend/backend.h"
+#include "blocks/attn_kv.h"
 #include "blocks/dspark_ops.h"
+#include "blocks/fp8.h"
+#include "blocks/gdn.h"
 #include "blocks/moe_ops.h"
+#include "blocks/qwen4_ops.h"
 #include "core/test.h"
 #include "kernels/dense/dense.h"
 #include "kernels/dense/dense_format.h"
@@ -84,6 +89,268 @@ inline float silu_f(float x) { return x / (1.0f + std::exp(-x)); }
 inline float sigmoid_f(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
 }  // namespace
+
+// MTP sync uses both short accepted spans and entire prefill chunks.
+TEST(attn_kv_write_only) {
+  using namespace ts::blocks;
+  GpuCtx ctx = open_gpu_or_skip();
+  auto& dev = *ctx.dev;
+  auto& stream = *ctx.stream;
+  const AttnShape shape{4, 1, 256};
+  AttnOptions opts;
+  opts.rot_dim = 64;
+  auto rope = upload_vec(dev, rope_turns(1000000.0, opts.rot_dim));
+  auto gain = upload_vec(dev, std::vector<uint16_t>(256, float_to_bf16_bits(1.0f)));
+  for (int n : {3, 256}) {
+    const int blocks = (n + kKvBlockTokens - 1) / kKvBlockTokens;
+    std::vector<int32_t> ids(blocks), pos(n);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::iota(pos.begin(), pos.end(), 0);
+    auto table = upload_vec(dev, ids);
+    auto positions = upload_vec(dev, pos);
+    auto rows = upload_vec(dev, std::vector<int32_t>(n, 0));
+    auto offsets = upload_vec(dev, std::vector<int32_t>{0, n});
+    std::vector<uint16_t> input(n * 6 * 256);
+    for (size_t i = 0; i < input.size(); ++i)
+      input[i] = float_to_bf16_bits((static_cast<int>(i % 31) - 15) * 0.0625f);
+    auto qkv = upload_vec(dev, input);
+    auto workspace = dev.alloc(attn_prefill_workspace_bytes(shape, opts, n, n));
+    REQUIRE_OK(workspace);
+    const std::vector<uint16_t> sentinel(n * 4 * 256, 0xdead);
+    for (int codec : {kKvFp16, kKvTurboQuant}) {
+      const size_t bytes = attn_kv_block_bytes(codec, 1, 256);
+      const std::vector<uint8_t> empty(blocks * bytes, 0);
+      std::vector<uint8_t> reference;
+      for (bool write_only : {false, true}) {
+        auto pool = upload_vec(dev, empty);
+        auto out = upload_vec(dev, sentinel);
+        auto error = upload_vec(dev, std::vector<uint32_t>{0});
+        const auto* off = offsets.as<int32_t>();
+        AttnPrefillArgs a;
+        a.step = {1, n, false, n, off, off, off + 1, off, nullptr, rows.as<int32_t>(), positions.as<int32_t>()};
+        a.seqs = {off + 1, error.as<uint32_t>(), 1};
+        a.kv = {pool.data(), table.as<int32_t>(), blocks, 1, 1, blocks, kKvBlockTokens, bytes, codec, 1, 256};
+        a.qkv = qkv.as<uint16_t>();
+        a.qkv_ld = 6 * 256;
+        a.q_gain = a.k_gain = gain.as<uint16_t>();
+        a.rope = rope.as<uint64_t>();
+        a.workspace = workspace.value().data();
+        a.out = out.as<uint16_t>();
+        a.out_ld = 4 * 256;
+        a.kv_write_only = write_only;
+        REQUIRE_OK(attn_prefill_kv(stream, shape, opts, a));
+        auto cache = download_vec<uint8_t>(dev, stream, pool, empty.size());
+        CHECK_EQ(download_vec<uint32_t>(dev, stream, error, 1).front(), 0u);
+        CHECK((download_vec<uint16_t>(dev, stream, out, sentinel.size()) == sentinel) == write_only);
+        if (write_only) {
+          CHECK(cache == reference);
+#if defined(TWOSTROKE_HAVE_METAL)
+          if (n == 3 && codec == kKvTurboQuant) {
+            // A negative position in slot 1 must never select the last block of slot 0.
+            auto slots = upload_vec(dev, std::vector<int32_t>{1});
+            auto caps = upload_vec(dev, std::vector<int32_t>{n, n});
+            auto errors = upload_vec(dev, std::vector<uint32_t>(2));
+            auto pages = upload_vec(dev, std::vector<int32_t>{0, 1});
+            auto pair = upload_vec(dev, std::vector<uint8_t>(2 * bytes));
+            auto bad_pos = upload_vec(dev, std::vector<int32_t>{-1, 0, 1});
+            a.step.row_seq = slots.as<int32_t>();
+            a.step.tok_pos = bad_pos.as<int32_t>();
+            a.seqs = {caps.as<int32_t>(), errors.as<uint32_t>(), 2};
+            a.kv = {pair.data(), pages.as<int32_t>(), 2, 2, 1, 1, kKvBlockTokens, bytes, codec, 1, 256};
+            REQUIRE_OK(attn_prefill_kv(stream, shape, opts, a));
+            auto both = download_vec<uint8_t>(dev, stream, pair, 2 * bytes);
+            CHECK(std::equal(empty.begin(), empty.end(), both.begin()));
+            CHECK(!std::equal(empty.begin(), empty.end(), both.begin() + bytes));
+          }
+#endif
+        } else {
+          CHECK(cache != empty);
+          reference = std::move(cache);
+        }
+      }
+    }
+  }
+}
+
+// An inactive second row forces the per-token GQA kernel on the same cache.
+template <int d>
+static void check_gqa_verify() {
+  using namespace ts::blocks;
+  GpuCtx ctx = open_gpu_or_skip();
+  auto& dev = *ctx.dev;
+  auto& stream = *ctx.stream;
+  constexpr int past = 271, n = 5, len = past + n;
+  constexpr int heads = 16, kv_heads = 2, ld = (heads + 2 * kv_heads) * d;
+  constexpr int blocks = (len + kKvBlockTokens - 1) / kKvBlockTokens;
+  const AttnShape shape{heads, kv_heads, d};
+  AttnOptions opts;
+  opts.rot_dim = 64;
+  auto rope = upload_vec(dev, rope_turns(1000000.0, opts.rot_dim));
+  auto gain = upload_vec(dev, std::vector<uint16_t>(d, float_to_bf16_bits(1.0f)));
+  std::vector<int32_t> ids(blocks), pos(len);
+  std::iota(ids.rbegin(), ids.rend(), 0);
+  std::iota(pos.begin(), pos.end(), 0);
+  auto table = upload_vec(dev, ids);
+  auto positions = upload_vec(dev, pos);
+  auto rows = upload_vec(dev, std::vector<int32_t>(len, 0));
+  auto seq = upload_vec(dev, std::vector<int32_t>{0, -1});
+  auto npast = upload_vec(dev, std::vector<int32_t>{past, 0});
+  auto counts = upload_vec(dev, std::vector<int32_t>{n, 0});
+  auto offsets = upload_vec(dev, std::vector<int32_t>{0, n, n});
+  auto full = upload_vec(dev, std::vector<int32_t>{0, len});
+  const auto* off = full.as<int32_t>();
+  std::vector<uint16_t> input(len * ld);
+  for (size_t i = 0; i < input.size(); ++i)
+    input[i] = float_to_bf16_bits((static_cast<int>(i % 97) - 48) * 0.015625f);
+  auto qkv = upload_vec(dev, input);
+  auto workspace = dev.alloc(attn_prefill_workspace_bytes(shape, opts, len, len));
+  REQUIRE_OK(workspace);
+  auto out = dev.alloc(len * heads * d * sizeof(uint16_t));
+  REQUIRE_OK(out);
+  for (int codec : {kKvFp16, kKvTurboQuant}) {
+    const size_t bytes = attn_kv_block_bytes(codec, kv_heads, d);
+    auto pool = upload_vec(dev, std::vector<uint8_t>(blocks * bytes));
+    auto error = upload_vec(dev, std::vector<uint32_t>{0});
+    AttnPrefillArgs a;
+    a.step = {1, len, false, len, off, off, off + 1, off, nullptr, rows.as<int32_t>(), positions.as<int32_t>()};
+    a.seqs = {off + 1, error.as<uint32_t>(), 1};
+    a.kv = {pool.data(), table.as<int32_t>(), blocks, 1, 1, blocks, kKvBlockTokens, bytes, codec, kv_heads, d};
+    a.qkv = qkv.as<uint16_t>();
+    a.qkv_ld = ld;
+    a.q_gain = a.k_gain = gain.as<uint16_t>();
+    a.rope = rope.as<uint64_t>();
+    a.workspace = workspace.value().data();
+    a.out = out.value().as<uint16_t>();
+    a.out_ld = heads * d;
+    a.kv_write_only = true;
+    REQUIRE_OK(attn_prefill_kv(stream, shape, opts, a));
+    a.kv_write_only = false;
+    a.qkv += past * ld;
+    a.step = {2, n, false, len, seq.as<int32_t>(), npast.as<int32_t>(), counts.as<int32_t>(),
+              offsets.as<int32_t>(), nullptr, rows.as<int32_t>(), positions.as<int32_t>() + past};
+    for (int window : {0, 17}) {
+      opts.sliding_window = window;
+      a.step.rows = 2;
+      REQUIRE_OK(attn_prefill_kv(stream, shape, opts, a));
+      auto ref = download_vec<uint16_t>(dev, stream, out.value(), n * heads * d);
+      const std::vector<uint16_t> sentinel(ref.size(), 0xdead);
+      REQUIRE_OK(dev.copy_to_device(out.value(), 0, sentinel.data(), sentinel.size() * sizeof(uint16_t)));
+      a.step.rows = 1;
+      REQUIRE_OK(attn_prefill_kv(stream, shape, opts, a));
+      const auto got = download_vec<uint16_t>(dev, stream, out.value(), ref.size());
+      if (d == 256) {
+        CHECK(got == ref);
+#if defined(TWOSTROKE_HAVE_METAL)
+        // The first verification query and a plain decode at the same position
+        // see identical history, including when the physical blocks are reversed.
+        if (codec == kKvTurboQuant) {
+          auto span = upload_vec(dev, std::vector<int32_t>{0, 1});
+          AttnArgs one;
+          one.step = a.step;
+          one.step.decode = true;
+          one.step.tokens = 1;
+          one.step.row_tok0 = span.as<int32_t>();
+          one.step.row_ntok = span.as<int32_t>() + 1;
+          one.seqs = a.seqs;
+          one.kv = a.kv;
+          one.qkv = a.qkv;
+          one.qkv_ld = ld;
+          one.q_gain = one.k_gain = gain.as<uint16_t>();
+          one.rope = a.rope;
+          one.out = a.out;
+          one.out_ld = heads * d;
+          REQUIRE_OK(dev.copy_to_device(out.value(), 0, sentinel.data(), heads * d * sizeof(uint16_t)));
+          REQUIRE_OK(attn_decode_kv(stream, shape, opts, one));
+          const auto single = download_vec<uint16_t>(dev, stream, out.value(), heads * d);
+          CHECK(std::equal(single.begin(), single.end(), ref.begin()));
+        }
+#endif
+      } else {
+        // The legacy paired D128 kernel sums in reverse order. Allow one BF16 rounding step.
+        for (size_t i = 0; i < ref.size(); ++i) {
+          const float want = bf16_bits_to_float(ref[i]);
+          CHECK_NEAR(bf16_bits_to_float(got[i]), want, 1e-6f + std::abs(want) / 128.0f);
+        }
+      }
+      CHECK_EQ(download_vec<uint32_t>(dev, stream, error, 1).front(), 0u);
+    }
+  }
+}
+
+TEST(metal_gqa_verify) {
+  check_gqa_verify<128>();
+  check_gqa_verify<256>();
+}
+
+// A speculative round can finish blocks containing rejected keys. Replaying the
+// accepted prefix plus the next prompt must reproduce a single contiguous prefill.
+TEST(qsa_index_continuation) {
+  using namespace ts::blocks;
+  auto ctx = open_gpu_or_skip();
+  auto& dev = *ctx.dev;
+  auto& stream = *ctx.stream;
+  constexpr int len = 32, ld = 5 * 128, slots = 2;
+  AttnOptions opts;
+  opts.rot_dim = 64;
+  auto rope = upload_vec(dev, rope_turns(1000000.0, opts.rot_dim));
+  auto caps = upload_vec(dev, std::vector<int32_t>(slots, len));
+  auto error = upload_vec(dev, std::vector<uint32_t>(slots));
+  const std::vector<uint16_t> empty(slots * (len / 4) * 128);
+  auto cache = upload_vec(dev, empty);
+  auto ring = upload_vec(dev, std::vector<float>(slots * 16 * 128));
+  auto update = [&](int start, int count, int accepted, int stride, bool enabled = true) {
+    // Rows are permuted with a padded row in between.
+    auto meta = upload_vec(dev, std::vector<int32_t>{1, -1, 0, start, 0, start, count, 0, count,
+                                                     0, count, count, 2 * count});
+    std::vector<uint16_t> input(2 * count * ld);
+    for (int row = 0; row < 2; ++row) {
+      for (int t = 0; t < count; ++t) {
+        for (int i = 0; i < 128; ++i) {
+          const int v = (row * 13 + (start + t) * 7 + i) % 37 - 18;
+          input[(row * count + t) * ld + 512 + i] = float_to_bf16_bits(t < accepted ? v : -v);
+        }
+      }
+    }
+    auto qk = upload_vec(dev, input);
+    const auto* m = meta.as<int32_t>();
+    AttnPrefillArgs a;
+    a.step = {3, 2 * count, false, len, m, m + 3, m + 6, m + 9};
+    a.seqs = {caps.as<int32_t>(), error.as<uint32_t>(), slots};
+    a.kv.blocks_per_seq = len / kKvBlockTokens;
+    a.rope = rope.as<uint64_t>();
+    a.qsa.qk = qk.as<uint16_t>();
+    a.qsa.qk_ld = ld;
+    a.qsa.k_cache = cache.as<uint16_t>();
+    a.qsa.k_ring = ring.as<float>();
+    a.qsa.max_blocks = len / 4;
+    a.qsa.ring_size = 0;
+    CHECK(!attn_qsa_update(stream, opts, a).is_ok());
+    a.qsa.ring_size = stride;
+    a.qsa.update_cache = enabled;
+    REQUIRE_OK(attn_qsa_update(stream, opts, a));
+    REQUIRE_OK(stream.synchronize());
+  };
+  update(0, 4, 4, 16, false);
+  CHECK(download_vec<uint16_t>(dev, stream, cache, empty.size()) == empty);
+  const std::vector<int32_t> short_caps(slots, 7);
+  REQUIRE_OK(dev.copy_to_device(caps, 0, short_caps.data(), slots * sizeof(int32_t)));
+  update(7, 1, 1, 16);
+  CHECK(download_vec<uint16_t>(dev, stream, cache, empty.size()) == empty);
+  CHECK(download_vec<float>(dev, stream, ring, slots * 16 * 128) == std::vector<float>(slots * 16 * 128));
+  caps = upload_vec(dev, std::vector<int32_t>(slots, len));
+  update(0, len, len, 4);
+  const auto ref = download_vec<uint16_t>(dev, stream, cache, empty.size());
+  CHECK(ref != empty);
+  for (int accepted : {1, 2, 5, 9}) {
+    REQUIRE_OK(dev.copy_to_device(cache, 0, empty.data(), empty.size() * sizeof(uint16_t)));
+    update(0, 12, 12, 16);
+    update(12, 1, 1, 16);
+    update(13, 9, accepted, 16);
+    const int next = 13 + accepted;
+    update(next, len - next, len - next, 16);
+    CHECK(download_vec<uint16_t>(dev, stream, cache, ref.size()) == ref);
+  }
+}
 
 TEST(metal_dense_q8_gemv) {
   GpuCtx ctx = open_gpu_or_skip();
@@ -210,18 +477,18 @@ TEST(metal_dense_q6_gemv) {
   }
 }
 
-TEST(metal_moe_topk_softmax) {
-  GpuCtx ctx = open_gpu_or_skip();
-  const int tokens = 3;
-  const int num_experts = 16;
-  const int top_k = 4;
-
+static void check_metal_topk_softmax(GpuCtx& ctx, int tokens, int num_experts, int top_k) {
   std::vector<uint16_t> h_logits(static_cast<size_t>(tokens) * num_experts);
   for (int t = 0; t < tokens; ++t) {
     for (int e = 0; e < num_experts; ++e) {
       float v = -1.5f + 0.25f * static_cast<float>((e * 5 + t * 3) % num_experts);
       // Force an exact tie on token 1 between experts 2 and 7.
       if (t == 1 && (e == 2 || e == 7)) v = 3.0f;
+      if (num_experts == 256) {
+        if (t == 0) v = 1.0f;  // Equal probabilities must favor smaller IDs.
+        if (t == 1) v = e % 32 == 31 ? 5.0f : -5.0f;  // All eight winners in one lane.
+        if (t == 2) v = float((e * 13) % 31) * 0.25f;
+      }
       h_logits[static_cast<size_t>(t) * num_experts + e] = float_to_bf16_bits(v);
     }
   }
@@ -266,6 +533,13 @@ TEST(metal_moe_topk_softmax) {
       CHECK_NEAR(got_w[idx], want_w, 1e-2f);
     }
   }
+}
+
+TEST(metal_moe_topk_softmax) {
+  GpuCtx ctx = open_gpu_or_skip();
+  check_metal_topk_softmax(ctx, 3, 16, 4);
+  check_metal_topk_softmax(ctx, 1, 256, 8);
+  check_metal_topk_softmax(ctx, 3, 256, 8);
 }
 
 TEST(metal_moe_topk_sigmoid_bias) {
@@ -319,6 +593,504 @@ TEST(metal_moe_topk_sigmoid_bias) {
     }
   }
 }
+
+// Exercise both nibble positions and every signed E2M1 code in each gate/up row.
+// Down projection has unit weights, so it sums each activation row.
+static void check_qwen4_nvfp4(int batch) {
+  using namespace ts::blocks;
+  auto ctx = open_gpu_or_skip();
+  auto& dev = *ctx.dev;
+  auto& stream = *ctx.stream;
+  constexpr int width = 2048, hidden = 512, experts = 8;
+  constexpr int count = experts * width * hidden;
+  constexpr uint8_t pattern[] = {0x21, 0x43, 0x65, 0x87, 0xa9, 0xcb, 0xed, 0x0f};
+  std::vector<uint8_t> packed(count);
+  for (int i = 0; i < count; ++i) packed[i] = pattern[i % 8];
+  auto codes = upload_vec(dev, packed);
+  auto down_codes = upload_vec(dev, std::vector<uint8_t>(count / 2, 0x22));
+  auto scales = upload_vec(dev, std::vector<uint8_t>(count / 8, 0x38));
+  auto global = upload_vec(dev, std::vector<float>(experts, 1.0f));
+  MoeExpertsDesc gate{MoeExpertFormat::kNVFP4, experts, 2 * hidden, width, codes.data(), scales.data(), global.as<float>()};
+  MoeExpertsDesc down{MoeExpertFormat::kNVFP4, experts, width, hidden, down_codes.data(), scales.data(), global.as<float>()};
+  std::vector<int32_t> ids(batch * experts);
+  for (int i = 0; i < batch * experts; ++i) ids[i] = i % experts;
+  auto routes = upload_vec(dev, ids);
+  std::vector<float> route_weights(ids.size(), 1.0f / experts);
+  if (batch == 3) std::fill_n(route_weights.data() + 2 * experts, experts, 0.5f / experts);
+  auto weights = upload_vec(dev, route_weights);
+  auto offsets = upload_vec(dev, std::vector<int32_t>(experts + 1));
+  auto slots = upload_vec(dev, std::vector<int32_t>(ids.size()));
+  auto accum = upload_vec(dev, std::vector<float>(batch * width));
+  MoeScratch scratch{offsets.as<int32_t>(), slots.as<int32_t>(), accum.as<float>()};
+  // The negative half cancels the positive half with an offset of eight.
+  // 18/16 - 8*18/1024 + 1/64 = 1. All inputs are exactly representable.
+  std::vector<uint16_t> input(batch * width);
+  for (int t = 0; t < batch; ++t)
+    for (int i = 0; i < 16; ++i) {
+      // Exercise both ends of the staged input while preserving the 16-code period.
+      const int col = i < 8 ? i : width - 16 + i;
+      input[t * width + col] = float_to_bf16_bits((i < 8 ? 1.0f / 16 : 0) + i / 1024.0f + (i == 1 ? 1.0f / 64 : 0));
+    }
+  if (batch == 3) std::fill_n(input.data() + width, width, 0);
+  auto x = upload_vec(dev, input);
+  auto act = upload_vec(dev, std::vector<uint16_t>(ids.size() * hidden));
+  auto out = upload_vec(dev, std::vector<uint16_t>(batch * width));
+  REQUIRE_OK(moe_gate_up_silu(stream, x.as<uint16_t>(), width, gate, routes.as<int32_t>(), act.as<uint16_t>(),
+                              batch, experts, &scratch));
+#if defined(TWOSTROKE_HAVE_METAL)
+  if (batch == 5) CHECK(scratch.smallb_packed);
+#endif
+  REQUIRE_OK(moe_down_combine(stream, act.as<uint16_t>(), down, routes.as<int32_t>(), weights.as<float>(),
+                             nullptr, 0, nullptr, 0, out.as<uint16_t>(), width, batch, experts, &scratch));
+  const auto got = download_vec<uint16_t>(dev, stream, out, batch * width);
+  const auto expected = float_to_bf16_bits(silu_f(1.0f) * hidden);
+  for (int t = 0; t < batch; ++t) {
+    uint16_t value = expected;
+    if (batch == 3 && t == 1) value = 0;
+    if (batch == 3 && t == 2) value = float_to_bf16_bits(silu_f(1.0f) * hidden * 0.5f);
+    auto row = got.begin() + t * width;
+    CHECK(std::all_of(row, row + width, [value](uint16_t y) { return y == value; }));
+  }
+}
+
+TEST(moe_nvfp4_single_token) { check_qwen4_nvfp4(1); }
+
+#if defined(TWOSTROKE_HAVE_METAL)
+TEST(metal_moe_nvfp4_prefill_order) {
+  using namespace ts::blocks;
+  auto ctx = open_gpu_or_skip();
+  auto& dev = *ctx.dev;
+  constexpr int batch = 33, width = 2048, ld = width + 16, k = 512, top = 8;
+  constexpr int rows = batch * top;
+  // Each expert spans two tiles. Expert order deliberately differs from slot order.
+  constexpr int route[] = {0, 2, 1, 3, 4, 5, 6, 7};
+  // Keep tiny values in FP32 routing weights. Activations pass through FP16.
+  constexpr float factors[] = {0.125f, 0x1p-28f, 0.125f, 0x1p-23f, 0, 0, 0, 0};
+  std::vector<float> coeff(rows);
+  std::vector<int32_t> offsets(top + 1), slots(rows), ids(rows);
+  std::vector<uint16_t> x(rows * k);
+  for (int e = 0; e <= top; ++e) offsets[e] = e * batch;
+  for (int i = 0; i < rows; ++i) {
+    ids[i] = route[i % top];
+    slots[ids[i] * batch + i / top] = i;
+    x[i * k] = float_to_bf16_bits(i % top == 2 ? -1.0f : 1.0f);
+    coeff[i] = factors[i % top];
+  }
+  auto codes = upload_vec(dev, std::vector<uint8_t>(top * width * k / 2, 0x22));
+  auto scales = upload_vec(dev, std::vector<uint8_t>(top * width * k / 16, 0x38));
+  auto gs = upload_vec(dev, std::vector<float>(top, 1.0f));
+  MoeExpertsDesc down{MoeExpertFormat::kNVFP4, top, width, k, codes.data(), scales.data(), gs.as<float>()};
+  auto act = upload_vec(dev, x);
+  auto routes = upload_vec(dev, ids);
+  auto weights = upload_vec(dev, coeff);
+  auto ranges = upload_vec(dev, offsets);
+  auto indices = upload_vec(dev, slots);
+  auto accum = upload_vec(dev, std::vector<float>(rows * width));
+  MoeScratch scratch{ranges.as<int32_t>(), indices.as<int32_t>(), accum.as<float>()};
+  auto out = upload_vec(dev, std::vector<uint16_t>(batch * ld, 0xdead));
+  scratch.ordered_tokens = batch;
+  for (int repeat = 0; repeat < 3; ++repeat) {
+    REQUIRE_OK(moe_down_combine(*ctx.stream, act.as<uint16_t>(), down, routes.as<int32_t>(), weights.as<float>(),
+                                nullptr, 0, nullptr, 0, out.as<uint16_t>(), ld, batch, top, &scratch));
+    auto got = download_vec<uint16_t>(dev, *ctx.stream, out, batch * ld);
+    for (int t = 0; t < batch; ++t) {
+      auto row = got.begin() + t * ld;
+      // In slot order the tiny term rounds away before cancellation.
+      CHECK(std::all_of(row, row + width, [](uint16_t y) {
+        return bf16_bits_to_float(y) == 0x1p-23f;
+      }));
+      CHECK(std::all_of(row + width, row + ld, [](uint16_t y) { return y == 0xdead; }));
+    }
+  }
+}
+
+TEST(metal_moe_nvfp4_three_tokens) { check_qwen4_nvfp4(3); }
+TEST(metal_moe_nvfp4_small_batch) { check_qwen4_nvfp4(5); }
+#endif
+
+#if defined(TWOSTROKE_HAVE_METAL) || defined(TWOSTROKE_HAVE_HIP)
+static void check_qwen4_hc_fp8(int tokens) {
+  using namespace ts::blocks;
+  auto ctx = open_gpu_or_skip();
+  auto& dev = *ctx.dev;
+  auto& stream = *ctx.stream;
+  constexpr int width = 2048, channels = 4, rank = 256, n = channels * width, ld = 320;
+  constexpr float inputs[] = {1.0f, -1.0f, 2.0f};
+  std::vector<uint16_t> xs(n * tokens);
+  for (int t = 0; t < tokens; ++t)
+    std::fill_n(xs.data() + t * n, n, float_to_bf16_bits(inputs[t]));
+  auto x = upload_vec(dev, xs);
+  // Each half of the input contributes one signed term, including the four injection rows.
+  std::vector<uint8_t> codes((rank + channels) * n);
+  for (int r = 0; r < rank + channels; ++r) {
+    const int c = (r * 127) % (n / 2);
+    codes[r * n + c] = codes[r * n + c + n / 2] = r & 1 ? 0xb8 : 0x38;
+  }
+  auto weights = upload_vec(dev, codes);
+  std::vector<float> down_scales(rank + channels, 2.0f);
+  for (int r = rank; r < rank + channels; ++r) down_scales[r] = float(3 + r - rank);
+  auto scales = upload_vec(dev, down_scales);
+  auto down = upload_vec(dev, std::vector<uint16_t>(ld * tokens, 0xdead));
+  Fp8Args a;
+  a.w.format = MatrixFormat::kFP8;
+  a.w.n = rank + channels;
+  a.w.k = n;
+  a.w.data = weights.data();
+  a.w.scales = scales.data();
+  a.tokens = tokens;
+  a.x = x.as<uint16_t>();
+  a.ldx = n;
+  a.y = down.data();
+  a.ldy = ld;
+  REQUIRE_OK(fp8_gemv(stream, a));
+  const auto got = download_vec<uint16_t>(dev, stream, down, ld * tokens);
+  for (int t = 0; t < tokens; ++t) {
+    for (int r = 0; r < rank + channels; ++r)
+      CHECK_EQ(bf16_bits_to_float(got[t * ld + r]), inputs[t] * (r & 1 ? -2.0f : 2.0f) * down_scales[r]);
+    for (int r = rank + channels; r < ld; ++r) CHECK_EQ(got[t * ld + r], 0xdead);
+  }
+
+  std::vector<uint8_t> up_codes(n * rank);
+  for (int r = 0; r < n; ++r) up_codes[r * rank + r % rank] = 0x38;
+  auto up = upload_vec(dev, up_codes);
+  // Select a different stream for each output and give each stream its own scale.
+  std::vector<uint16_t> norm(n * tokens);
+  std::vector<float> row_scale(n);
+  for (int r = 0; r < n; ++r) {
+    const int channel = r / width;
+    for (int t = 0; t < tokens; ++t)
+      if ((r % width + t) % channels == channel) norm[t * n + r] = float_to_bf16_bits(4.0f);
+    row_scale[r] = (r & 8 ? 0.125f : 0.25f) * (1 << channel);
+  }
+  auto h = upload_vec(dev, norm);
+  auto up_scales = upload_vec(dev, row_scale);
+  auto y = upload_vec(dev, std::vector<uint16_t>(width * tokens));
+  a.w.n = n;
+  a.w.k = rank;
+  a.w.data = up.data();
+  a.w.scales = up_scales.data();
+  REQUIRE_OK(qwen4_hc_silu_up_mix_fp8(stream, h.as<uint16_t>(), down.as<uint16_t>(), ld, a.w,
+                                     y.as<uint16_t>(), width, tokens, channels, width, rank));
+  const auto mixed = download_vec<uint16_t>(dev, stream, y, width * tokens);
+  for (int t = 0; t < tokens; ++t)
+    for (int i = 0; i < width; ++i) {
+      const float z = inputs[t] * (i & 1 ? -1.0f : 1.0f);
+      const float act = bf16_bits_to_float(float_to_bf16_bits(silu_f(z)));
+      const float scale = row_scale[((i + t) % channels) * width + i];
+      CHECK_EQ(mixed[t * width + i], float_to_bf16_bits(sigmoid_f(act * scale)));
+    }
+}
+
+TEST(qwen4_hc_fp8_single_token) { check_qwen4_hc_fp8(1); }
+#if defined(TWOSTROKE_HAVE_METAL)
+TEST(qwen4_hc_fp8_three_tokens) { check_qwen4_hc_fp8(3); }
+
+TEST(metal_gdn_commit_replay_exact) {
+  using namespace ts::blocks;
+  auto ctx = open_gpu_or_skip();
+  auto& dev = *ctx.dev;
+  auto& stream = *ctx.stream;
+  REQUIRE(gdn_supports_commit_replay());
+  GdnArgs a;
+  a.shape.v_heads = 32;
+  a.shape.gate_sigmoid = true;
+  a.qkv_ld = a.z_ld = a.shape.qkv_dim() + a.shape.v_dim();
+  a.a_ld = a.b_ld = 2 * a.shape.v_heads;
+  a.out_ld = a.shape.v_dim();
+  a.seqs.max_seqs = 2;
+  a.fixed_stride = a.shape.layer_state_bytes() + 256;
+  a.step.decode = false;
+  a.step.rows = 1;
+  auto seq = upload_vec<int32_t>(dev, {1});
+  a.step.row_seq = seq.as<int32_t>();
+  Rng rng(0x47444eULL);
+  auto values = [&](size_t n) {
+    std::vector<uint16_t> v(n);
+    for (auto& x : v) x = float_to_bf16_bits(static_cast<float>(rng.normal() * 0.25));
+    return v;
+  };
+  auto conv = upload_vec(dev, values(a.shape.qkv_dim() * a.shape.conv_kernel));
+  auto alog = upload_vec(dev, values(a.shape.v_heads));
+  auto bias = upload_vec(dev, values(a.shape.v_heads));
+  auto norm = upload_vec(dev, values(a.shape.head_dim));
+  auto ab = upload_vec(dev, values(6 * a.a_ld));
+  a.conv_weight = conv.as<uint16_t>();
+  a.a_log_bf16 = alog.as<uint16_t>();
+  a.dt_bias = bias.as<uint16_t>();
+  a.norm_weight = norm.as<uint16_t>();
+  a.a = ab.as<uint16_t>();
+  a.b = a.a + a.shape.v_heads;
+  const auto initial = values(2 * a.fixed_stride / sizeof(uint16_t));
+  const auto inputs = values(6 * a.qkv_ld);
+  auto forward = [&](Buffer& state, int n, Buffer* save) {
+    auto count = upload_vec<int32_t>(dev, {n});
+    auto start = upload_vec<int32_t>(dev, {0, n});
+    auto qkv = upload_vec(dev, inputs);  // Convolution overwrites its inputs.
+    auto out = upload_vec(dev, std::vector<uint16_t>(n * a.out_ld, save ? 0x5555 : 0xaaaa));
+    a.step.tokens = n;
+    a.step.row_ntok = count.as<int32_t>();
+    a.step.row_tok0 = start.as<int32_t>();
+    a.fixed_data = state.data();
+    a.save_steps = save ? save->data() : nullptr;
+    a.save_max_steps = save ? n - 1 : 0;
+    a.save_step_stride = a.fixed_stride;
+    a.qkv = qkv.as<uint16_t>();
+    a.z = a.qkv + a.shape.qkv_dim();
+    a.out = out.as<uint16_t>();
+    REQUIRE_OK(gdn_forward(stream, a));
+    return download_vec<uint16_t>(dev, stream, out, n * a.out_ld);
+  };
+  // The grouped prefix retains FP32 recurrence state between tokens. Separate T1 calls round it.
+  for (int n = 2; n <= 6; ++n) {
+    for (int m = 1; m <= n; ++m) {
+      auto save = upload_vec(dev, std::vector<uint8_t>((n - 1) * a.fixed_stride, 0x5a));
+      auto expected = upload_vec(dev, initial);
+      auto actual = upload_vec(dev, initial);
+      const auto prefix = forward(expected, m, nullptr);
+      const auto full = forward(actual, n, &save);
+      CHECK(std::equal(prefix.begin(), prefix.end(), full.begin()));
+      GdnCommitArgs c;
+      c.shape = a.shape;
+      c.fixed_data = actual.data();
+      c.fixed_stride = c.save_step_stride = a.fixed_stride;
+      c.save_steps = save.data();
+      c.save_max_steps = n - 1;
+      c.num_gdn_layers = c.batch = 1;
+      c.seqs[0] = 1;
+      c.m_steps[0] = n + 1;
+      CHECK(gdn_commit_replay(stream, c).code() == ts::StatusCode::kInvalidArgument);
+      c.m_steps[0] = m;
+      REQUIRE_OK(gdn_commit_replay(stream, c));
+      CHECK(download_vec<uint16_t>(dev, stream, actual, initial.size()) ==
+            download_vec<uint16_t>(dev, stream, expected, initial.size()));
+    }
+  }
+}
+
+TEST(metal_gdn_single_row_parity) {
+  using namespace ts::blocks;
+  auto ctx = open_gpu_or_skip();
+  auto& dev = *ctx.dev;
+  auto& stream = *ctx.stream;
+  GdnArgs a;
+  a.shape.v_heads = 32;
+  a.shape.gate_sigmoid = true;
+  a.qkv_ld = a.z_ld = a.shape.qkv_dim() + a.shape.v_dim();
+  a.a_ld = a.b_ld = 2 * a.shape.v_heads;
+  a.out_ld = a.shape.v_dim();
+  a.seqs.max_seqs = 2;
+  a.layer_state_offset = 256;
+  a.fixed_stride = a.layer_state_offset + a.shape.layer_state_bytes();
+  auto seq = upload_vec<int32_t>(dev, {1, 0});
+  auto count = upload_vec<int32_t>(dev, {1, 1});
+  auto start = upload_vec<int32_t>(dev, {0, 1, 2});
+  a.step.row_ntok = count.as<int32_t>();
+  a.step.row_tok0 = start.as<int32_t>();
+  Rng rng(0x47444eULL);
+  auto values = [&](size_t n) {
+    std::vector<uint16_t> v(n);
+    for (auto& x : v) x = float_to_bf16_bits(static_cast<float>(rng.normal() * 0.25));
+    return v;
+  };
+  auto conv = upload_vec(dev, values(a.shape.qkv_dim() * a.shape.conv_kernel));
+  auto alog = upload_vec(dev, values(a.shape.v_heads));
+  auto bias = upload_vec(dev, values(a.shape.v_heads));
+  auto norm = upload_vec(dev, values(a.shape.head_dim));
+  a.conv_weight = conv.as<uint16_t>();
+  a.a_log_bf16 = alog.as<uint16_t>();
+  a.dt_bias = bias.as<uint16_t>();
+  a.norm_weight = norm.as<uint16_t>();
+  const auto initial = values(2 * a.fixed_stride / sizeof(uint16_t));
+  auto batch_state = upload_vec(dev, initial);
+  auto single_state = upload_vec(dev, initial);
+  // Two independent rows keep the reference on the multi-token kernel with the same
+  // BF16 state rounding after each step. A two-position prefill would retain FP32 state.
+  for (int step = 0; step < 5; ++step) {
+    const auto inputs = values(2 * a.qkv_ld);
+    auto ab = upload_vec(dev, values(2 * a.a_ld));
+    auto run = [&](Buffer& state, int rows) {
+      auto qkv = upload_vec(dev, inputs);
+      auto out = upload_vec(dev, std::vector<uint16_t>(2 * a.out_ld));
+      a.fixed_data = state.data();
+      a.step.rows = a.step.tokens = rows;
+      for (int i = 0; i < 2; i += rows) {
+        a.step.row_seq = seq.as<int32_t>() + i;
+        a.qkv = qkv.as<uint16_t>() + i * a.qkv_ld;
+        a.z = a.qkv + a.shape.qkv_dim();
+        a.a = ab.as<uint16_t>() + i * a.a_ld;
+        a.b = a.a + a.shape.v_heads;
+        a.out = out.as<uint16_t>() + i * a.out_ld;
+        REQUIRE_OK(gdn_forward(stream, a));
+      }
+      return download_vec<uint16_t>(dev, stream, out, 2 * a.out_ld);
+    };
+    const auto expected = run(batch_state, 2);
+    CHECK(run(single_state, 1) == expected);
+    CHECK(download_vec<uint16_t>(dev, stream, single_state, initial.size()) ==
+          download_vec<uint16_t>(dev, stream, batch_state, initial.size()));
+  }
+}
+#endif
+
+#endif
+
+#if defined(TWOSTROKE_HAVE_METAL) || defined(TWOSTROKE_HAVE_HIP)
+static void check_fp8_projection(int n, int k, bool logits = false) {
+  auto ctx = open_gpu_or_skip();
+  auto& dev = *ctx.dev;
+  const int split = n / 2;
+  std::vector<uint8_t> codes(n * k);
+  std::vector<uint16_t> input(k), expected(n);
+  for (int c = 0; c < k; ++c) input[c] = float_to_bf16_bits(1 + c % 127);
+  // One signed term in every 512-column block, including the last packed vector.
+  auto dot = [k](int r, int t) {
+    int sum = 0;
+    for (int c = r % 512; c < k; c += 512) sum += 1 + c % 127 + t;
+    return r & 1 ? -sum : sum;
+  };
+  for (int r = 0; r < n; ++r) {
+    for (int c = r % 512; c < k; c += 512) codes[r * k + c] = r & 1 ? 0xb8 : 0x38;
+    expected[r] = float_to_bf16_bits(dot(r, 0) * (r < split ? 0.5f : 2.0f));
+  }
+  auto w = upload_vec(dev, codes);
+  auto x = upload_vec(dev, input);
+  auto y = upload_vec(dev, std::vector<uint16_t>(n));
+  ts::blocks::Fp8Args a;
+  a.w.n = n;
+  a.w.k = k;
+  a.w.format = ts::blocks::MatrixFormat::kFP8;
+  a.w.data = w.data();
+  a.w.num_segments = 2;
+  a.w.segments[0] = {0, split, 1, 0.5f};
+  a.w.segments[1] = {split, n, 1, 2.0f};
+  a.tokens = 1;
+  a.x = x.as<uint16_t>();
+  a.ldx = k;
+  a.y = y.data();
+  a.ldy = n;
+  REQUIRE_OK(ts::blocks::fp8_gemv(*ctx.stream, a));
+  CHECK(download_vec<uint16_t>(dev, *ctx.stream, y, n) == expected);
+
+  // Also exercise three distinct rows with padded input and output strides.
+  const int ldx = k + 64, ldy = n + 128;
+  constexpr float values[] = {0.25f, 1.0f, 4.0f, 8.0f};
+  std::vector<float> scales(n);
+  std::vector<uint16_t> batch(3 * ldx), want(3 * ldy, 0x5555);
+  for (int r = 0; r < n; ++r) scales[r] = values[r & 3];
+  for (int t = 0; t < 3; ++t) {
+    for (int c = 0; c < k; ++c) batch[t * ldx + c] = float_to_bf16_bits(1 + c % 127 + t);
+    for (int r = 0; r < n; ++r)
+      want[t * ldy + r] = float_to_bf16_bits(dot(r, t) * scales[r]);
+  }
+  auto row_scales = upload_vec(dev, scales);
+  auto inputs = upload_vec(dev, batch);
+  auto outputs = upload_vec(dev, std::vector<uint16_t>(want.size(), 0x5555));
+  a.w.scales = row_scales.data();
+  a.tokens = 3;
+  a.x = inputs.as<uint16_t>();
+  a.ldx = ldx;
+  a.y = outputs.data();
+  a.ldy = ldy;
+  if (logits) {
+    a.y_type = ts::kernels::dense::DType::kF32;
+    for (int tokens : {1, 3}) {
+      a.tokens = tokens;
+      std::vector<float> ref(tokens * ldy, -9999.0f);
+      auto out = upload_vec(dev, ref);
+      a.y = out.data();
+      for (int t = 0; t < tokens; ++t)
+        for (int r = 0; r < n; ++r)
+          ref[t * ldy + r] = dot(r, t) * scales[r];
+      REQUIRE_OK(ts::blocks::fp8_gemv(*ctx.stream, a));
+      CHECK(download_vec<float>(dev, *ctx.stream, out, ref.size()) == ref);
+    }
+    return;
+  }
+  // Replay a full projection and a single-token view with changed input/output offsets.
+  auto extra = upload_vec(dev, std::vector<uint16_t>(ldy + 128, 0x5555));
+  REQUIRE_OK(ctx.stream->begin_capture());
+  REQUIRE_OK(ts::blocks::fp8_gemv(*ctx.stream, a));
+  a.tokens = 1;
+  a.x = inputs.as<uint16_t>() + ldx;
+  a.y = extra.as<uint16_t>() + 128;
+  REQUIRE_OK(ts::blocks::fp8_gemv(*ctx.stream, a));
+  auto graph = ctx.stream->end_capture();
+  REQUIRE_OK(graph);
+  for (int i = 0; i < 2; ++i) REQUIRE_OK((*graph)->launch(*ctx.stream));
+  CHECK(download_vec<uint16_t>(dev, *ctx.stream, outputs, want.size()) == want);
+  std::vector<uint16_t> expected_extra(ldy + 128, 0x5555);
+  std::copy_n(want.data() + ldy, n, expected_extra.data() + 128);
+  CHECK(download_vec<uint16_t>(dev, *ctx.stream, extra, expected_extra.size()) == expected_extra);
+}
+TEST(qwen4_fp8_wide_projection) { check_fp8_projection(12288, 2048); }
+
+#if defined(TWOSTROKE_HAVE_METAL)
+TEST(metal_fp8_head_projection) { check_fp8_projection(32768, 2048, true); }
+
+TEST(metal_fp8_output_projections) {
+  check_fp8_projection(2048, 4096);
+  check_fp8_projection(2048, 512);
+}
+
+TEST(metal_fp8_shared_gate) {
+  using namespace ts::blocks;
+  auto ctx = open_gpu_or_skip();
+  auto& dev = *ctx.dev;
+  constexpr int n = 512, k = 2048;
+  std::vector<uint8_t> gate(n * k), up(n * k);
+  constexpr int ldx = k + 16, ldy = n + 16;
+  constexpr float values[] = {1.0f, -1.0f, 2.0f};
+  std::vector<uint16_t> x(3 * ldx, 0x7fc0);
+  std::vector<uint16_t> expected(3 * ldy, 0xdead);
+  std::vector<float> gate_scales(n), up_scales(n);
+  auto factor = [](int c) { return c & 16 ? 0.5f : 1.0f; };
+  for (int t = 0; t < 3; ++t)
+    for (int c = 0; c < k; ++c)
+      x[t * ldx + c] = float_to_bf16_bits(values[t] * factor(c));
+  for (int r = 0; r < n; ++r) {
+    gate_scales[r] = r & 4 ? 0.5f : 1.0f;
+    up_scales[r] = r & 8 ? 1.0f : 2.0f;
+    // Four quarter-weight contributions cover all four SIMD groups.
+    for (int c = r; c < k; c += n) {
+      gate[r * k + c] = r & 1 ? 0xa8 : 0x28;
+      up[r * k + k - 1 - c] = r & 2 ? 0xa8 : 0x28;
+    }
+    for (int t = 0; t < 3; ++t) {
+      const float g = values[t] * factor(r) * gate_scales[r];
+      const float u = values[t] * factor(k - 1 - r) * up_scales[r];
+      expected[t * ldy + r] = float_to_bf16_bits(silu_f(r & 1 ? -g : g) * (r & 2 ? -u : u));
+    }
+  }
+  auto wg = upload_vec(dev, gate);
+  auto wu = upload_vec(dev, up);
+  auto sg = upload_vec(dev, gate_scales);
+  auto su = upload_vec(dev, up_scales);
+  auto input = upload_vec(dev, x);
+  Fp8Args a;
+  a.w.n = n;
+  a.w.k = k;
+  a.w.format = MatrixFormat::kFP8;
+  a.w.data = wg.data();
+  a.w.scales = sg.data();
+  a.w_up = a.w;
+  a.w_up.data = wu.data();
+  a.w_up.scales = su.data();
+  a.glu = true;
+  a.x = input.as<uint16_t>();
+  for (int tokens : {1, 3}) {
+    a.ldx = tokens == 1 ? k : ldx;
+    a.ldy = tokens == 1 ? n : ldy;
+    auto output = upload_vec(dev, std::vector<uint16_t>(tokens * a.ldy, 0xdead));
+    a.tokens = tokens;
+    a.y = output.data();
+    REQUIRE_OK(fp8_gemv(*ctx.stream, a));
+    CHECK(download_vec<uint16_t>(dev, *ctx.stream, output, tokens * a.ldy) ==
+          std::vector<uint16_t>(expected.begin(), expected.begin() + tokens * a.ldy));
+  }
+}
+#endif
+
+#endif
 
 TEST(metal_moe_bf16_experts_end_to_end) {
   GpuCtx ctx = open_gpu_or_skip();

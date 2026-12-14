@@ -240,6 +240,13 @@ Status gemm_bf16(backend::Stream& s, const GemmBf16Args& a) {
   }
 #endif
 #endif
+#if defined(TS_DEVICE_HIP)
+  if (p.m == 4096 && p.n == 1 && p.k == 2048 && gemm_detail::use_narrow_tile(s, p)) {
+    using T = gemm_detail::NarrowTile;
+    return gemm_detail::launch_one<T, gemm_detail::Bf16Source<T>, gemm_detail::Epi::kNone, false,
+                                   dev::RuntimeShape>(s, p);
+  }
+#endif
   if (p.m <= gemm_detail::SmallTile::kBM && p.k % gemm_detail::SmallTile::kKB == 0)
     return gemm_detail::launch<gemm_detail::SmallTile, dev::RuntimeShape>(s, p);
   return gemm_detail::launch<gemm_detail::BigTile, dev::RuntimeShape>(s, p);

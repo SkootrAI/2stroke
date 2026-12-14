@@ -109,9 +109,26 @@ void madvise_range(const uint8_t* ptr, size_t nbytes, int advice) {
   if (ps <= 0) return;
   const uintptr_t mask = static_cast<uintptr_t>(ps) - 1;
   const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+#if defined(__linux__)
+  // On Linux, MADV_DONTNEED zeroes anonymous heap pages (corrupting malloc metadata
+  // in host tests or non-mmap callers). Use non-destructive MADV_COLD instead, and
+  // only advise strictly interior full pages so adjacent allocations are untouched.
+  if (advice == MADV_DONTNEED) {
+#ifdef MADV_COLD
+    advice = MADV_COLD;
+#else
+    return;
+#endif
+  }
+  const uintptr_t start = (addr + mask) & ~mask;
+  const uintptr_t end = (addr + nbytes) & ~mask;
+  if (end <= start) return;
+  (void)::madvise(reinterpret_cast<void*>(start), static_cast<size_t>(end - start), advice);
+#else
   const uintptr_t aligned = addr & ~mask;
   const size_t len = static_cast<size_t>((addr + nbytes) - aligned);
   (void)::madvise(reinterpret_cast<void*>(aligned), len, advice);
+#endif
 #else
   (void)ptr;
   (void)nbytes;

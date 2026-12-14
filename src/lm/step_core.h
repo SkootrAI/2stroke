@@ -139,6 +139,7 @@ class StepCore {
   // For tests and reports.
   size_t graphs() const { return graphs_.size(); }
   uint64_t token_reads() const { return token_reads_; }
+  uint64_t metadata_bytes() const { return metadata_bytes_; }
   uint64_t recycles() const { return recycles_; }
   Result<size_t> decode_graph_nodes(int rows, int kv_len);
   backend::Stream& stream() { return *stream_; }
@@ -181,6 +182,8 @@ class StepCore {
   StepCore(backend::Device& device, LmModel model, const CoreOptions& options);
   Status init();
   Status alloc(backend::Buffer* out, size_t bytes);  // zeroed
+  static void bind_batch(Batch* a, size_t rows, size_t tokens);
+  Status upload_metadata(Batch& a, const int32_t* end);
   Status init_batch(Batch* b, int rows, int tokens);
   Status sync();
   Status check(int seq) const;
@@ -246,7 +249,7 @@ class StepCore {
   std::vector<int> dec_seqs_;  // the decode batch on the device; empty: must be set
   int dec_rows_ = 0;
   int64_t recycle_every_ = 0;
-  uint64_t token_reads_ = 0, recycles_ = 0;
+  uint64_t token_reads_ = 0, metadata_bytes_ = 0, recycles_ = 0;
   // Destroyed before the buffers above: the stream's work and the graphs use them.
   std::unique_ptr<backend::Stream> stream_;
   std::map<std::pair<int, int>, std::unique_ptr<backend::Graph>> graphs_;

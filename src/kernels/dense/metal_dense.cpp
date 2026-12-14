@@ -354,27 +354,27 @@ kernel void dense_gemv_k(device const uint8_t* w_data [[buffer(0)]],
       device const uint16_t* xb = reinterpret_cast<device const uint16_t*>(xbuf);
       for (int v = lane; v < n8; v += 32) {
         const uint4 wv = reinterpret_cast<device const uint4*>(wr)[v];
-        const half4 w0(half(as_type<float>(wv.x << 16)), half(as_type<float>(wv.x & 0xffff0000u)),
-                       half(as_type<float>(wv.y << 16)), half(as_type<float>(wv.y & 0xffff0000u)));
-        const half4 w1(half(as_type<float>(wv.z << 16)), half(as_type<float>(wv.z & 0xffff0000u)),
-                       half(as_type<float>(wv.w << 16)), half(as_type<float>(wv.w & 0xffff0000u)));
-        half4 wu0 = half4(0.0h), wu1 = half4(0.0h);
+        const float4 w0(as_type<float>(wv.x << 16), as_type<float>(wv.x & 0xffff0000u),
+                        as_type<float>(wv.y << 16), as_type<float>(wv.y & 0xffff0000u));
+        const float4 w1(as_type<float>(wv.z << 16), as_type<float>(wv.z & 0xffff0000u),
+                        as_type<float>(wv.w << 16), as_type<float>(wv.w & 0xffff0000u));
+        float4 wu0 = float4(0.0f), wu1 = float4(0.0f);
         if (glu) {
           const uint4 wuv = reinterpret_cast<device const uint4*>(wur)[v];
-          wu0 = half4(half(as_type<float>(wuv.x << 16)), half(as_type<float>(wuv.x & 0xffff0000u)),
-                      half(as_type<float>(wuv.y << 16)), half(as_type<float>(wuv.y & 0xffff0000u)));
-          wu1 = half4(half(as_type<float>(wuv.z << 16)), half(as_type<float>(wuv.z & 0xffff0000u)),
-                      half(as_type<float>(wuv.w << 16)), half(as_type<float>(wuv.w & 0xffff0000u)));
+          wu0 = float4(as_type<float>(wuv.x << 16), as_type<float>(wuv.x & 0xffff0000u),
+                       as_type<float>(wuv.y << 16), as_type<float>(wuv.y & 0xffff0000u));
+          wu1 = float4(as_type<float>(wuv.z << 16), as_type<float>(wuv.z & 0xffff0000u),
+                       as_type<float>(wuv.w << 16), as_type<float>(wuv.w & 0xffff0000u));
         }
         const int c0 = v << 3;
         for (int b = 0; b < nb; ++b) {
           const uint4 xv = *reinterpret_cast<device const uint4*>(xb + size_t(b0 + b) * size_t(p.ldx) + c0);
-          const half4 x0(half(as_type<float>(xv.x << 16)), half(as_type<float>(xv.x & 0xffff0000u)),
-                         half(as_type<float>(xv.y << 16)), half(as_type<float>(xv.y & 0xffff0000u)));
-          const half4 x1(half(as_type<float>(xv.z << 16)), half(as_type<float>(xv.z & 0xffff0000u)),
-                         half(as_type<float>(xv.w << 16)), half(as_type<float>(xv.w & 0xffff0000u)));
-          acc[b] += float(dot(w0, x0)) + float(dot(w1, x1));
-          if (glu) accu[b] += float(dot(wu0, x0)) + float(dot(wu1, x1));
+          const float4 x0(as_type<float>(xv.x << 16), as_type<float>(xv.x & 0xffff0000u),
+                          as_type<float>(xv.y << 16), as_type<float>(xv.y & 0xffff0000u));
+          const float4 x1(as_type<float>(xv.z << 16), as_type<float>(xv.z & 0xffff0000u),
+                          as_type<float>(xv.w << 16), as_type<float>(xv.w & 0xffff0000u));
+          acc[b] += dot(w0, x0) + dot(w1, x1);
+          if (glu) accu[b] += dot(wu0, x0) + dot(wu1, x1);
         }
       }
     } else {
@@ -539,36 +539,36 @@ kernel void dense_q8_4r_k(device const int8_t* w_q [[buffer(0)]],
     const int g = pow2g ? (c0 >> gshift) : (c0 / p.group);
     const uint4 x0 = *reinterpret_cast<device const uint4*>(xb + c0);
     const uint4 x1 = *reinterpret_cast<device const uint4*>(xb + c0 + 8);
-    const half4 v0(half(as_type<float>(x0.x << 16)), half(as_type<float>(x0.x & 0xffff0000u)),
-                   half(as_type<float>(x0.y << 16)), half(as_type<float>(x0.y & 0xffff0000u)));
-    const half4 v1(half(as_type<float>(x0.z << 16)), half(as_type<float>(x0.z & 0xffff0000u)),
-                   half(as_type<float>(x0.w << 16)), half(as_type<float>(x0.w & 0xffff0000u)));
-    const half4 v2(half(as_type<float>(x1.x << 16)), half(as_type<float>(x1.x & 0xffff0000u)),
-                   half(as_type<float>(x1.y << 16)), half(as_type<float>(x1.y & 0xffff0000u)));
-    const half4 v3(half(as_type<float>(x1.z << 16)), half(as_type<float>(x1.z & 0xffff0000u)),
-                   half(as_type<float>(x1.w << 16)), half(as_type<float>(x1.w & 0xffff0000u)));
+    const float4 v0(as_type<float>(x0.x << 16), as_type<float>(x0.x & 0xffff0000u),
+                    as_type<float>(x0.y << 16), as_type<float>(x0.y & 0xffff0000u));
+    const float4 v1(as_type<float>(x0.z << 16), as_type<float>(x0.z & 0xffff0000u),
+                    as_type<float>(x0.w << 16), as_type<float>(x0.w & 0xffff0000u));
+    const float4 v2(as_type<float>(x1.x << 16), as_type<float>(x1.x & 0xffff0000u),
+                    as_type<float>(x1.y << 16), as_type<float>(x1.y & 0xffff0000u));
+    const float4 v3(as_type<float>(x1.z << 16), as_type<float>(x1.z & 0xffff0000u),
+                    as_type<float>(x1.w << 16), as_type<float>(x1.w & 0xffff0000u));
     {
       const uint4 qw = w0[v];
-      const float ps = (float(dot(half4(as_type<char4>(qw.x)), v0)) + float(dot(half4(as_type<char4>(qw.y)), v1))) +
-                       (float(dot(half4(as_type<char4>(qw.z)), v2)) + float(dot(half4(as_type<char4>(qw.w)), v3)));
+      const float ps = (dot(float4(as_type<char4>(qw.x)), v0) + dot(float4(as_type<char4>(qw.y)), v1)) +
+                       (dot(float4(as_type<char4>(qw.z)), v2) + dot(float4(as_type<char4>(qw.w)), v3));
       a0 = fma(ps, s0[g], a0);
     }
     if (nrows > 1) {
       const uint4 qw = w0[size_t(n16) + v];
-      const float ps = (float(dot(half4(as_type<char4>(qw.x)), v0)) + float(dot(half4(as_type<char4>(qw.y)), v1))) +
-                       (float(dot(half4(as_type<char4>(qw.z)), v2)) + float(dot(half4(as_type<char4>(qw.w)), v3)));
+      const float ps = (dot(float4(as_type<char4>(qw.x)), v0) + dot(float4(as_type<char4>(qw.y)), v1)) +
+                       (dot(float4(as_type<char4>(qw.z)), v2) + dot(float4(as_type<char4>(qw.w)), v3));
       a1 = fma(ps, s0[size_t(p.groups) + g], a1);
     }
     if (nrows > 2) {
       const uint4 qw = w0[size_t(2 * n16) + v];
-      const float ps = (float(dot(half4(as_type<char4>(qw.x)), v0)) + float(dot(half4(as_type<char4>(qw.y)), v1))) +
-                       (float(dot(half4(as_type<char4>(qw.z)), v2)) + float(dot(half4(as_type<char4>(qw.w)), v3)));
+      const float ps = (dot(float4(as_type<char4>(qw.x)), v0) + dot(float4(as_type<char4>(qw.y)), v1)) +
+                       (dot(float4(as_type<char4>(qw.z)), v2) + dot(float4(as_type<char4>(qw.w)), v3));
       a2 = fma(ps, s0[size_t(2 * p.groups) + g], a2);
     }
     if (nrows > 3) {
       const uint4 qw = w0[size_t(3 * n16) + v];
-      const float ps = (float(dot(half4(as_type<char4>(qw.x)), v0)) + float(dot(half4(as_type<char4>(qw.y)), v1))) +
-                       (float(dot(half4(as_type<char4>(qw.z)), v2)) + float(dot(half4(as_type<char4>(qw.w)), v3)));
+      const float ps = (dot(float4(as_type<char4>(qw.x)), v0) + dot(float4(as_type<char4>(qw.y)), v1)) +
+                       (dot(float4(as_type<char4>(qw.z)), v2) + dot(float4(as_type<char4>(qw.w)), v3));
       a3 = fma(ps, s0[size_t(3 * p.groups) + g], a3);
     }
   }
@@ -619,52 +619,52 @@ kernel void dense_q8_4r_glu_k(device const int8_t* w_q [[buffer(0)]],
     const int g = pow2g ? (c0 >> gshift) : (c0 / p.group);
     const uint4 xv0 = *reinterpret_cast<device const uint4*>(x + c0);
     const uint4 xv1 = *reinterpret_cast<device const uint4*>(x + c0 + 8);
-    const half4 v0(half(as_type<float>(xv0.x << 16)), half(as_type<float>(xv0.x & 0xffff0000u)),
-                   half(as_type<float>(xv0.y << 16)), half(as_type<float>(xv0.y & 0xffff0000u)));
-    const half4 v1(half(as_type<float>(xv0.z << 16)), half(as_type<float>(xv0.z & 0xffff0000u)),
-                   half(as_type<float>(xv0.w << 16)), half(as_type<float>(xv0.w & 0xffff0000u)));
-    const half4 v2(half(as_type<float>(xv1.x << 16)), half(as_type<float>(xv1.x & 0xffff0000u)),
-                   half(as_type<float>(xv1.y << 16)), half(as_type<float>(xv1.y & 0xffff0000u)));
-    const half4 v3(half(as_type<float>(xv1.z << 16)), half(as_type<float>(xv1.z & 0xffff0000u)),
-                   half(as_type<float>(xv1.w << 16)), half(as_type<float>(xv1.w & 0xffff0000u)));
+    const float4 v0(as_type<float>(xv0.x << 16), as_type<float>(xv0.x & 0xffff0000u),
+                    as_type<float>(xv0.y << 16), as_type<float>(xv0.y & 0xffff0000u));
+    const float4 v1(as_type<float>(xv0.z << 16), as_type<float>(xv0.z & 0xffff0000u),
+                    as_type<float>(xv0.w << 16), as_type<float>(xv0.w & 0xffff0000u));
+    const float4 v2(as_type<float>(xv1.x << 16), as_type<float>(xv1.x & 0xffff0000u),
+                    as_type<float>(xv1.y << 16), as_type<float>(xv1.y & 0xffff0000u));
+    const float4 v3(as_type<float>(xv1.z << 16), as_type<float>(xv1.z & 0xffff0000u),
+                    as_type<float>(xv1.w << 16), as_type<float>(xv1.w & 0xffff0000u));
     {
       const uint4 qw = wg0[v];
-      const float ps = (float(dot(half4(as_type<char4>(qw.x)), v0)) + float(dot(half4(as_type<char4>(qw.y)), v1))) +
-                       (float(dot(half4(as_type<char4>(qw.z)), v2)) + float(dot(half4(as_type<char4>(qw.w)), v3)));
+      const float ps = (dot(float4(as_type<char4>(qw.x)), v0) + dot(float4(as_type<char4>(qw.y)), v1)) +
+                       (dot(float4(as_type<char4>(qw.z)), v2) + dot(float4(as_type<char4>(qw.w)), v3));
       ag0 = fma(ps, sg0[g], ag0);
       const uint4 qwu = wu0[v];
-      const float psu = (float(dot(half4(as_type<char4>(qwu.x)), v0)) + float(dot(half4(as_type<char4>(qwu.y)), v1))) +
-                        (float(dot(half4(as_type<char4>(qwu.z)), v2)) + float(dot(half4(as_type<char4>(qwu.w)), v3)));
+      const float psu = (dot(float4(as_type<char4>(qwu.x)), v0) + dot(float4(as_type<char4>(qwu.y)), v1)) +
+                        (dot(float4(as_type<char4>(qwu.z)), v2) + dot(float4(as_type<char4>(qwu.w)), v3));
       au0 = fma(psu, su0[g], au0);
     }
     if (nrows > 1) {
       const uint4 qw = wg0[size_t(n16) + v];
-      const float ps = (float(dot(half4(as_type<char4>(qw.x)), v0)) + float(dot(half4(as_type<char4>(qw.y)), v1))) +
-                       (float(dot(half4(as_type<char4>(qw.z)), v2)) + float(dot(half4(as_type<char4>(qw.w)), v3)));
+      const float ps = (dot(float4(as_type<char4>(qw.x)), v0) + dot(float4(as_type<char4>(qw.y)), v1)) +
+                       (dot(float4(as_type<char4>(qw.z)), v2) + dot(float4(as_type<char4>(qw.w)), v3));
       ag1 = fma(ps, sg0[size_t(p.groups) + g], ag1);
       const uint4 qwu = wu0[size_t(n16) + v];
-      const float psu = (float(dot(half4(as_type<char4>(qwu.x)), v0)) + float(dot(half4(as_type<char4>(qwu.y)), v1))) +
-                        (float(dot(half4(as_type<char4>(qwu.z)), v2)) + float(dot(half4(as_type<char4>(qwu.w)), v3)));
+      const float psu = (dot(float4(as_type<char4>(qwu.x)), v0) + dot(float4(as_type<char4>(qwu.y)), v1)) +
+                        (dot(float4(as_type<char4>(qwu.z)), v2) + dot(float4(as_type<char4>(qwu.w)), v3));
       au1 = fma(psu, su0[size_t(p.groups) + g], au1);
     }
     if (nrows > 2) {
       const uint4 qw = wg0[size_t(2 * n16) + v];
-      const float ps = (float(dot(half4(as_type<char4>(qw.x)), v0)) + float(dot(half4(as_type<char4>(qw.y)), v1))) +
-                       (float(dot(half4(as_type<char4>(qw.z)), v2)) + float(dot(half4(as_type<char4>(qw.w)), v3)));
+      const float ps = (dot(float4(as_type<char4>(qw.x)), v0) + dot(float4(as_type<char4>(qw.y)), v1)) +
+                       (dot(float4(as_type<char4>(qw.z)), v2) + dot(float4(as_type<char4>(qw.w)), v3));
       ag2 = fma(ps, sg0[size_t(2 * p.groups) + g], ag2);
       const uint4 qwu = wu0[size_t(2 * n16) + v];
-      const float psu = (float(dot(half4(as_type<char4>(qwu.x)), v0)) + float(dot(half4(as_type<char4>(qwu.y)), v1))) +
-                        (float(dot(half4(as_type<char4>(qwu.z)), v2)) + float(dot(half4(as_type<char4>(qwu.w)), v3)));
+      const float psu = (dot(float4(as_type<char4>(qwu.x)), v0) + dot(float4(as_type<char4>(qwu.y)), v1)) +
+                        (dot(float4(as_type<char4>(qwu.z)), v2) + dot(float4(as_type<char4>(qwu.w)), v3));
       au2 = fma(psu, su0[size_t(2 * p.groups) + g], au2);
     }
     if (nrows > 3) {
       const uint4 qw = wg0[size_t(3 * n16) + v];
-      const float ps = (float(dot(half4(as_type<char4>(qw.x)), v0)) + float(dot(half4(as_type<char4>(qw.y)), v1))) +
-                       (float(dot(half4(as_type<char4>(qw.z)), v2)) + float(dot(half4(as_type<char4>(qw.w)), v3)));
+      const float ps = (dot(float4(as_type<char4>(qw.x)), v0) + dot(float4(as_type<char4>(qw.y)), v1)) +
+                       (dot(float4(as_type<char4>(qw.z)), v2) + dot(float4(as_type<char4>(qw.w)), v3));
       ag3 = fma(ps, sg0[size_t(3 * p.groups) + g], ag3);
       const uint4 qwu = wu0[size_t(3 * n16) + v];
-      const float psu = (float(dot(half4(as_type<char4>(qwu.x)), v0)) + float(dot(half4(as_type<char4>(qwu.y)), v1))) +
-                        (float(dot(half4(as_type<char4>(qwu.z)), v2)) + float(dot(half4(as_type<char4>(qwu.w)), v3)));
+      const float psu = (dot(float4(as_type<char4>(qwu.x)), v0) + dot(float4(as_type<char4>(qwu.y)), v1)) +
+                        (dot(float4(as_type<char4>(qwu.z)), v2) + dot(float4(as_type<char4>(qwu.w)), v3));
       au3 = fma(psu, su0[size_t(3 * p.groups) + g], au3);
     }
   }
@@ -719,32 +719,32 @@ kernel void dense_q8_2r_batched_k(device const int8_t* w_q [[buffer(0)]],
     const int g = pow2g ? (c0 >> gshift) : (c0 / p.group);
     const uint4 qw0 = w0[v];
     const float sc0 = s0[g];
-    const half4 wa0 = half4(as_type<char4>(qw0.x)), wa1 = half4(as_type<char4>(qw0.y));
-    const half4 wa2 = half4(as_type<char4>(qw0.z)), wa3 = half4(as_type<char4>(qw0.w));
-    half4 wb0 = half4(0.0h), wb1 = half4(0.0h), wb2 = half4(0.0h), wb3 = half4(0.0h);
+    const float4 wa0 = float4(as_type<char4>(qw0.x)), wa1 = float4(as_type<char4>(qw0.y));
+    const float4 wa2 = float4(as_type<char4>(qw0.z)), wa3 = float4(as_type<char4>(qw0.w));
+    float4 wb0 = float4(0.0f), wb1 = float4(0.0f), wb2 = float4(0.0f), wb3 = float4(0.0f);
     float sc1 = 0.0f;
     if (has1) {
       const uint4 qw1 = w0[size_t(n16) + v];
       sc1 = s0[size_t(p.groups) + g];
-      wb0 = half4(as_type<char4>(qw1.x)); wb1 = half4(as_type<char4>(qw1.y));
-      wb2 = half4(as_type<char4>(qw1.z)); wb3 = half4(as_type<char4>(qw1.w));
+      wb0 = float4(as_type<char4>(qw1.x)); wb1 = float4(as_type<char4>(qw1.y));
+      wb2 = float4(as_type<char4>(qw1.z)); wb3 = float4(as_type<char4>(qw1.w));
     }
     for (int b = 0; b < nb; ++b) {
       device const uint16_t* xb = xsrc + size_t(b0 + b) * size_t(p.ldx) + c0;
       const uint4 xv0 = *reinterpret_cast<device const uint4*>(xb);
       const uint4 xv1 = *reinterpret_cast<device const uint4*>(xb + 8);
-      const half4 v0(half(as_type<float>(xv0.x << 16)), half(as_type<float>(xv0.x & 0xffff0000u)),
-                     half(as_type<float>(xv0.y << 16)), half(as_type<float>(xv0.y & 0xffff0000u)));
-      const half4 v1(half(as_type<float>(xv0.z << 16)), half(as_type<float>(xv0.z & 0xffff0000u)),
-                     half(as_type<float>(xv0.w << 16)), half(as_type<float>(xv0.w & 0xffff0000u)));
-      const half4 v2(half(as_type<float>(xv1.x << 16)), half(as_type<float>(xv1.x & 0xffff0000u)),
-                     half(as_type<float>(xv1.y << 16)), half(as_type<float>(xv1.y & 0xffff0000u)));
-      const half4 v3(half(as_type<float>(xv1.z << 16)), half(as_type<float>(xv1.z & 0xffff0000u)),
-                     half(as_type<float>(xv1.w << 16)), half(as_type<float>(xv1.w & 0xffff0000u)));
-      const float p0 = (float(dot(wa0, v0)) + float(dot(wa1, v1))) + (float(dot(wa2, v2)) + float(dot(wa3, v3)));
+      const float4 v0(as_type<float>(xv0.x << 16), as_type<float>(xv0.x & 0xffff0000u),
+                      as_type<float>(xv0.y << 16), as_type<float>(xv0.y & 0xffff0000u));
+      const float4 v1(as_type<float>(xv0.z << 16), as_type<float>(xv0.z & 0xffff0000u),
+                      as_type<float>(xv0.w << 16), as_type<float>(xv0.w & 0xffff0000u));
+      const float4 v2(as_type<float>(xv1.x << 16), as_type<float>(xv1.x & 0xffff0000u),
+                      as_type<float>(xv1.y << 16), as_type<float>(xv1.y & 0xffff0000u));
+      const float4 v3(as_type<float>(xv1.z << 16), as_type<float>(xv1.z & 0xffff0000u),
+                      as_type<float>(xv1.w << 16), as_type<float>(xv1.w & 0xffff0000u));
+      const float p0 = (dot(wa0, v0) + dot(wa1, v1)) + (dot(wa2, v2) + dot(wa3, v3));
       a0[b] = fma(p0, sc0, a0[b]);
       if (has1) {
-        const float p1 = (float(dot(wb0, v0)) + float(dot(wb1, v1))) + (float(dot(wb2, v2)) + float(dot(wb3, v3)));
+        const float p1 = (dot(wb0, v0) + dot(wb1, v1)) + (dot(wb2, v2) + dot(wb3, v3));
         a1[b] = fma(p1, sc1, a1[b]);
       }
     }
@@ -791,27 +791,27 @@ kernel void dense_bf16_batched_k(device const uint16_t* w [[buffer(0)]],
   float accu[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
   for (int v = lane; v < n8; v += 32) {
     const uint4 wv = reinterpret_cast<device const uint4*>(wr)[v];
-    const half4 w0(half(as_type<float>(wv.x << 16)), half(as_type<float>(wv.x & 0xffff0000u)),
-                   half(as_type<float>(wv.y << 16)), half(as_type<float>(wv.y & 0xffff0000u)));
-    const half4 w1(half(as_type<float>(wv.z << 16)), half(as_type<float>(wv.z & 0xffff0000u)),
-                   half(as_type<float>(wv.w << 16)), half(as_type<float>(wv.w & 0xffff0000u)));
-    half4 wu0 = half4(0.0h), wu1 = half4(0.0h);
+    const float4 w0(as_type<float>(wv.x << 16), as_type<float>(wv.x & 0xffff0000u),
+                    as_type<float>(wv.y << 16), as_type<float>(wv.y & 0xffff0000u));
+    const float4 w1(as_type<float>(wv.z << 16), as_type<float>(wv.z & 0xffff0000u),
+                    as_type<float>(wv.w << 16), as_type<float>(wv.w & 0xffff0000u));
+    float4 wu0 = float4(0.0f), wu1 = float4(0.0f);
     if (glu) {
       const uint4 wuv = reinterpret_cast<device const uint4*>(wur)[v];
-      wu0 = half4(half(as_type<float>(wuv.x << 16)), half(as_type<float>(wuv.x & 0xffff0000u)),
-                  half(as_type<float>(wuv.y << 16)), half(as_type<float>(wuv.y & 0xffff0000u)));
-      wu1 = half4(half(as_type<float>(wuv.z << 16)), half(as_type<float>(wuv.z & 0xffff0000u)),
-                  half(as_type<float>(wuv.w << 16)), half(as_type<float>(wuv.w & 0xffff0000u)));
+      wu0 = float4(as_type<float>(wuv.x << 16), as_type<float>(wuv.x & 0xffff0000u),
+                   as_type<float>(wuv.y << 16), as_type<float>(wuv.y & 0xffff0000u));
+      wu1 = float4(as_type<float>(wuv.z << 16), as_type<float>(wuv.z & 0xffff0000u),
+                   as_type<float>(wuv.w << 16), as_type<float>(wuv.w & 0xffff0000u));
     }
     const int c0 = v << 3;
     for (int b = 0; b < nb; ++b) {
       const uint4 xv = *reinterpret_cast<device const uint4*>(x + size_t(b0 + b) * size_t(p.ldx) + c0);
-      const half4 x0(half(as_type<float>(xv.x << 16)), half(as_type<float>(xv.x & 0xffff0000u)),
-                     half(as_type<float>(xv.y << 16)), half(as_type<float>(xv.y & 0xffff0000u)));
-      const half4 x1(half(as_type<float>(xv.z << 16)), half(as_type<float>(xv.z & 0xffff0000u)),
-                     half(as_type<float>(xv.w << 16)), half(as_type<float>(xv.w & 0xffff0000u)));
-      acc[b] += float(dot(w0, x0)) + float(dot(w1, x1));
-      if (glu) accu[b] += float(dot(wu0, x0)) + float(dot(wu1, x1));
+      const float4 x0(as_type<float>(xv.x << 16), as_type<float>(xv.x & 0xffff0000u),
+                      as_type<float>(xv.y << 16), as_type<float>(xv.y & 0xffff0000u));
+      const float4 x1(as_type<float>(xv.z << 16), as_type<float>(xv.z & 0xffff0000u),
+                      as_type<float>(xv.w << 16), as_type<float>(xv.w & 0xffff0000u));
+      acc[b] += dot(w0, x0) + dot(w1, x1);
+      if (glu) accu[b] += dot(wu0, x0) + dot(wu1, x1);
     }
   }
   for (int b = 0; b < nb; ++b) {
@@ -883,12 +883,12 @@ kernel void dense_q8_bf16_gemm8x16_k128_k(device const int8_t* w_q [[buffer(0)]]
     }
     if (valid_w) {
       const int g = pow2g ? ((k0 + wc) >> gshift) : ((k0 + wc) / p.group);
-      const half sc = half(srow[g]);
+      const float sc = srow[g];
       const uint4 qw = *reinterpret_cast<device const uint4*>(wrow + size_t(k0 + wc));
-      wdst[0] = half4(as_type<char4>(qw.x)) * sc;
-      wdst[1] = half4(as_type<char4>(qw.y)) * sc;
-      wdst[2] = half4(as_type<char4>(qw.z)) * sc;
-      wdst[3] = half4(as_type<char4>(qw.w)) * sc;
+      wdst[0] = half4(float4(as_type<char4>(qw.x)) * sc);
+      wdst[1] = half4(float4(as_type<char4>(qw.y)) * sc);
+      wdst[2] = half4(float4(as_type<char4>(qw.z)) * sc);
+      wdst[3] = half4(float4(as_type<char4>(qw.w)) * sc);
     } else {
       wdst[0] = half4(0.0h); wdst[1] = half4(0.0h); wdst[2] = half4(0.0h); wdst[3] = half4(0.0h);
     }
@@ -973,12 +973,12 @@ kernel void dense_q8_bf16_gemm8x32_k(device const int8_t* w_q [[buffer(0)]],
     }
     if (valid_w) {
       const int g = pow2g ? ((k0 + wc) >> gshift) : ((k0 + wc) / p.group);
-      const half sc = half(w_scales[size_t(n0 + wr) * size_t(p.groups) + size_t(g)]);
+      const float sc = w_scales[size_t(n0 + wr) * size_t(p.groups) + size_t(g)];
       const uint4 qw = *reinterpret_cast<device const uint4*>(w_q + size_t(n0 + wr) * size_t(p.k) + size_t(k0 + wc));
-      wdst[0] = half4(as_type<char4>(qw.x)) * sc;
-      wdst[1] = half4(as_type<char4>(qw.y)) * sc;
-      wdst[2] = half4(as_type<char4>(qw.z)) * sc;
-      wdst[3] = half4(as_type<char4>(qw.w)) * sc;
+      wdst[0] = half4(float4(as_type<char4>(qw.x)) * sc);
+      wdst[1] = half4(float4(as_type<char4>(qw.y)) * sc);
+      wdst[2] = half4(float4(as_type<char4>(qw.z)) * sc);
+      wdst[3] = half4(float4(as_type<char4>(qw.w)) * sc);
     } else {
       wdst[0] = half4(0.0h); wdst[1] = half4(0.0h); wdst[2] = half4(0.0h); wdst[3] = half4(0.0h);
     }
@@ -1070,12 +1070,12 @@ kernel void dense_q8_bf16_gemm_k(device const int8_t* w_q [[buffer(0)]],
       threadgroup half4* dst4 = reinterpret_cast<threadgroup half4*>(&sm.ld.ws[wr][wc]);
       if (n0 + wr < p.n) {
         const int g = pow2g ? ((k0 + wc) >> gshift) : ((k0 + wc) / p.group);
-        const half sc = half(w_scales[size_t(n0 + wr) * size_t(p.groups) + size_t(g)]);
+        const float sc = w_scales[size_t(n0 + wr) * size_t(p.groups) + size_t(g)];
         const uint4 qw = *reinterpret_cast<device const uint4*>(w_q + size_t(n0 + wr) * size_t(p.k) + size_t(k0 + wc));
-        dst4[0] = half4(as_type<char4>(qw.x)) * sc;
-        dst4[1] = half4(as_type<char4>(qw.y)) * sc;
-        dst4[2] = half4(as_type<char4>(qw.z)) * sc;
-        dst4[3] = half4(as_type<char4>(qw.w)) * sc;
+        dst4[0] = half4(float4(as_type<char4>(qw.x)) * sc);
+        dst4[1] = half4(float4(as_type<char4>(qw.y)) * sc);
+        dst4[2] = half4(float4(as_type<char4>(qw.z)) * sc);
+        dst4[3] = half4(float4(as_type<char4>(qw.w)) * sc);
       } else {
         dst4[0] = half4(0.0h); dst4[1] = half4(0.0h); dst4[2] = half4(0.0h); dst4[3] = half4(0.0h);
       }
@@ -1179,12 +1179,12 @@ kernel void dense_q8_bf16_gemm32_k(device const int8_t* w_q [[buffer(0)]],
       threadgroup half4* dst4 = reinterpret_cast<threadgroup half4*>(&sm.ld.ws[wr][wc]);
       if (n0 + wr < p.n) {
         const int g = pow2g ? ((k0 + wc) >> gshift) : ((k0 + wc) / p.group);
-        const half sc = half(w_scales[size_t(n0 + wr) * size_t(p.groups) + size_t(g)]);
+        const float sc = w_scales[size_t(n0 + wr) * size_t(p.groups) + size_t(g)];
         const uint4 qw = *reinterpret_cast<device const uint4*>(w_q + size_t(n0 + wr) * size_t(p.k) + size_t(k0 + wc));
-        dst4[0] = half4(as_type<char4>(qw.x)) * sc;
-        dst4[1] = half4(as_type<char4>(qw.y)) * sc;
-        dst4[2] = half4(as_type<char4>(qw.z)) * sc;
-        dst4[3] = half4(as_type<char4>(qw.w)) * sc;
+        dst4[0] = half4(float4(as_type<char4>(qw.x)) * sc);
+        dst4[1] = half4(float4(as_type<char4>(qw.y)) * sc);
+        dst4[2] = half4(float4(as_type<char4>(qw.z)) * sc);
+        dst4[3] = half4(float4(as_type<char4>(qw.w)) * sc);
       } else {
         dst4[0] = half4(0.0h); dst4[1] = half4(0.0h); dst4[2] = half4(0.0h); dst4[3] = half4(0.0h);
       }
@@ -1407,14 +1407,14 @@ kernel void dense_q8_gemm_k(device const int8_t* w_q [[buffer(0)]],
       if (n0 + wr < p.n) {
         const bool pow2g = (p.group & (p.group - 1)) == 0;
         const int g = pow2g ? ((k0 + wc) >> int(ctz(uint32_t(p.group)))) : ((k0 + wc) / p.group);
-        const half sc = half(w_scales[size_t(n0 + wr) * size_t(p.groups) + size_t(g)]);
+        const float sc = w_scales[size_t(n0 + wr) * size_t(p.groups) + size_t(g)];
         const uint4 qw = *reinterpret_cast<device const uint4*>(w_q + size_t(n0 + wr) * size_t(p.k) + size_t(k0 + wc));
         const char4 q0 = as_type<char4>(qw.x), q1 = as_type<char4>(qw.y);
         const char4 q2 = as_type<char4>(qw.z), q3 = as_type<char4>(qw.w);
-        dst4[0] = half4(q0) * sc;
-        dst4[1] = half4(q1) * sc;
-        dst4[2] = half4(q2) * sc;
-        dst4[3] = half4(q3) * sc;
+        dst4[0] = half4(float4(q0) * sc);
+        dst4[1] = half4(float4(q1) * sc);
+        dst4[2] = half4(float4(q2) * sc);
+        dst4[3] = half4(float4(q3) * sc);
       } else {
         dst4[0] = half4(0.0h); dst4[1] = half4(0.0h); dst4[2] = half4(0.0h); dst4[3] = half4(0.0h);
       }
@@ -2327,17 +2327,48 @@ HostEpilogue pack_ep(const Epilogue& e) {
 
 }  // namespace
 
-Status gemv(backend::Stream& s, const GemvArgs& a, const GemvConfig&) {
+Status gemv(backend::Stream& s, const GemvArgs& a, const GemvConfig& cfg) {
   if (!a.w.data || !a.x || !a.y || a.w.n <= 0 || a.w.k <= 0 || a.batch <= 0)
     return invalid_argument("metal dense::gemv: bad arguments");
+  if ((reinterpret_cast<uintptr_t>(a.w.data) & 15) != 0)
+    return invalid_argument("metal dense::gemv: weight data must be 16-byte aligned");
+  if ((a.w.k % 16) != 0)
+    return invalid_argument("metal dense::gemv: K must be a multiple of 16");
+  if (a.ldx != 0 && (a.ldx < a.w.k || (a.ldx % 4) != 0))
+    return invalid_argument("metal dense::gemv: ldx must be >= K and a multiple of 4");
+  if (a.ldy != 0 && a.ldy < a.w.n)
+    return invalid_argument("metal dense::gemv: ldy must be >= N");
   const bool glu = a.ep.glu != GluKind::kNone;
   if (glu && !a.w_up.data) return invalid_argument("metal dense::gemv: GLU requires w_up");
+  if (glu && (reinterpret_cast<uintptr_t>(a.w_up.data) & 15) != 0)
+    return invalid_argument("metal dense::gemv: w_up data must be 16-byte aligned");
+  if (a.w.type == WeightType::kQ8) {
+    TS_RETURN_IF_ERROR(check_q8_shape(a.w.n, a.w.k, a.w.group));
+    if (!a.w.scales) return invalid_argument("metal dense::gemv: kQ8 requires scales");
+    if (glu && (a.w_up.type != WeightType::kQ8 || !a.w_up.scales || a.w_up.group != a.w.group ||
+                a.w_up.n != a.w.n || a.w_up.k != a.w.k))
+      return invalid_argument("metal dense::gemv: kQ8 GLU requires matching kQ8 w_up");
+  }
   if (a.w.type == WeightType::kQ6) {
     if (!a.w.scales || (a.w.k % kQ6Group) != 0 || a.w.group != kQ6Group)
       return invalid_argument("metal dense::gemv: kQ6 requires scales, K %% 128 == 0, group == 128");
     if (glu && (a.w_up.type != WeightType::kQ6 || !a.w_up.scales || a.w_up.group != kQ6Group ||
                 a.w_up.n != a.w.n || a.w_up.k != a.w.k))
       return invalid_argument("metal dense::gemv: kQ6 GLU requires matching kQ6 w_up");
+  }
+  if (cfg.lanes_per_row != 0 &&
+      (cfg.lanes_per_row < 4 || cfg.lanes_per_row > 32 || (cfg.lanes_per_row & (cfg.lanes_per_row - 1)) != 0))
+    return invalid_argument("metal dense::gemv: lanes_per_row must be a power of two in [4, 32]");
+  if (cfg.ksplit != 0 && (cfg.ksplit < 1 || cfg.ksplit > 8 || (cfg.ksplit & (cfg.ksplit - 1)) != 0))
+    return invalid_argument("metal dense::gemv: ksplit must be 1, 2, 4 or 8");
+  const int eff_ldx = a.ldx ? a.ldx : a.w.k;
+  if (cfg.path == GemvPath::kWmma) {
+    const bool wmma_ok = a.w.type == WeightType::kQ8 && (a.x_type == DType::kF16 || a.x_type == DType::kBF16) &&
+                         (a.w.k % 64) == 0 && (a.w.group == 0 || a.w.group >= 64) &&
+                         (reinterpret_cast<uintptr_t>(a.x) & 15) == 0 && (eff_ldx % 8) == 0;
+    if (!wmma_ok)
+      return invalid_argument("metal dense::gemv: the WMMA path needs q8 weights, f16/bf16 x, K %% 64 == 0, "
+                              "group 0 or >= 64, 16-byte aligned x rows");
   }
 
   struct alignas(16) Params {

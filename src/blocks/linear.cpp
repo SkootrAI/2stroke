@@ -75,6 +75,9 @@ Status linear(backend::Stream& s, const LinearArgs& a) {
     f.ldy = a.ldy;
     f.residual = a.residual;
     f.ld_residual = a.ld_residual;
+#if defined(TWOSTROKE_HAVE_HIP)
+    f.fp8_prefill_scratch = a.fp8_prefill_scratch;
+#endif
     const bool decode = a.path == LinearPath::kGemv || (a.path == LinearPath::kAuto && a.tokens <= decode_auto_tokens(device_arch(s)));
     return decode ? fp8_gemv(s, f) : fp8_gemm(s, f);
   }

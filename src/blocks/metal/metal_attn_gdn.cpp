@@ -1,6 +1,7 @@
 // Apple Metal implementations of paged attention (FP16 KV) and Gated DeltaNet (GDN).
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 #include "backend/metal/metal_backend.h"
@@ -178,7 +179,7 @@ inline KvPlace kv_place(constant AttnParams& p, bool is_v, int g, int slot) {
 
 inline int kv_block_id(device const int32_t* table, constant AttnParams& p, int seq, int pos) {
   const int idx = pos >> 4;  // kKvBlockTokens == 16
-  if (idx >= p.blocks_per_seq) return -1;
+  if (idx < 0 || idx >= p.blocks_per_seq) return -1;
   const int id = table[(size_t(seq) * p.layers + p.layer) * p.blocks_per_seq + idx];
   return (id >= 0 && id < p.num_blocks) ? id : -1;
 }
@@ -565,9 +566,9 @@ kernel void attn_compute_k(device const uint16_t* qkv [[buffer(0)]],
 
 // Fast vectorized turbo4 (INT4S + E5M3) 16-channel decode helper: 1 uint2 load + 1 E5M3 scale decode -> 16 floats!
 inline void kv_decode_turbo4_16(device const uint8_t* codes_base, device const uint8_t* scales_base,
-                                int slot, int grp, threadgroup float* dst16) {
-  const uint2 raw = *reinterpret_cast<device const uint2*>(codes_base + size_t(slot) * 64u + size_t(grp) * 8u);
-  const float sc = kv_e5m3_decode(uint32_t(scales_base[size_t(slot) * 8u + size_t(grp)]));
+                                int slot, int grp, threadgroup float* dst16, int groups = 8) {
+  const uint2 raw = *reinterpret_cast<device const uint2*>(codes_base + (size_t(slot) * groups + size_t(grp)) * 8u);
+  const float sc = kv_e5m3_decode(uint32_t(scales_base[size_t(slot) * groups + size_t(grp)]));
   const uint32_t w0 = raw.x, w1 = raw.y;
   dst16[0] = kv_int4_decode(w0 & 15u) * sc;
   dst16[1] = kv_int4_decode((w0 >> 4) & 15u) * sc;
@@ -614,7 +615,8 @@ inline void kv_decode_turbo4_16_h(device const uint8_t* codes_base, device const
 // 1 TG per (kv_head, stripe, token), gqa SIMDs sharing one KV block decode (8 slots/barrier for d=128 turbo4, 4 otherwise).
 // Cuts KV DRAM reads by gqa-x, block_table lookups by 16x, and turbo4 scale decodes by 16x.
 // Grid: (kv_heads, 16, tokens), TG: gqa * 32.
-kernel void attn_decode_gqa_k(device const uint16_t* qkv [[buffer(0)]],
+template <bool Turbo256>
+kernel void attn_decode_gqa_impl(device const uint16_t* qkv [[buffer(0)]],
                               device const uint16_t* q_gain [[buffer(1)]],
                               device const uint64_t* rope [[buffer(2)]],
                               device const int32_t* tok_row [[buffer(3)]],
@@ -633,14 +635,14 @@ kernel void attn_decode_gqa_k(device const uint16_t* qkv [[buffer(0)]],
   const int t = int(bid.z);
   const int warp = int(tid >> 5);
   const int lane = int(tid & 31u);
-  const int gqa = p.heads / p.kv_heads;
+  const int gqa = Turbo256 ? 8 : p.heads / p.kv_heads;
   const int tg_threads = gqa * 32;
   const int hq = g * gqa + warp;
   if (g >= p.kv_heads || warp >= gqa || stripe >= kStripes || t >= p.tokens) return;
-  const int d = p.head_dim;
+  const int d = Turbo256 ? 256 : p.head_dim;
   const size_t part_stride = size_t(d + 2);
   const size_t part_base = ((size_t(t) * size_t(p.heads) + size_t(hq)) * size_t(kStripes) + size_t(stripe)) * part_stride;
-  const int row = p.decode ? t : tok_row[t];
+  const int row = (Turbo256 || p.decode) ? t : tok_row[t];
   if (row < 0 || row >= p.rows) {
     if (lane == 0) {
       part_mlo[part_base + 0] = -INFINITY;
@@ -718,8 +720,8 @@ kernel void attn_decode_gqa_k(device const uint16_t* qkv [[buffer(0)]],
   for (int e = 0; e < elems; ++e) {
     const int c = e * 32 + lane;
     float qx = sm.q_s[warp][c];
-    if (p.use_pair_scales) qx *= pair_scales[c];
-    if (p.use_hadamard) qx = kv_fwht32(qx, c);
+    if (!Turbo256 && p.use_pair_scales) qx *= pair_scales[c];
+    if (Turbo256 || p.use_hadamard) qx = kv_fwht32(qx, c);
     q_reg[e] = qx;
     o_reg[e] = 0.0f;
   }
@@ -785,12 +787,23 @@ kernel void attn_decode_gqa_k(device const uint16_t* qkv [[buffer(0)]],
           const int j = idx >> d_shift;
           const int c = idx & d_mask;
           const int slot = sb + j;
-          const KvPlace kpl = kv_place(p, false, g, slot);
-          const KvPlace vpl = kv_place(p, true, g, slot);
-          const float k_gscale = (p.k_f32_b > 0) ? *reinterpret_cast<device const float*>(bptr + kpl.f32) : 1.0f;
-          const float v_gscale = (p.v_f32_b > 0) ? *reinterpret_cast<device const float*>(bptr + vpl.f32) : 1.0f;
-          sm.kv4.k_s[j][c] = kv_decode_elem(bptr, kpl, p.k_part, c) * k_gscale;
-          sm.kv4.v_s[j][c] = kv_decode_elem(bptr, vpl, p.v_part, c) * v_gscale;
+          if (Turbo256) {
+            // K then V codes (128 bytes/slot), followed by K then V scales (16 bytes/slot).
+            const size_t idx_k = g_base + size_t(slot);
+            const size_t idx_v = n_slots + idx_k;
+            const size_t scales = n_slots * 256u;
+            const KvPlace kpl = {idx_k * 128u, scales + idx_k * 16u, 0u};
+            const KvPlace vpl = {idx_v * 128u, scales + idx_v * 16u, 0u};
+            sm.kv4.k_s[j][c] = kv_decode_elem(bptr, kpl, 2, c);
+            sm.kv4.v_s[j][c] = kv_decode_elem(bptr, vpl, 2, c);
+          } else {
+            const KvPlace kpl = kv_place(p, false, g, slot);
+            const KvPlace vpl = kv_place(p, true, g, slot);
+            const float k_gscale = (p.k_f32_b > 0) ? *reinterpret_cast<device const float*>(bptr + kpl.f32) : 1.0f;
+            const float v_gscale = (p.v_f32_b > 0) ? *reinterpret_cast<device const float*>(bptr + vpl.f32) : 1.0f;
+            sm.kv4.k_s[j][c] = kv_decode_elem(bptr, kpl, p.k_part, c) * k_gscale;
+            sm.kv4.v_s[j][c] = kv_decode_elem(bptr, vpl, p.v_part, c) * v_gscale;
+          }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -823,9 +836,22 @@ kernel void attn_decode_gqa_k(device const uint16_t* qkv [[buffer(0)]],
   }
 }
 
-// Multi-token (2 verify tokens/TG, zero-spill scalar registers) striped block-contiguous GQA decode attention (d=128).
-// Shares 1 KV block load across gqa query heads x 2 tokens while keeping Q/O 100% in registers (no stack spill!).
+template [[host_name("attn_decode_gqa_k")]]
+kernel void attn_decode_gqa_impl<false>(
+    device const uint16_t*, device const uint16_t*, device const uint64_t*, device const int32_t*,
+    device const int32_t*, device const int32_t*, device const int32_t*, device const uint8_t*,
+    device float*, device const float*, constant AttnParams&, uint, uint3);
+
+template [[host_name("attn_decode_gqa_fix_k")]]
+kernel void attn_decode_gqa_impl<true>(
+    device const uint16_t*, device const uint16_t*, device const uint64_t*, device const int32_t*,
+    device const int32_t*, device const int32_t*, device const int32_t*, device const uint8_t*,
+    device float*, device const float*, constant AttnParams&, uint, uint3);
+
+// Two verify tokens share a KV decode across all GQA heads. Specialize the
+// register tiles at compile time and keep the shared-memory footprint at 8 KB.
 // Grid: (kv_heads, 16, ceil(tokens / 2)), TG: gqa * 32.
+template<int d>
 kernel void attn_decode_gqa_multi2_k(device const uint16_t* qkv [[buffer(0)]],
                                      device const uint16_t* q_gain [[buffer(1)]],
                                      device const uint64_t* rope [[buffer(2)]],
@@ -851,7 +877,9 @@ kernel void attn_decode_gqa_multi2_k(device const uint16_t* qkv [[buffer(0)]],
   const int hq = g * gqa + warp;
   if (g >= p.kv_heads || warp >= gqa || stripe >= kStripes || t0 >= p.tokens) return;
 
-  constexpr int d = 128;
+  constexpr int elems = d / 32;
+  constexpr int groups = d / 16;
+  constexpr int batch = 1024 / d;
   const size_t part_stride = size_t(d + 2);
   const size_t pb0 = ((size_t(t0) * size_t(p.heads) + size_t(hq)) * size_t(kStripes) + size_t(stripe)) * part_stride;
   const size_t pb1 = ((size_t(t0 + 1) * size_t(p.heads) + size_t(hq)) * size_t(kStripes) + size_t(stripe)) * part_stride;
@@ -893,40 +921,45 @@ kernel void attn_decode_gqa_multi2_k(device const uint16_t* qkv [[buffer(0)]],
   }
 
   threadgroup union {
-    float q_s[8][128];
+    float q_s[8][d];
     struct {
-      float k_s[8][128];
-      float v_s[8][128];
-    } kv8;
+      float k_s[batch][d];
+      float v_s[batch][d];
+    } kv;
   } sm;
 
   const int rdim = p.rot_dim > 0 ? p.rot_dim : d;
   const int half_r = rdim >> 1;
 
-  // Token 0 Q prep into scalar registers q0_0..q0_3.
-  float q0_0, q0_1, q0_2, q0_3;
-  {
-    device const uint16_t* qsrc = qkv + size_t(t0) * p.qkv_ld + p.q_off + hq * d;
-    const float v0 = bf16_to_f32(qsrc[lane]);
-    const float v1 = bf16_to_f32(qsrc[32 + lane]);
-    const float v2 = bf16_to_f32(qsrc[64 + lane]);
-    const float v3 = bf16_to_f32(qsrc[96 + lane]);
-    sm.q_s[warp][lane] = v0;
-    sm.q_s[warp][32 + lane] = v1;
-    sm.q_s[warp][64 + lane] = v2;
-    sm.q_s[warp][96 + lane] = v3;
+  float q[2][elems] = {};
+  float o[2][elems] = {};
+  float m[2] = {-INFINITY, -INFINITY};
+  float l[2] = {};
+  const int pos[2] = {qpos0, qpos1};
+  const int start[2] = {ks0, ks1};
+  #pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    if (i == 1 && !has1) break;
+    device const uint16_t* qsrc = qkv + size_t(t0 + i) * p.qkv_ld + p.q_off + hq * d;
+    float qss = 0.0f;
+    // Preserve the original reduction order for each head dimension.
+    for (int e = 0; e < elems; ++e) {
+      const int c = (d == 128 ? elems - 1 - e : e) * 32 + lane;
+      const float v = bf16_to_f32(qsrc[c]);
+      sm.q_s[warp][c] = v;
+      qss = fma(v, v, qss);
+    }
     if (p.has_q_gain) {
-      const float qss = simd_sum(fma(v0, v0, fma(v1, v1, fma(v2, v2, v3 * v3))));
-      const float q_inv = rsqrt(qss / float(d) + p.norm_eps);
-      sm.q_s[warp][lane] *= q_inv * (bf16_to_f32(q_gain[lane]) + p.norm_gain_bias);
-      sm.q_s[warp][32 + lane] *= q_inv * (bf16_to_f32(q_gain[32 + lane]) + p.norm_gain_bias);
-      sm.q_s[warp][64 + lane] *= q_inv * (bf16_to_f32(q_gain[64 + lane]) + p.norm_gain_bias);
-      sm.q_s[warp][96 + lane] *= q_inv * (bf16_to_f32(q_gain[96 + lane]) + p.norm_gain_bias);
+      const float inv = rsqrt(simd_sum(qss) / float(d) + p.norm_eps);
+      for (int e = 0; e < elems; ++e) {
+        const int c = e * 32 + lane;
+        sm.q_s[warp][c] *= inv * (bf16_to_f32(q_gain[c]) + p.norm_gain_bias);
+      }
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
     for (int pair = lane; pair < half_r; pair += 32) {
       float cv, sv;
-      rope_sincos(rope[pair], qpos0, cv, sv);
+      rope_sincos(rope[pair], pos[i], cv, sv);
       const int i0 = p.rope_half ? pair : (pair * 2);
       const int i1 = p.rope_half ? (pair + half_r) : (pair * 2 + 1);
       const float x0 = sm.q_s[warp][i0], x1 = sm.q_s[warp][i1];
@@ -934,79 +967,16 @@ kernel void attn_decode_gqa_multi2_k(device const uint16_t* qkv [[buffer(0)]],
       sm.q_s[warp][i1] = x1 * cv + x0 * sv;
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    q0_0 = sm.q_s[warp][lane];
-    q0_1 = sm.q_s[warp][32 + lane];
-    q0_2 = sm.q_s[warp][64 + lane];
-    q0_3 = sm.q_s[warp][96 + lane];
-    if (p.use_pair_scales) {
-      q0_0 *= pair_scales[lane];
-      q0_1 *= pair_scales[32 + lane];
-      q0_2 *= pair_scales[64 + lane];
-      q0_3 *= pair_scales[96 + lane];
-    }
-    if (p.use_hadamard) {
-      q0_0 = kv_fwht32(q0_0, lane);
-      q0_1 = kv_fwht32(q0_1, 32 + lane);
-      q0_2 = kv_fwht32(q0_2, 64 + lane);
-      q0_3 = kv_fwht32(q0_3, 96 + lane);
+    for (int e = 0; e < elems; ++e) {
+      const int c = e * 32 + lane;
+      float v = sm.q_s[warp][c];
+      if (p.use_pair_scales) v *= pair_scales[c];
+      if (p.use_hadamard) v = kv_fwht32(v, c);
+      q[i][e] = v;
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
-  }
-
-  // Token 1 Q prep into scalar registers q1_0..q1_3.
-  float q1_0 = 0.0f, q1_1 = 0.0f, q1_2 = 0.0f, q1_3 = 0.0f;
-  if (has1) {
-    device const uint16_t* qsrc = qkv + size_t(t0 + 1) * p.qkv_ld + p.q_off + hq * d;
-    const float v0 = bf16_to_f32(qsrc[lane]);
-    const float v1 = bf16_to_f32(qsrc[32 + lane]);
-    const float v2 = bf16_to_f32(qsrc[64 + lane]);
-    const float v3 = bf16_to_f32(qsrc[96 + lane]);
-    sm.q_s[warp][lane] = v0;
-    sm.q_s[warp][32 + lane] = v1;
-    sm.q_s[warp][64 + lane] = v2;
-    sm.q_s[warp][96 + lane] = v3;
-    if (p.has_q_gain) {
-      const float qss = simd_sum(fma(v0, v0, fma(v1, v1, fma(v2, v2, v3 * v3))));
-      const float q_inv = rsqrt(qss / float(d) + p.norm_eps);
-      sm.q_s[warp][lane] *= q_inv * (bf16_to_f32(q_gain[lane]) + p.norm_gain_bias);
-      sm.q_s[warp][32 + lane] *= q_inv * (bf16_to_f32(q_gain[32 + lane]) + p.norm_gain_bias);
-      sm.q_s[warp][64 + lane] *= q_inv * (bf16_to_f32(q_gain[64 + lane]) + p.norm_gain_bias);
-      sm.q_s[warp][96 + lane] *= q_inv * (bf16_to_f32(q_gain[96 + lane]) + p.norm_gain_bias);
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    for (int pair = lane; pair < half_r; pair += 32) {
-      float cv, sv;
-      rope_sincos(rope[pair], qpos1, cv, sv);
-      const int i0 = p.rope_half ? pair : (pair * 2);
-      const int i1 = p.rope_half ? (pair + half_r) : (pair * 2 + 1);
-      const float x0 = sm.q_s[warp][i0], x1 = sm.q_s[warp][i1];
-      sm.q_s[warp][i0] = x0 * cv - x1 * sv;
-      sm.q_s[warp][i1] = x1 * cv + x0 * sv;
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    q1_0 = sm.q_s[warp][lane];
-    q1_1 = sm.q_s[warp][32 + lane];
-    q1_2 = sm.q_s[warp][64 + lane];
-    q1_3 = sm.q_s[warp][96 + lane];
-    if (p.use_pair_scales) {
-      q1_0 *= pair_scales[lane];
-      q1_1 *= pair_scales[32 + lane];
-      q1_2 *= pair_scales[64 + lane];
-      q1_3 *= pair_scales[96 + lane];
-    }
-    if (p.use_hadamard) {
-      q1_0 = kv_fwht32(q1_0, lane);
-      q1_1 = kv_fwht32(q1_1, 32 + lane);
-      q1_2 = kv_fwht32(q1_2, 64 + lane);
-      q1_3 = kv_fwht32(q1_3, 96 + lane);
-    }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  float o0_0 = 0.0f, o0_1 = 0.0f, o0_2 = 0.0f, o0_3 = 0.0f;
-  float o1_0 = 0.0f, o1_1 = 0.0f, o1_2 = 0.0f, o1_3 = 0.0f;
-  float m0 = -INFINITY, m1 = -INFINITY;
-  float l0 = 0.0f, l1 = 0.0f;
 
   device const int32_t* bt_layer = block_table + (size_t(seq) * size_t(p.layers) + size_t(p.layer)) * size_t(p.blocks_per_seq);
   const bool fast_turbo4 = (p.k_part == 2 && p.v_part == 2 && p.k_f32_b == 0 && p.v_f32_b == 0);
@@ -1021,99 +991,93 @@ kernel void attn_decode_gqa_multi2_k(device const uint16_t* qkv [[buffer(0)]],
     const int s0 = (bidx == blk_start) ? (min_kstart & 15) : 0;
     const int s1 = (bidx == blk_end) ? (max_qpos & 15) : 15;
     const bool interior = (bidx > blk_int_lo && bidx < blk_int_hi);
-    device const uint8_t* kc_base = bptr + g_base * 64u;
-    device const uint8_t* vc_base = bptr + (n_slots + g_base) * 64u;
-    device const uint8_t* ks_base = bptr + n_slots * 128u + g_base * 8u;
-    device const uint8_t* vs_base = bptr + n_slots * 128u + (n_slots + g_base) * 8u;
+    device const uint8_t* kc_base = bptr + g_base * (d / 2);
+    device const uint8_t* vc_base = bptr + (n_slots + g_base) * (d / 2);
+    device const uint8_t* ks_base = bptr + n_slots * d + g_base * groups;
+    device const uint8_t* vs_base = bptr + n_slots * d + (n_slots + g_base) * groups;
 
-    for (int sb = s0; sb <= s1; sb += 8) {
-      const int ntok = min(8, s1 - sb + 1);
+    for (int sb = s0; sb <= s1; sb += batch) {
+      const int ntok = min(batch, s1 - sb + 1);
       if (fast_turbo4) {
-        const int n_jobs = ntok * 8;
+        const int n_jobs = ntok * groups;
         for (int idx = int(tid); idx < n_jobs * 2; idx += tg_threads) {
           const bool is_v = idx >= n_jobs;
           const int u = is_v ? (idx - n_jobs) : idx;
-          const int j = u >> 3;
-          const int grp = u & 7;
-          if (!is_v) kv_decode_turbo4_16(kc_base, ks_base, sb + j, grp, &sm.kv8.k_s[j][grp * 16]);
-          else kv_decode_turbo4_16(vc_base, vs_base, sb + j, grp, &sm.kv8.v_s[j][grp * 16]);
+          const int j = u / groups;
+          const int grp = u % groups;
+          if (!is_v) kv_decode_turbo4_16(kc_base, ks_base, sb + j, grp, &sm.kv.k_s[j][grp * 16], groups);
+          else kv_decode_turbo4_16(vc_base, vs_base, sb + j, grp, &sm.kv.v_s[j][grp * 16], groups);
         }
       } else {
         const int total = ntok * d;
         for (int idx = int(tid); idx < total; idx += tg_threads) {
-          const int j = idx >> 7;
-          const int c = idx & 127;
+          const int j = idx / d;
+          const int c = idx % d;
           const int slot = sb + j;
           const KvPlace kpl = kv_place(p, false, g, slot);
           const KvPlace vpl = kv_place(p, true, g, slot);
           const float k_gscale = (p.k_f32_b > 0) ? *reinterpret_cast<device const float*>(bptr + kpl.f32) : 1.0f;
           const float v_gscale = (p.v_f32_b > 0) ? *reinterpret_cast<device const float*>(bptr + vpl.f32) : 1.0f;
-          sm.kv8.k_s[j][c] = kv_decode_elem(bptr, kpl, p.k_part, c) * k_gscale;
-          sm.kv8.v_s[j][c] = kv_decode_elem(bptr, vpl, p.v_part, c) * v_gscale;
+          sm.kv.k_s[j][c] = kv_decode_elem(bptr, kpl, p.k_part, c) * k_gscale;
+          sm.kv.v_s[j][c] = kv_decode_elem(bptr, vpl, p.v_part, c) * v_gscale;
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
       for (int j = 0; j < ntok; ++j) {
         const int kp = (bidx << 4) + sb + j;
-        const float k0 = sm.kv8.k_s[j][lane];
-        const float k1 = sm.kv8.k_s[j][32 + lane];
-        const float k2 = sm.kv8.k_s[j][64 + lane];
-        const float k3 = sm.kv8.k_s[j][96 + lane];
-        const float v0 = sm.kv8.v_s[j][lane];
-        const float v1 = sm.kv8.v_s[j][32 + lane];
-        const float v2 = sm.kv8.v_s[j][64 + lane];
-        const float v3 = sm.kv8.v_s[j][96 + lane];
-        if (interior || (kp >= ks0 && kp <= qpos0)) {
-          const float dot0 = fma(q0_0, k0, fma(q0_1, k1, fma(q0_2, k2, q0_3 * k3)));
-          const float score0 = simd_sum(dot0) * p.score_scale;
-          const float nm0 = max(m0, score0);
-          const float a0 = (m0 == -INFINITY) ? 0.0f : exp(m0 - nm0);
-          const float b0 = exp(score0 - nm0);
-          l0 = l0 * a0 + b0;
-          o0_0 = fma(o0_0, a0, b0 * v0);
-          o0_1 = fma(o0_1, a0, b0 * v1);
-          o0_2 = fma(o0_2, a0, b0 * v2);
-          o0_3 = fma(o0_3, a0, b0 * v3);
-          m0 = nm0;
+        float key[elems], val[elems];
+        for (int e = 0; e < elems; ++e) {
+          key[e] = sm.kv.k_s[j][e * 32 + lane];
+          val[e] = sm.kv.v_s[j][e * 32 + lane];
         }
-        if (has1 && (interior || (kp >= ks1 && kp <= qpos1))) {
-          const float dot1 = fma(q1_0, k0, fma(q1_1, k1, fma(q1_2, k2, q1_3 * k3)));
-          const float score1 = simd_sum(dot1) * p.score_scale;
-          const float nm1 = max(m1, score1);
-          const float a1 = (m1 == -INFINITY) ? 0.0f : exp(m1 - nm1);
-          const float b1 = exp(score1 - nm1);
-          l1 = l1 * a1 + b1;
-          o1_0 = fma(o1_0, a1, b1 * v0);
-          o1_1 = fma(o1_1, a1, b1 * v1);
-          o1_2 = fma(o1_2, a1, b1 * v2);
-          o1_3 = fma(o1_3, a1, b1 * v3);
-          m1 = nm1;
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          if (i == 1 && !has1) break;
+          if (!interior && (kp < start[i] || kp > pos[i])) continue;
+          float dot = 0.0f;
+          for (int e = 0; e < elems; ++e) {
+            const int r = d == 128 ? elems - 1 - e : e;
+            dot = fma(q[i][r], key[r], dot);
+          }
+          const float score = simd_sum(dot) * p.score_scale;
+          const float nm = max(m[i], score);
+          const float a = (m[i] == -INFINITY) ? 0.0f : exp(m[i] - nm);
+          const float b = exp(score - nm);
+          l[i] = l[i] * a + b;
+          for (int e = 0; e < elems; ++e) {
+            o[i][e] = fma(o[i][e], a, b * val[e]);
+          }
+          m[i] = nm;
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
   }
 
-  if (lane == 0) {
-    part_mlo[pb0 + 0] = m0;
-    part_mlo[pb0 + 1] = l0;
-  }
-  part_mlo[pb0 + 2 + lane] = o0_0;
-  part_mlo[pb0 + 2 + 32 + lane] = o0_1;
-  part_mlo[pb0 + 2 + 64 + lane] = o0_2;
-  part_mlo[pb0 + 2 + 96 + lane] = o0_3;
-  if (has1) {
+  #pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    if (i == 1 && !has1) break;
+    const size_t pb = i == 0 ? pb0 : pb1;
     if (lane == 0) {
-      part_mlo[pb1 + 0] = m1;
-      part_mlo[pb1 + 1] = l1;
+      part_mlo[pb] = m[i];
+      part_mlo[pb + 1] = l[i];
     }
-    part_mlo[pb1 + 2 + lane] = o1_0;
-    part_mlo[pb1 + 2 + 32 + lane] = o1_1;
-    part_mlo[pb1 + 2 + 64 + lane] = o1_2;
-    part_mlo[pb1 + 2 + 96 + lane] = o1_3;
+    for (int e = 0; e < elems; ++e) part_mlo[pb + 2 + e * 32 + lane] = o[i][e];
   }
 }
+
+template [[host_name("attn_decode_gqa_multi2_128_k")]]
+kernel void attn_decode_gqa_multi2_k<128>(
+    device const uint16_t*, device const uint16_t*, device const uint64_t*, device const int32_t*,
+    device const int32_t*, device const int32_t*, device const int32_t*, device const uint8_t*,
+    device float*, device const float*, constant AttnParams&, uint, uint3);
+
+template [[host_name("attn_decode_gqa_multi2_256_k")]]
+kernel void attn_decode_gqa_multi2_k<256>(
+    device const uint16_t*, device const uint16_t*, device const uint64_t*, device const int32_t*,
+    device const int32_t*, device const int32_t*, device const int32_t*, device const uint8_t*,
+    device float*, device const float*, constant AttnParams&, uint, uint3);
 
 // Hardware-MMA FlashAttention verify kernel (T in 2..8, gqa in 2..6, d=128, turbo4 KV, 22 KB SRAM).
 // Shares ONE 16-slot turbo4 KV block decode across ALL gqa * T (up to 48) query vectors using simdgroup_half8x8 MMA,
@@ -2256,39 +2220,45 @@ struct QsaParams {
   int32_t max_seqs;
   float eps;
   float gain_bias;
+  int32_t ring_size, kv_limit;
 };
 
 kernel void qsa_update_k_cache_k(device const uint16_t* qsa_qk [[buffer(0)]],
                                  device const uint16_t* k_gain [[buffer(1)]],
                                  device const uint64_t* rope [[buffer(2)]],
-                                 device const int32_t* tok_pos [[buffer(3)]],
+                                 device const int32_t* row_npast [[buffer(3)]],
                                  device const int32_t* row_seq [[buffer(4)]],
                                  device uint16_t* k_cache [[buffer(5)]],
                                  device float* k_ring [[buffer(6)]],
-                                 constant QsaParams& p [[buffer(7)]],
-                                 uint tid [[thread_position_in_threadgroup]],
-                                 uint bid [[threadgroup_position_in_grid]]) {
-  const int lane = int(tid);
-  const int seq = row_seq[0];
+                                 device const int32_t* row_ntok [[buffer(7)]],
+                                 device const int32_t* row_tok0 [[buffer(8)]],
+                                 device const int32_t* cap [[buffer(9)]],
+                                 constant QsaParams& p [[buffer(10)]],
+                                 uint2 tid [[thread_position_in_threadgroup]],
+                                 uint2 bid [[threadgroup_position_in_grid]]) {
+  const int lane = int(tid.x);
+  const int seq = row_seq[bid.y];
   if (seq < 0 || seq >= p.max_seqs) return;
-  const int npast = tok_pos[0];
-  const int end = npast + p.tokens;
+  const int npast = row_npast[bid.y], tok0 = row_tok0[bid.y], ntok = row_ntok[bid.y];
+  const int limit = min(cap[seq], p.kv_limit);
+  if (npast < 0 || tok0 < 0 || ntok <= 0 || tok0 > p.tokens - ntok || ntok > limit || npast > limit - ntok) return;
+  const int end = npast + ntok;
   const int b_first = npast >> 2;
   const int b_last = (end - 1) >> 2;
-  const int blk = b_first + int(bid);
+  const int blk = b_first + int(bid.x);
   if (blk > b_last || blk >= p.max_blocks) return;
   if ((blk * 4 + 3) >= end) return;
 
   const int k_base = p.n_heads * 128;
-  device float* ring_seq = k_ring + size_t(seq) * 4u * 128u;
+  device float* ring_seq = k_ring + size_t(seq) * size_t(p.ring_size) * 128u;
   float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   for (int s = 0; s < 4; ++s) {
     const int pos = blk * 4 + s;
     if (pos < npast) {
-      device const float* rsrc = ring_seq + s * 128;
+      device const float* rsrc = ring_seq + (pos & (p.ring_size - 1)) * 128;
       for (int j = 0; j < 4; ++j) sum[j] += rsrc[lane + j * 32];
     } else {
-      device const uint16_t* ksrc = qsa_qk + size_t(pos - npast) * size_t(p.qk_ld) + k_base;
+      device const uint16_t* ksrc = qsa_qk + size_t(tok0 + pos - npast) * size_t(p.qk_ld) + k_base;
       for (int j = 0; j < 4; ++j) sum[j] += bf16_to_f32(ksrc[lane + j * 32]);
     }
   }
@@ -2317,28 +2287,30 @@ kernel void qsa_update_k_cache_k(device const uint16_t* qsa_qk [[buffer(0)]],
 }
 
 kernel void qsa_save_k_ring_k(device const uint16_t* qsa_qk [[buffer(0)]],
-                              device const int32_t* tok_pos [[buffer(1)]],
+                              device const int32_t* row_npast [[buffer(1)]],
                               device const int32_t* row_seq [[buffer(2)]],
                               device float* k_ring [[buffer(3)]],
-                              constant QsaParams& p [[buffer(4)]],
-                              uint tid [[thread_position_in_threadgroup]]) {
+                              device const int32_t* row_ntok [[buffer(4)]],
+                              device const int32_t* row_tok0 [[buffer(5)]],
+                              device const int32_t* cap [[buffer(6)]],
+                              constant QsaParams& p [[buffer(7)]],
+                              uint tid [[thread_position_in_threadgroup]],
+                              uint row [[threadgroup_position_in_grid]]) {
   const int lane = int(tid);
-  const int seq = row_seq[0];
+  const int seq = row_seq[row];
   if (seq < 0 || seq >= p.max_seqs) return;
-  const int npast = tok_pos[0];
-  const int end = npast + p.tokens;
-  if ((end & 3) == 0) return;
-  const int blk = (end - 1) >> 2;
-  if (blk >= p.max_blocks) return;
+  const int npast = row_npast[row], tok0 = row_tok0[row], ntok = row_ntok[row];
+  const int limit = min(cap[seq], p.kv_limit);
+  if (npast < 0 || tok0 < 0 || ntok <= 0 || tok0 > p.tokens - ntok || ntok > limit || npast > limit - ntok) return;
+  const int end = npast + ntok;
   const int k_base = p.n_heads * 128;
-  device float* ring_seq = k_ring + size_t(seq) * 4u * 128u;
-  for (int s = 0; s < 4; ++s) {
-    const int pos = blk * 4 + s;
-    if (pos >= npast && pos < end) {
-      device const uint16_t* ksrc = qsa_qk + size_t(pos - npast) * size_t(p.qk_ld) + k_base;
-      device float* rdst = ring_seq + s * 128;
-      for (int j = 0; j < 4; ++j) rdst[lane + j * 32] = bf16_to_f32(ksrc[lane + j * 32]);
-    }
+  device float* ring_seq = k_ring + size_t(seq) * size_t(p.ring_size) * 128u;
+  // Speculative verification may rewind into a completed block.
+  const int first = p.ring_size == 4 ? (end & ~3) : end - p.ring_size;
+  for (int pos = max(npast, first); pos < end; ++pos) {
+    device const uint16_t* ksrc = qsa_qk + size_t(tok0 + pos - npast) * size_t(p.qk_ld) + k_base;
+    device float* rdst = ring_seq + (pos & (p.ring_size - 1)) * 128;
+    for (int j = 0; j < 4; ++j) rdst[lane + j * 32] = bf16_to_f32(ksrc[lane + j * 32]);
   }
 }
 
@@ -2564,6 +2536,15 @@ struct GdnParams {
   int32_t gate_sigmoid;
 };
 
+// Keys come directly from BF16 qkv. Delta is computed in FP32 and must
+// retain that precision until the accepted prefix has been replayed.
+struct alignas(16) GdnReplayRecord {
+  uint16_t key[128];
+  float delta[128];
+  float decay;
+};
+static_assert(sizeof(GdnReplayRecord) == 784, "unexpected GDN replay record size");
+
 inline float gdn_gate_act(float z, int32_t gate_sigmoid) {
   return gate_sigmoid ? (1.0f / (1.0f + exp(-z))) : silu_f(z);
 }
@@ -2616,6 +2597,86 @@ kernel void gdn_conv1d_silu_k(device const int32_t* row_seq [[buffer(0)]],
   state[0 * p.qkv_dim + c] = f32_to_bf16(s0);
   state[1 * p.qkv_dim + c] = f32_to_bf16(s1);
   state[2 * p.qkv_dim + c] = f32_to_bf16(s2);
+}
+
+// One three-token verification row, 16 Q, 16 K and 32 V heads. Retain
+// both convolution checkpoints and the BF16 boundary before normalization.
+kernel void gdn_conv_qk_t3_k(device const int32_t* row_seq [[buffer(0)]],
+                             device const int32_t* row_ntok [[buffer(1)]],
+                             device const int32_t* row_tok0 [[buffer(2)]],
+                             device uint8_t* fixed_base [[buffer(3)]],
+                             device uint8_t* save_steps [[buffer(4)]],
+                             device const uint16_t* conv_weight [[buffer(5)]],
+                             device uint16_t* qkv [[buffer(6)]],
+                             constant GdnParams& p [[buffer(7)]],
+                             uint gid [[thread_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]]) {
+  const int c = int(gid);
+  const int seq = row_seq[0];
+  const int ntok = (seq < 0 || seq >= p.max_seqs) ? 0 : row_ntok[0];
+  const int tok0 = row_tok0[0];
+  if (tok0 < 0 || tok0 > 3 || ntok < 0 || ntok > 3 - tok0) return;
+  threadgroup uint16_t tile[3][128];
+  uint16_t v[3];
+  // The separate norm also visits padding. Preserve the unmodified input
+  // there and update state only for the live portion of the row.
+  if (ntok < 3)
+    for (int t = 0; t < 3; ++t) v[t] = qkv[t * p.qkv_ld + c];
+  if (ntok > 0) {
+    device uint16_t* state = reinterpret_cast<device uint16_t*>(fixed_base + size_t(seq) * p.fixed_stride + p.conv_offset);
+    device const uint16_t* w = conv_weight + size_t(c) * 4;
+    const float w0 = bf16_to_f32(w[0]);
+    const float w1 = bf16_to_f32(w[1]);
+    const float w2 = bf16_to_f32(w[2]);
+    const float w3 = bf16_to_f32(w[3]);
+
+    float s0 = bf16_to_f32(state[0 * p.qkv_dim + c]);
+    float s1 = bf16_to_f32(state[1 * p.qkv_dim + c]);
+    float s2 = bf16_to_f32(state[2 * p.qkv_dim + c]);
+
+    #pragma unroll
+    for (int t = 0; t < 3; ++t) {
+      const int step = t - tok0;
+      if (step < 0 || step >= ntok) continue;
+      const float x = bf16_to_f32(qkv[t * p.qkv_ld + c]);
+      const float y = fma(w0, s0, fma(w1, s1, fma(w2, s2, w3 * x)));
+      v[t] = f32_to_bf16(silu_f(y));
+      s0 = s1;
+      s1 = s2;
+      s2 = x;
+      if (step < 2) {
+        device uint16_t* ckpt = reinterpret_cast<device uint16_t*>(
+            save_steps + size_t(step) * p.save_step_stride + p.conv_offset);
+        ckpt[0 * p.qkv_dim + c] = f32_to_bf16(s0);
+        ckpt[1 * p.qkv_dim + c] = f32_to_bf16(s1);
+        ckpt[2 * p.qkv_dim + c] = f32_to_bf16(s2);
+      }
+    }
+    state[0 * p.qkv_dim + c] = f32_to_bf16(s0);
+    state[1 * p.qkv_dim + c] = f32_to_bf16(s1);
+    state[2 * p.qkv_dim + c] = f32_to_bf16(s2);
+  }
+  if (c >= 4096) {
+    #pragma unroll
+    for (int t = 0; t < 3; ++t)
+      if (t >= tok0 && t < tok0 + ntok) qkv[t * p.qkv_ld + c] = v[t];
+    return;
+  }
+  // One group per head. Three SIMD groups read the rounded convolution
+  // results, one token per group and four consecutive channels per lane.
+  for (int t = 0; t < 3; ++t) tile[t][tid] = v[t];
+  threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+  const int t = int(tid >> 5);
+  if (t < 3) {
+    const int j = int(tid & 31u) * 4;
+    const int first = (c & ~127) + j;
+    device uint16_t* dst = qkv + t * p.qkv_ld + first;
+    const float q0 = bf16_to_f32(tile[t][j]), q1 = bf16_to_f32(tile[t][j + 1]);
+    const float q2 = bf16_to_f32(tile[t][j + 2]), q3 = bf16_to_f32(tile[t][j + 3]);
+    const float inv = rsqrt(simd_sum(fma(q0, q0, fma(q1, q1, fma(q2, q2, q3 * q3)))) + 1e-6f);
+    const float q_inv = c < 2048 ? inv * 0.08838834764831845f : inv;
+    *reinterpret_cast<device uint2*>(dst) = uint2(pack_bf16x2(q0 * q_inv, q1 * q_inv), pack_bf16x2(q2 * q_inv, q3 * q_inv));
+  }
 }
 
 // Zero-copy parallel prefill conv1d: pass 1 saves 3-token halos per chunk + updates conv state.
@@ -2874,13 +2935,12 @@ inline void gdn_recurrence_prefill_impl(device const int32_t* row_seq,
         out[ti * p.out_ld + hv * D + dv] = f32_to_bf16(y_val);
         const int t = t0 + c;
         if (p.has_save && t <= p.save_max_steps) {
-          constexpr size_t kReplayRecBytes = 528;
-          const int max_t = p.save_max_steps + 1;
-          device uint8_t* rec = save_steps + size_t(row * p.save_max_steps) * p.save_step_stride + p.ssm_offset +
-                                (size_t(hv) * max_t + t) * kReplayRecBytes;
-          reinterpret_cast<device uint16_t*>(rec)[dv] = f32_to_bf16(k_c[c][dv]);
-          reinterpret_cast<device uint16_t*>(rec + 256)[dv] = f32_to_bf16(delta);
-          if (dv == 0) *reinterpret_cast<device float*>(rec + 512) = decay;
+          device GdnReplayRecord* records = reinterpret_cast<device GdnReplayRecord*>(
+              save_steps + size_t(row * p.save_max_steps) * p.save_step_stride + p.ssm_offset);
+          device GdnReplayRecord& rec = records[size_t(hv) * (p.save_max_steps + 1) + t];
+          rec.key[dv] = f32_to_bf16(k_c[c][dv]);
+          rec.delta[dv] = delta;
+          if (dv == 0) rec.decay = decay;
         }
       }
     }
@@ -3328,7 +3388,7 @@ struct CommitReplayParams {
   int32_t m_steps[8];
 };
 
-// Compact rank-1 commit replay (528 B/step/head instead of 1.57 MB full SSM checkpoint copy).
+// Compact rank-1 commit replay in the first checkpoint's SSM region.
 // kDvSplit=4 (128 threads/TG, grid=(v_heads * 4 + 1, batch * num_gdn_layers)) for full Apple Silicon occupancy.
 kernel void gdn_commit_replay_k(device uint8_t* fixed_base [[buffer(0)]],
                                 device const uint8_t* save_steps [[buffer(1)]],
@@ -3338,7 +3398,7 @@ kernel void gdn_commit_replay_k(device uint8_t* fixed_base [[buffer(0)]],
   const uint tid = tid2.x;
   constexpr int D = 128;
   constexpr int kMaxSteps = 6;
-  constexpr size_t kReplayRecBytes = 528;
+  static_assert(kMaxSteps * sizeof(GdnReplayRecord) <= D * D * sizeof(uint16_t), "GDN replay exceeds SSM");
   threadgroup float k_s[kMaxSteps][D];
   threadgroup float dec_s[kMaxSteps];
 
@@ -3371,16 +3431,15 @@ kernel void gdn_commit_replay_k(device uint8_t* fixed_base [[buffer(0)]],
       reinterpret_cast<device uint4*>(fixed_base + size_t(seq) * p.fixed_stride + layer_off + p.ssm_offset) +
       size_t(hv) * (D * D / 8);
 
-  const int max_t = p.save_max_steps + 1;
-  device const uint8_t* rec_base = save_steps + size_t(row * p.save_max_steps) * p.save_step_stride + layer_off +
-                                   p.ssm_offset + (size_t(hv) * max_t) * kReplayRecBytes;
+  device const GdnReplayRecord* records = reinterpret_cast<device const GdnReplayRecord*>(
+      save_steps + size_t(row * p.save_max_steps) * p.save_step_stride + layer_off + p.ssm_offset) +
+      size_t(hv) * (p.save_max_steps + 1);
 
   for (int idx = int(tid); idx < m * D; idx += 128) {
     const int t = idx >> 7;
     const int d = idx & 127;
-    device const uint8_t* rec = rec_base + size_t(t) * kReplayRecBytes;
-    k_s[t][d] = bf16_to_f32(reinterpret_cast<device const uint16_t*>(rec)[d]);
-    if (d == 0) dec_s[t] = *reinterpret_cast<device const float*>(rec + 512);
+    k_s[t][d] = bf16_to_f32(records[t].key[d]);
+    if (d == 0) dec_s[t] = records[t].decay;
   }
 
   float S[32];
@@ -3388,8 +3447,7 @@ kernel void gdn_commit_replay_k(device uint8_t* fixed_base [[buffer(0)]],
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   for (int t = 0; t < m; ++t) {
-    device const uint8_t* rec = rec_base + size_t(t) * kReplayRecBytes;
-    const float delta = bf16_to_f32(reinterpret_cast<device const uint16_t*>(rec + 256)[dv]);
+    const float delta = records[t].delta[dv];
     const float decay = dec_s[t];
     threadgroup const float* ks = k_s[t] + dk0;
     for (int i = 0; i < 32; ++i) S[i] = fma(ks[i], delta, S[i] * decay);
@@ -3400,11 +3458,61 @@ kernel void gdn_commit_replay_k(device uint8_t* fixed_base [[buffer(0)]],
 )msl";
 
 constexpr const char* kLib = "metal_attn_gdn";
+constexpr int kMaxReplaySteps = 6;  // Five draft tokens plus the anchor, matching gdn_commit_replay_k.
+
+struct QsaParamsHost {
+  int32_t tokens, qk_ld, max_blocks, n_heads, rot_dim, valid_blocks, has_q_gain, has_k_gain, max_seqs;
+  float eps, gain_bias;
+  int32_t ring_size, kv_limit;
+};
+
+Status update_qsa(backend::Stream& s, const AttnOptions& o, const StepView& step, const SeqView& seqs,
+                  const KvView& kv, const uint64_t* rope, const AttnQsaArgs* qsa) {
+  const int limit = static_cast<int>(std::min<int64_t>({step.kv_len, int64_t{kv.blocks_per_seq} * kKvBlockTokens,
+                                                        int64_t{qsa->max_blocks} * 4}));
+  QsaParamsHost qp{step.tokens, qsa->qk_ld, qsa->max_blocks, qsa->n_heads, o.rot_dim, qsa->valid_blocks,
+                   qsa->q_gain ? 1 : 0, qsa->k_gain ? 1 : 0, seqs.max_seqs, static_cast<float>(o.norm_eps),
+                   o.norm_gain_bias, qsa->ring_size, limit};
+  mtl::BufferArg ubufs[10] = {
+      {0, qsa->qk}, {1, qsa->k_gain ? qsa->k_gain : qsa->qk}, {2, rope},
+      {3, step.row_npast}, {4, step.row_seq}, {5, qsa->k_cache}, {6, qsa->k_ring},
+      {7, step.row_ntok}, {8, step.row_tok0}, {9, seqs.cap},
+  };
+  mtl::BytesArg ubytes[1] = {{10, &qp, sizeof(qp)}};
+  mtl::Dispatch ud;
+  ud.library_name = kLib;
+  ud.msl_source = kAttnGdnMsl;
+  ud.kernel_name = "qsa_update_k_cache_k";
+  ud.grid[0] = (static_cast<uint32_t>(step.tokens) + 3u) / 4u + 1u;
+  ud.grid[1] = static_cast<uint32_t>(step.rows);
+  ud.tg[0] = 32;
+  ud.bufs = ubufs;
+  ud.num_bufs = 10;
+  ud.bytes = ubytes;
+  ud.num_bytes = 1;
+  TS_RETURN_IF_ERROR(mtl::dispatch(s, ud));
+
+  mtl::BufferArg sbufs[7] = {{0, qsa->qk}, {1, step.row_npast}, {2, step.row_seq}, {3, qsa->k_ring},
+                              {4, step.row_ntok}, {5, step.row_tok0}, {6, seqs.cap}};
+  mtl::BytesArg sbytes[1] = {{7, &qp, sizeof(qp)}};
+  mtl::Dispatch sd;
+  sd.library_name = kLib;
+  sd.msl_source = kAttnGdnMsl;
+  sd.kernel_name = "qsa_save_k_ring_k";
+  sd.grid[0] = static_cast<uint32_t>(step.rows);
+  sd.tg[0] = 32;
+  sd.bufs = sbufs;
+  sd.num_bufs = 7;
+  sd.bytes = sbytes;
+  sd.num_bytes = 1;
+  return mtl::dispatch(s, sd);
+}
 
 Status run_attn(backend::Stream& s, const AttnShape& sh, const AttnOptions& o, const StepView& step, const SeqView& seqs,
                 const KvView& kv, int layer, const uint16_t* qkv, int qkv_ld, int q_off, int k_off, int v_off,
                 const uint16_t* q_gain, const uint16_t* k_gain, const uint64_t* rope, uint16_t* out, int out_ld,
-                bool decode, const float* pair_scales = nullptr, const AttnQsaArgs* qsa = nullptr) {
+                bool decode, const float* pair_scales = nullptr, const AttnQsaArgs* qsa = nullptr,
+                bool kv_write_only = false) {
   if (sh.head_dim > 256) return unimplemented("metal attention: head_dim %d > 256", sh.head_dim);
   int32_t k_part = 0, v_part = 0, use_pair = 0, use_had = 0;
   switch (kv.codec) {
@@ -3473,7 +3581,7 @@ Status run_attn(backend::Stream& s, const AttnShape& sh, const AttnOptions& o, c
   p.v_f32_b = part_f32_b(v_part);
 
   const bool want_fa =
-      (!decode && step.rows == 1 && step.tokens >= 32 && (sh.head_dim == 128 || sh.head_dim == 256) && !step.pos3);
+      (!decode && !kv_write_only && step.rows == 1 && step.tokens >= 32 && (sh.head_dim == 128 || sh.head_dim == 256) && !step.pos3);
   const size_t kv_scratch_bytes =
       want_fa ? (static_cast<size_t>(sh.kv_heads) * static_cast<size_t>(step.tokens) * static_cast<size_t>(sh.head_dim) *
                  sizeof(uint16_t))
@@ -3487,59 +3595,9 @@ Status run_attn(backend::Stream& s, const AttnShape& sh, const AttnOptions& o, c
   const void* dummy = out;
   const void* ps_ptr = pair_scales ? static_cast<const void*>(pair_scales) : dummy;
   const void* pos3_ptr = step.pos3 ? static_cast<const void*>(step.pos3) : dummy;
-  struct QsaParamsHost {
-    int32_t tokens, qk_ld, max_blocks, n_heads, rot_dim, valid_blocks, has_q_gain, has_k_gain, max_seqs;
-    float eps, gain_bias;
-  };
-  if (!decode && qsa && qsa->qk && qsa->update_cache && qsa->k_cache && qsa->k_ring && step.rows == 1 &&
-      qsa->head_dim == 128 && qsa->compress_ratio == 4) {
-    QsaParamsHost qp{step.tokens,
-                     qsa->qk_ld,
-                     qsa->max_blocks,
-                     qsa->n_heads,
-                     o.rot_dim,
-                     qsa->valid_blocks,
-                     qsa->q_gain ? 1 : 0,
-                     qsa->k_gain ? 1 : 0,
-                     seqs.max_seqs,
-                     static_cast<float>(o.norm_eps),
-                     o.norm_gain_bias};
-    const uint32_t cand_blocks = (static_cast<uint32_t>(step.tokens) + 3u) / 4u + 1u;
-    mtl::BufferArg ubufs[7] = {
-        {0, qsa->qk},
-        {1, qsa->k_gain ? static_cast<const void*>(qsa->k_gain) : dummy},
-        {2, rope},
-        {3, step.tok_pos},
-        {4, step.row_seq},
-        {5, qsa->k_cache},
-        {6, qsa->k_ring},
-    };
-    mtl::BytesArg ubytes[1] = {{7, &qp, sizeof(qp)}};
-    mtl::Dispatch ud;
-    ud.library_name = kLib;
-    ud.msl_source = kAttnGdnMsl;
-    ud.kernel_name = "qsa_update_k_cache_k";
-    ud.grid[0] = cand_blocks;
-    ud.tg[0] = 32;
-    ud.bufs = ubufs;
-    ud.num_bufs = 7;
-    ud.bytes = ubytes;
-    ud.num_bytes = 1;
-    TS_RETURN_IF_ERROR(mtl::dispatch(s, ud));
-
-    mtl::BufferArg sbufs[4] = {{0, qsa->qk}, {1, step.tok_pos}, {2, step.row_seq}, {3, qsa->k_ring}};
-    mtl::BytesArg sbytes[1] = {{4, &qp, sizeof(qp)}};
-    mtl::Dispatch sd;
-    sd.library_name = kLib;
-    sd.msl_source = kAttnGdnMsl;
-    sd.kernel_name = "qsa_save_k_ring_k";
-    sd.grid[0] = 1;
-    sd.tg[0] = 32;
-    sd.bufs = sbufs;
-    sd.num_bufs = 4;
-    sd.bytes = sbytes;
-    sd.num_bytes = 1;
-    TS_RETURN_IF_ERROR(mtl::dispatch(s, sd));
+  if (!decode && qsa && qsa->qk && qsa->update_cache && qsa->k_cache && qsa->k_ring &&
+      (step.rows == 1 || qsa->ring_size == 16) && qsa->head_dim == 128 && qsa->compress_ratio == 4) {
+    TS_RETURN_IF_ERROR(update_qsa(s, o, step, seqs, kv, rope, qsa));
   }
   {
     mtl::BufferArg bufs[12] = {
@@ -3570,6 +3628,7 @@ Status run_attn(backend::Stream& s, const AttnShape& sh, const AttnOptions& o, c
     d.num_bytes = 1;
     TS_RETURN_IF_ERROR(mtl::dispatch(s, d));
   }
+  if (kv_write_only) return Status::ok();
   if (use_fa) {
     const uint32_t bq = (sh.head_dim == 128) ? 16u : 8u;
     const uint32_t q_tiles = backend::div_up<uint32_t>(static_cast<uint32_t>(step.tokens), bq);
@@ -3594,7 +3653,8 @@ Status run_attn(backend::Stream& s, const AttnShape& sh, const AttnOptions& o, c
                          qsa->k_gain ? 1 : 0,
                          seqs.max_seqs,
                          static_cast<float>(o.norm_eps),
-                         o.norm_gain_bias};
+                         o.norm_gain_bias,
+                         qsa->ring_size, step.kv_len};
         mtl::BufferArg qbufs[8] = {
             {0, qsa->qk},
             {1, qsa->q_gain ? static_cast<const void*>(qsa->q_gain) : dummy},
@@ -3695,26 +3755,28 @@ Status run_attn(backend::Stream& s, const AttnShape& sh, const AttnOptions& o, c
       mtl::Dispatch d;
       d.library_name = kLib;
       d.msl_source = kAttnGdnMsl;
-      static const bool gqa_mma_verify_enabled = []() {
-        const char* v = std::getenv("TS_MTL_GQA_MMA_VERIFY");
-        return !(v != nullptr && v[0] == '0');
-      }();
-      static const bool gqa_multi_enabled = []() {
-        const char* v = std::getenv("TS_MTL_GQA_MULTI");
-        return !(v != nullptr && v[0] == '0');
-      }();
+      const auto fits_qkv = [&](int off, int heads) {
+        return off >= 0 && int64_t{off} + int64_t{heads} * 256 <= p.qkv_ld;
+      };
+      const bool use_fixed =
+          decode && step.rows == 1 && step.tokens == 1 && gqa_ratio == 8 && sh.head_dim == 256 &&
+          kv.codec == kKvTurboQuant && kv.heads == sh.kv_heads && kv.head_dim == 256 && kv.block_tokens == 16 &&
+          kv.block_bytes == size_t(sh.kv_heads) * 16u * 288u && p.use_hadamard && !p.use_pair_scales &&
+          !p.k_f32_b && !p.v_f32_b && fits_qkv(p.q_off, sh.heads) && fits_qkv(p.k_off, sh.kv_heads) &&
+          fits_qkv(p.v_off, sh.kv_heads) && p.out_ld >= int64_t{sh.heads} * 256;
       const bool use_mma_verify =
-          (gqa_mma_verify_enabled && !decode && step.rows == 1 && step.tokens >= 4 && step.tokens <= 8 &&
+          (!decode && step.rows == 1 && step.tokens >= 4 && step.tokens <= 8 &&
            sh.head_dim == 128 && gqa_ratio <= 6 && kv.codec == kKvTurboQuant && step.kv_len >= 256);
       const bool use_multi2 =
-          (!use_mma_verify && gqa_multi_enabled && !decode && step.rows == 1 && step.tokens >= 2 && sh.head_dim == 128);
+          (!use_mma_verify && !decode && step.rows == 1 && step.tokens >= 2);
       if (use_mma_verify) {
         d.kernel_name = "attn_decode_gqa_mma_verify_k";
         d.grid[0] = static_cast<uint32_t>(sh.kv_heads);
         d.grid[1] = 16u;
         d.grid[2] = 1u;
       } else {
-        d.kernel_name = use_multi2 ? "attn_decode_gqa_multi2_k" : "attn_decode_gqa_k";
+        d.kernel_name = use_multi2 ? (sh.head_dim == 128 ? "attn_decode_gqa_multi2_128_k" : "attn_decode_gqa_multi2_256_k")
+                                   : (use_fixed ? "attn_decode_gqa_fix_k" : "attn_decode_gqa_k");
         d.grid[0] = static_cast<uint32_t>(sh.kv_heads);
         d.grid[1] = 16u;
         d.grid[2] = use_multi2 ? backend::div_up<uint32_t>(static_cast<uint32_t>(step.tokens), 2u)
@@ -3775,14 +3837,21 @@ Status run_attn(backend::Stream& s, const AttnShape& sh, const AttnOptions& o, c
 
 }  // namespace
 
+Status attn_qsa_update(backend::Stream& s, const AttnOptions& o, const AttnPrefillArgs& a) {
+  if (!a.qsa.update_cache) return Status::ok();
+  TS_RETURN_IF_ERROR(attn_qsa_update_check(o, a));
+  return update_qsa(s, o, a.step, a.seqs, a.kv, a.rope, &a.qsa);
+}
+
 Status attn_decode(backend::Stream& s, const AttnShape& sh, const AttnOptions& o, const AttnArgs& a) {
   return run_attn(s, sh, o, a.step, a.seqs, a.kv, a.layer, a.qkv, a.qkv_ld, a.q_off, a.k_off, a.v_off, a.q_gain,
                   a.k_gain, a.rope, a.out, a.out_ld, true);
 }
 
 Status attn_prefill(backend::Stream& s, const AttnShape& sh, const AttnOptions& o, const AttnPrefillArgs& a) {
+  if (a.qsa.qk && a.qsa.update_cache) TS_RETURN_IF_ERROR(attn_qsa_update_check(o, a));
   return run_attn(s, sh, o, a.step, a.seqs, a.kv, a.layer, a.qkv, a.qkv_ld, a.q_off, a.k_off, a.v_off, a.q_gain,
-                  a.k_gain, a.rope, a.out, a.out_ld, false, nullptr, &a.qsa);
+                  a.k_gain, a.rope, a.out, a.out_ld, false, nullptr, &a.qsa, a.kv_write_only);
 }
 
 Status attn_decode_kv(backend::Stream& s, const AttnShape& sh, const AttnOptions& o, const AttnArgs& a,
@@ -3793,12 +3862,15 @@ Status attn_decode_kv(backend::Stream& s, const AttnShape& sh, const AttnOptions
 
 Status attn_prefill_kv(backend::Stream& s, const AttnShape& sh, const AttnOptions& o, const AttnPrefillArgs& a,
                        const AttnKvArgs& kv) {
+  if (a.qsa.qk && a.qsa.update_cache) TS_RETURN_IF_ERROR(attn_qsa_update_check(o, a));
   return run_attn(s, sh, o, a.step, a.seqs, a.kv, a.layer, a.qkv, a.qkv_ld, a.q_off, a.k_off, a.v_off, a.q_gain,
-                  a.k_gain, a.rope, a.out, a.out_ld, false, kv.pair_scales, &a.qsa);
+                  a.k_gain, a.rope, a.out, a.out_ld, false, kv.pair_scales, &a.qsa, a.kv_write_only);
 }
 
 Status gdn_forward(backend::Stream& s, const GdnArgs& a) {
   if (a.shape.head_dim != 128) return unimplemented("metal gdn: head_dim %d (supported: 128)", a.shape.head_dim);
+  if (a.save_steps && (a.save_max_steps < 1 || a.save_max_steps >= kMaxReplaySteps))
+    return invalid_argument("metal gdn: invalid replay capacity");
   const size_t conv_bytes = (a.shape.conv_state_bytes() + 255) / 256 * 256;
   struct {
     int32_t max_seqs, rows;
@@ -3833,6 +3905,10 @@ Status gdn_forward(backend::Stream& s, const GdnArgs& a) {
   p.gate_sigmoid = a.shape.gate_sigmoid ? 1 : 0;
 
   const void* dummy = a.out;
+  const bool fused = !a.step.decode && p.rows == 1 && p.total_tokens == 3 &&
+                     p.k_heads == 16 && p.v_heads == 32 && a.shape.conv_kernel == 4 && p.qkv_dim == 8192 &&
+                     (p.qkv_ld == 8192 || p.qkv_ld == 12288) && !(reinterpret_cast<uintptr_t>(a.qkv) & 7u) &&
+                     a.save_steps && p.save_max_steps == 2;
   const int conv_nchunks = (p.rows == 1 && !a.save_steps && a.step.tokens >= 64)
                                ? std::min(16, backend::div_up(a.step.tokens, 64))
                                : 0;
@@ -3894,10 +3970,10 @@ Status gdn_forward(backend::Stream& s, const GdnArgs& a) {
     mtl::Dispatch d;
     d.library_name = kLib;
     d.msl_source = kAttnGdnMsl;
-    d.kernel_name = "gdn_conv1d_silu_k";
-    d.grid[0] = backend::div_up<uint32_t>(static_cast<uint32_t>(p.qkv_dim), 256);
+    d.kernel_name = fused ? "gdn_conv_qk_t3_k" : "gdn_conv1d_silu_k";
+    d.tg[0] = fused ? 128 : 256;
+    d.grid[0] = backend::div_up<uint32_t>(static_cast<uint32_t>(p.qkv_dim), d.tg[0]);
     d.grid[1] = static_cast<uint32_t>(p.rows);
-    d.tg[0] = 256;
     d.bufs = bufs;
     d.num_bufs = 7;
     d.bytes = bytes;
@@ -3910,7 +3986,7 @@ Status gdn_forward(backend::Stream& s, const GdnArgs& a) {
   const void* nw_ptr = a.norm_weight_f32 ? static_cast<const void*>(a.norm_weight_f32)
                                          : static_cast<const void*>(a.norm_weight);
 
-  {
+  if (!fused) {
     mtl::BufferArg bufs[1] = {{0, a.qkv}};
     mtl::BytesArg bytes[1] = {{1, &p, sizeof(p)}};
     mtl::Dispatch d;
@@ -4045,6 +4121,8 @@ bool gdn_supports_commit_replay() { return true; }
 Status gdn_commit_replay(backend::Stream& s, const GdnCommitArgs& a) {
   if (!a.fixed_data || !a.save_steps || a.batch < 1 || a.batch > 8 || a.num_gdn_layers < 1 || a.shape.head_dim != 128)
     return invalid_argument("metal gdn_commit_replay: bad arguments");
+  if (a.save_max_steps < 1 || a.save_max_steps >= kMaxReplaySteps)
+    return invalid_argument("metal gdn_commit_replay: invalid replay capacity");
   struct {
     uint64_t fixed_stride, save_step_stride, layer_state_bytes, ssm_offset, conv_bytes;
     int32_t num_gdn_layers, v_heads, save_max_steps;
@@ -4060,6 +4138,8 @@ Status gdn_commit_replay(backend::Stream& s, const GdnCommitArgs& a) {
   p.v_heads = a.shape.v_heads;
   p.save_max_steps = a.save_max_steps;
   for (int i = 0; i < a.batch; ++i) {
+    if (a.m_steps[i] > a.save_max_steps + 1)
+      return invalid_argument("metal gdn_commit_replay: accepted prefix exceeds replay capacity");
     p.seqs[i] = a.seqs[i];
     p.m_steps[i] = a.m_steps[i];
   }

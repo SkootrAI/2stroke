@@ -65,6 +65,8 @@ struct ForwardArgs {
   const int32_t* host_input_ids = nullptr;
   // When true, the model captures context activations/KV for a block drafter (e.g. MiniCPM5 DSpark).
   bool capture_drafter = false;
+  // No current or deferred head reads this chunk. KV, recurrent and draft state are still required.
+  bool prefill_state_only = false;
 };
 
 struct BlockDraftArgs {
@@ -133,8 +135,10 @@ class ForwardModel {
   virtual Status commit_verify_hidden(backend::Stream&, int /*seq*/, int /*tok_idx*/) { return Status::ok(); }
   // Populates the MTP layer's KV cache for `a.step.tokens` committed (hidden, next_token) pairs using
   // the target model's last forward hidden states at rows 0..tokens-1 and `a.step.input_ids` as the
-  // paired next tokens (skips MTP MLP and lm_head).
-  virtual Status mtp_sync_kv(backend::Stream&, const ForwardArgs&) { return Status::ok(); }
+  // paired next tokens (skips MTP MLP and lm_head). For a single plain decode, previous_seq
+  // selects the committed hidden state from before the step instead of the forward scratch.
+  virtual Status mtp_sync_kv(backend::Stream&, const ForwardArgs&, int /*previous_seq*/ = -1) { return Status::ok(); }
+  virtual bool sync_mtp_on_decode() const { return false; }
   // Position offset for MTP attention relative to `npast - 1` (0 for legacy MTP, 1 for Qwen4 where
   // MTP pairs hidden[i] with embed(x_{i+1}) at position i+1).
   virtual int mtp_pos_offset() const { return 0; }

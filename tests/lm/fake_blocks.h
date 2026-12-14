@@ -31,6 +31,9 @@ struct FakeModelConfig {
   int max_context = 1024;
   int prefill_chunk = 64;
   blocks::KvLayout kv;            // layers == 0: filled with 3 layers of FP16, 2 heads of 4
+  bool mtp = false, host_verify = false;
+  bool sync_mtp_on_decode = false;
+  Hist mtp_prompt;  // Single-sequence Qwen4 fixture with offset-one pairs, including prompt and lookup.
   bool no_kv = false;             // a model without attention
   size_t fixed_bytes = 0;         // >= 16: a running hash, checked against the KV history
   bool can_ban = true;
@@ -46,8 +49,12 @@ struct FakeProbe {
   std::atomic<int> violations{0};   // a contract of StepView / KvView / state was broken
   std::atomic<int> forwards{0};     // forward() calls (captures included)
   std::atomic<int> heads{0};        // of which with a head
+  std::atomic<int> state_only{0};
   std::atomic<int> max_kv_len{0};
   std::atomic<int> rows_seen{0};    // bit n: a step with n rows ran
+  Hist mtp_decode_ids;
+  Hist mtp_positions;
+  int committed_tokens = 0;
 };
 
 inline uint64_t fake_hash(const Hist& h) {
@@ -133,12 +140,82 @@ class FakeForward final : public lm::ForwardModel {
     if (c_->forward_status) TS_RETURN_IF_ERROR(c_->forward_status());
     probe_->forwards += 1;
     if (a.logits) probe_->heads += 1;
+    if (a.prefill_state_only) {
+      ++probe_->state_only;
+      if (a.logits || a.step.decode || a.save_steps) ++probe_->violations;
+    }
     if (a.step.kv_len > probe_->max_kv_len) probe_->max_kv_len = a.step.kv_len;
     auto c = c_;
     auto p = probe_;
     // Two kernels, so that a graph has several nodes.
     TS_RETURN_IF_ERROR(backend::host::enqueue(s, "fake layers", [a, c, p] { layers(a, *c, *p); }));
     return backend::host::enqueue(s, "fake head", [a, c, p] { run_head(a, *c, *p); });
+  }
+
+  // Draft and target agree on a slot-specific token, including after graph replay.
+  bool has_mtp() const override { return c_->mtp; }
+  bool sync_mtp_on_decode() const override { return c_->sync_mtp_on_decode; }
+  int mtp_pos_offset() const override { return c_->sync_mtp_on_decode || !c_->mtp_prompt.empty() ? 1 : 0; }
+  Status commit_verify_hidden(backend::Stream& s, int, int tok_idx) override {
+    if (c_->mtp_prompt.empty()) return Status::ok();
+    return backend::host::enqueue(s, "fake hidden commit", [p = probe_, tok_idx] { p->committed_tokens += tok_idx + 1; });
+  }
+  bool needs_host_verify_ids() const override { return c_->host_verify; }
+  Status prepare_step(backend::Stream&, const lm::ForwardArgs& a) override {
+    if (c_->host_verify && !a.logits) {
+      for (int b = 0; b < a.step.rows; ++b)
+        for (int i = 1; i < a.host_row_ntok[b]; ++i)
+          if (a.host_input_ids[a.host_row_tok0[b] + i] != 200 + a.host_row_seq[b]) probe_->violations++;
+    }
+    return Status::ok();
+  }
+  Status mtp_draft(backend::Stream& s, const lm::MtpDraftArgs& a) override {
+    return backend::host::enqueue(s, "fake draft", [a, p = probe_, sync = mtp_pos_offset() == 1] {
+      if (sync && a.use_last_hidden) p->mtp_positions.push_back(a.step.tok_pos[0]);
+      for (int b = 0; b < a.step.rows; ++b) a.out_id[b] = 200 + a.step.row_seq[b];
+    });
+  }
+  Status transpose_ids(backend::Stream& s, const int32_t* in, int32_t* out, int rows, int cols) override {
+    return backend::host::enqueue(s, "fake transpose", [=] {
+      for (int i = 0; i < rows * cols; ++i) out[i % cols * rows + i / cols] = in[i];
+    });
+  }
+  Status head(backend::Stream& s, const lm::ForwardArgs& a) override {
+    const int ld = shape().logits_ld;
+    return backend::host::enqueue(s, "fake verify head", [=] {
+      for (int b = 0; b < a.step.rows; ++b) a.logits[b * ld] = static_cast<float>(200 + a.step.row_seq[b]);
+    });
+  }
+  Status argmax_logits(backend::Stream& s, const float* x, int rows, int ld, int32_t* out) override {
+    return backend::host::enqueue(s, "fake argmax", [=] {
+      for (int i = 0; i < rows; ++i) out[i] = static_cast<int32_t>(x[i * ld]);
+    });
+  }
+  Status mtp_sync_kv(backend::Stream& s, const lm::ForwardArgs& a, int previous_seq) override {
+    auto p = probe_;
+    return backend::host::enqueue(s, "fake MTP sync", [a, p, previous_seq, c = c_] {
+      const auto& v = a.step;
+      if (previous_seq >= 0) {
+        if (v.tokens != 1 || v.decode || previous_seq != v.row_seq[0] || v.tok_pos[0] != v.row_npast[0])
+          ++p->violations;
+        if (!c->mtp_prompt.empty() && p->committed_tokens != v.tok_pos[0]) ++p->violations;
+        p->mtp_positions.push_back(v.tok_pos[0]);
+        p->mtp_decode_ids.push_back(v.input_ids[0]);
+        return;
+      }
+      for (int i = 0; i < v.tokens; ++i) {
+        const int b = v.tok_row[i];
+        if (b < 0) continue;
+        if (b >= v.rows || v.tok_pos[i] != v.row_npast[b] + i - v.row_tok0[b]) {
+          ++p->violations;
+          continue;
+        }
+        const size_t pos = static_cast<size_t>(v.tok_pos[i]);
+        if (!c->mtp_prompt.empty()) p->mtp_positions.push_back(v.tok_pos[i]);
+        const int32_t expected = pos < c->mtp_prompt.size() ? c->mtp_prompt[pos] : 200 + v.row_seq[b];
+        if (v.row_npast[b] > 0 && v.input_ids[i] != expected) ++p->violations;
+      }
+    });
   }
 
   static Hist history(const lm::ForwardArgs& a, int seq, int n, FakeProbe& p) {

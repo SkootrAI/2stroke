@@ -61,6 +61,21 @@ Status qwen4_hc_inject_rmsnorm(backend::Stream& stream, uint16_t* hyper, const u
                                const uint16_t* inject_logits, int ld_inj, const uint16_t* next_gain,
                                uint16_t* hc_norm_out, int tokens, int hc_count, int width, float eps,
                                float gain_bias = 1.0f);
+#if defined(TWOSTROKE_HAVE_HIP)
+// Optional immutable packed down matrix. On success prefetched identifies its device data
+// if queued, or is null. The same weight allocation must outlive stream and graph use.
+Status qwen4_hc_inject_rmsnorm(backend::Stream& stream, uint16_t* hyper, const uint16_t* sub_out, int ld_sub,
+                               const uint16_t* inject_logits, int ld_inj, const uint16_t* next_gain,
+                               uint16_t* hc_norm_out, int tokens, int hc_count, int width, float eps,
+                               float gain_bias, const MatrixDesc* next_down, const void*& prefetched);
+#endif
+
+#if defined(TWOSTROKE_HAVE_CUDA)
+// Only after deferred MoE finalize. Three tokens, four HC streams, width 2048.
+Status qwen4_moe_finalize_hc(backend::Stream& stream, uint16_t* hyper, const uint16_t* shared_out, int ld_shared,
+                             const uint16_t* inject, int ld_inj, const uint16_t* next_gain, uint16_t* hc_norm_out,
+                             float eps, const float* down_accum, const uint16_t* gate, int ld_gate);
+#endif
 
 // PLE stream gating:
 // For each (t, c): dot = sum_d (key_normed[t,c,d] * query_normed[t,c,d]) / sqrt(D)

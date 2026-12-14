@@ -289,6 +289,7 @@ TEST(folder_plan_takes_the_model_values) {
   CHECK_EQ(p.about.spec.name, "qwen3-0.6b");
   const engine::ModelInfo& i = p.engine.scheduler.info;
   CHECK_EQ(i.id, "qwen3-0.6b");
+  CHECK_EQ(p.engine.scheduler.prefix_cache_headroom, 2048);
   CHECK_EQ(i.max_context, 40960);  // the model's own
   CHECK_EQ(p.engine.core.max_context, 40960);
   CHECK_EQ(i.end_of_turn, 151645);
@@ -318,13 +319,14 @@ TEST(folder_plan_flags) {
   const auto f = families();
   auto r = plan_folder(flags(folder().path, {"--max-context=4096", "--served-model-name=mine", "--default-temperature=0.1", "--default-top-k=5",
                                              "--default-repetition-penalty=1.1", "--default-max-tokens=77", "--constrained=false",
-                                             "--prefill-chunk=256", "--max-seqs=3", "--default-reasoning=off"}), f);
+                                             "--prefill-chunk=256", "--prefix-cache-headroom=8192", "--max-seqs=3", "--default-reasoning=off"}), f);
   REQUIRE_OK(r.status());
   FolderPlan& p = **r;
   CHECK_EQ(p.engine.core.max_context, 4096);
   CHECK_EQ(p.server.max_context, 4096);
   CHECK_EQ(p.engine.scheduler.info.id, "mine");
   CHECK_EQ(p.engine.core.prefill_chunk, 256);
+  CHECK_EQ(p.engine.scheduler.prefix_cache_headroom, 8192);
   CHECK_EQ(p.engine.core.max_batch, 3);
   for (const auto* s : {&p.server.sampling_defaults.thinking, &p.server.sampling_defaults.plain}) {
     CHECK_NEAR(s->temperature, 0.1, 1e-6);
@@ -369,6 +371,8 @@ TEST(folder_plan_refusals) {
   CHECK_OK(plan_status(d, {"--allow-unknown-template"}, false));
   CHECK_OK(plan_status(d));
   // flags
+  CHECK_OK(plan_status(d, {"--prefix-cache-headroom=0"}));
+  CHECK(has(plan_status(d, {"--prefix-cache-headroom=-1"}), "0..16777216"));
   CHECK(has(plan_status(d, {"--max-context=40961"}), "64..40960"));  // never above the model
   CHECK(has(plan_status(d, {"--kv-dtype=int8"}), "int8"));
   CHECK(has(plan_status(d, {"--kv-dtype=nonsense"}), "unknown KV type"));

@@ -6,6 +6,8 @@ namespace blocks {
 namespace nvfp4_detail {
 
 Segments segments_of(const MatrixDesc& m) {
+  // Per-row FP8 scales replace the segment table, which may be empty.
+  if (m.format == MatrixFormat::kFP8 && m.scales) return Segments{};
   Segments s;
   for (int i = 0; i < kMaxScaleSegments; ++i) {
     const int j = i < m.num_segments ? i : m.num_segments - 1;

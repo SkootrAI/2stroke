@@ -34,9 +34,13 @@ struct MoeExpertsDesc {
 struct MoeScratch {
   int32_t* expert_offsets = nullptr;  // [num_experts + 1]
   int32_t* expert_tks = nullptr;      // [max_tokens * top_k]
+  // The compact gfx1151 gate borrows the first 4 KiB before down clears it.
+  // Keep this allocation separate from inputs, routing buffers and activations.
   float* down_accum = nullptr;        // [max_tokens * width]
   int32_t* active_experts = nullptr;  // optional [num_experts] compacted non-empty expert IDs (padded with -1)
   mutable bool smallb_packed = false;
+  // Nonzero enables ordered sums on supported paths. down_accum must also fit [ordered_tokens * top_k * width].
+  int ordered_tokens = 0;
 };
 
 // Softmax top-K router: FP32 softmax over num_experts, select top_k (deterministic tie-break: lower id),
@@ -56,6 +60,23 @@ Status moe_gate_up_silu(backend::Stream& stream, const uint16_t* x, int ldx, con
                         const int32_t* topk_ids, uint16_t* act, int tokens, int top_k,
                         const MoeScratch* scratch = nullptr);
 
+#if defined(TWOSTROKE_HAVE_HIP)
+struct Fp8Args;
+// Qwen4 four-token verification, eight routes per token. Use disjoint buffers and
+// scratch with room for at least 33 offsets and 32 slots. If launched, the next
+// down projection must use this same scratch on this stream. Otherwise run the ordinary router and gate.
+Status try_moe_verify_router_gate(backend::Stream& s, const Fp8Args& down, const uint16_t* logits, int ld_logits,
+                                  int32_t* ids, float* weights, bool norm, const uint16_t* x, int ldx,
+                                  const MoeExpertsDesc& gate, uint16_t* act, MoeScratch& scratch, bool& launched);
+
+// Single-row Qwen4. Select eight routes, project the shared expert and compute routed activations.
+// Caller provides a separate 2048-word scratch row, valid through the gate launch and graph replays.
+// If launched is false on success, no buffers were touched. Run the ordinary router and gate.
+Status try_moe_router_gate(backend::Stream& s, const Fp8Args& down, const uint16_t* logits, int ld_logits,
+                           int32_t* ids, float* weights, bool norm, const uint16_t* x, const MoeExpertsDesc& gate,
+                           uint16_t* act, uint16_t* planes, bool& launched);
+#endif
+
 // Fused MoE down_proj + top_k weighted combine + optional shared expert:
 // out[t, d] = sum_{slot} topk_weights[t*top_k + slot] * (W_down[e, d, :] . act[t*top_k + slot])
 //           + scale * shared_out[t, d], where scale = sigmoid(shared_gate_logit[t]) if shared_gate_logit != nullptr,
@@ -63,7 +84,14 @@ Status moe_gate_up_silu(backend::Stream& stream, const uint16_t* x, int ldx, con
 Status moe_down_combine(backend::Stream& stream, const uint16_t* act, const MoeExpertsDesc& w_down,
                         const int32_t* topk_ids, const float* topk_weights, const uint16_t* shared_out,
                         int ld_shared, const uint16_t* shared_gate_logit, int ld_sgate, uint16_t* out,
-                        int ld_out, int tokens, int top_k, const MoeScratch* scratch = nullptr);
+                        int ld_out, int tokens, int top_k, const MoeScratch* scratch = nullptr
+#if defined(TWOSTROKE_HAVE_CUDA)
+                        // If set true on return, the caller must finalize scratch->down_accum instead of reading out.
+                        , bool* deferred_finalize = nullptr,
+                        // Only pass scratch->down_accum just cleared by fp8_router_down on this stream.
+                        const float* cleared_accum = nullptr
+#endif
+                        );
 
 }  // namespace blocks
 }  // namespace ts

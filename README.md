@@ -39,21 +39,21 @@ Measured through `2stroke serve` (`/v1/chat/completions`, `temperature = 0`, `tu
 
 | Hardware | `pp512` Prefill | `pp2048` Prefill | Plain Decode (MTP off) | Speculative Decode (`--spec`) |
 |---|---:|---:|---:|---:|
-| **AMD Radeon AI PRO R9700** (`gfx1201`, 32 GB) | `2,947 tok/s` | `3,619 tok/s` | `119.7 tok/s` | `189.5-206.8 tok/s` |
-| **AMD Strix Halo iGPU** (`gfx1151`, unified) | `1,308 tok/s` | `1,821 tok/s` | `60.3 tok/s` | `100.3-106.3 tok/s` |
-| **Apple M1 Ultra** (Metal, 64 GB unified) | `918 tok/s` | `1,103 tok/s` | `72.0 tok/s` | `115.2-117.2 tok/s` |
-| **NVIDIA DGX Spark** (`GB10`, `sm_121`, 128 GB unified) | `3,372 tok/s` | `4,747 tok/s` | `72.7 tok/s` | `123.7-125.1 tok/s` |
-| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 96 GB) | `14,397 tok/s` | `26,012 tok/s` | `277.3 tok/s` | `384.7-391.6 tok/s` |
+| **AMD Radeon AI PRO R9700** (`gfx1201`, 32 GB) | `2,795 tok/s` | `4,054 tok/s` | `136.5 tok/s` | `160.1-231.1 tok/s` |
+| **AMD Strix Halo iGPU** (`gfx1151`, unified) | `1,311 tok/s` | `1,983 tok/s` | `67.8 tok/s` | `80.5-112.1 tok/s` |
+| **Apple M1 Ultra** (Metal, 64 GB unified) | `799 tok/s` | `895 tok/s` | `90.9 tok/s` | `136.8-150.2 tok/s` |
+| **NVIDIA DGX Spark** (`GB10`, `sm_121`, 128 GB unified) | `3,587 tok/s` | `5,061 tok/s` | `75.7 tok/s` | `100.9-128.9 tok/s` |
+| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 96 GB) | `14,093 tok/s` | `24,689 tok/s` | `330.3 tok/s` | `418.6-526.8 tok/s` |
 
 ### [Inkling-2-Mini-premix](https://huggingface.co/SkootrAI/Inkling-2-Mini-premix) (Skootr Premix)
 
 | Hardware | `pp512` Prefill | `pp2048` Prefill | Plain Decode (MTP off) | Speculative Decode (`--spec`) |
 |---|---:|---:|---:|---:|
-| **AMD Radeon AI PRO R9700** (`gfx1201`, 32 GB) | `3,553 tok/s` | `4,083 tok/s` | `106.6 tok/s` | `97.6-107.7 tok/s` |
-| **AMD Strix Halo iGPU** (`gfx1151`, unified) | `1,347 tok/s` | `1,698 tok/s` | `43.0 tok/s` | `39.2-44.4 tok/s` |
-| **Apple M1 Ultra** (Metal, 64 GB unified) | `602 tok/s` | `682 tok/s` | `45.6 tok/s` | `39.1-49.9 tok/s` |
-| **NVIDIA DGX Spark** (`GB10`, `sm_121`, 128 GB unified) | `2,215 tok/s` | `3,300 tok/s` | `51.3 tok/s` | `54.0-62.0 tok/s` |
-| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 96 GB) | `8,678 tok/s` | `13,541 tok/s` | `177.3 tok/s` | `165.6-208.7 tok/s` |
+| **AMD Radeon AI PRO R9700** (`gfx1201`, 32 GB) | `3,553 tok/s` | `4,647 tok/s` | `112.7 tok/s` | `97.6-107.7 tok/s` |
+| **AMD Strix Halo iGPU** (`gfx1151`, unified) | `1,347 tok/s` | `1,745 tok/s` | `45.2 tok/s` | `39.2-44.4 tok/s` |
+| **Apple M1 Ultra** (Metal, 64 GB unified) | `602 tok/s` | `698 tok/s` | `47.6 tok/s` | `39.1-49.9 tok/s` |
+| **NVIDIA DGX Spark** (`GB10`, `sm_121`, 128 GB unified) | `2,762 tok/s` | `3,512 tok/s` | `53.2 tok/s` | `44.2-103.6 tok/s` |
+| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 96 GB) | `8,297 tok/s` | `13,583 tok/s` | `180.3 tok/s` | `136.8-323.5 tok/s` |
 
 ### Qwen3.8-27B NVFP4
 

@@ -120,33 +120,45 @@ Status StepCore::alloc(backend::Buffer* out, size_t bytes) {
 Status StepCore::init_batch(Batch* a, int rows, int tokens) {
   a->rows_cap = rows;
   a->tokens_cap = tokens;
-  // int32: row_seq, row_npast, row_ntok, row_logit [rows]; row_tok0 [rows + 1]; tok_row, tok_pos, input_ids [tokens]
-  const size_t r = align256((static_cast<size_t>(rows) + 1) * 4), t = align256(static_cast<size_t>(tokens) * 4);
-  const size_t bytes = 5 * r + 3 * t;
+  // int32: row_seq, row_logit, row_ntok, row_npast [rows]; row_tok0 [rows + 1]; tok_row, tok_pos, input_ids [tokens]
+  const size_t bytes = align256((5 * static_cast<size_t>(rows) + 1 + 3 * static_cast<size_t>(tokens)) * 4);
   TS_ASSIGN_OR_RETURN(a->dev, dev_.alloc(bytes));
   TS_ASSIGN_OR_RETURN(a->host, dev_.alloc(bytes, backend::MemoryKind::kHostPinned));
   std::memset(a->host.data(), 0, bytes);
   TS_RETURN_IF_ERROR(dev_.copy_to_device(a->dev, 0, a->host.data(), bytes));
-  auto at = [&](const backend::Buffer& b, int i) {
-    const size_t off = i < 5 ? static_cast<size_t>(i) * r : 5 * r + static_cast<size_t>(i - 5) * t;
-    return reinterpret_cast<int32_t*>(b.as<uint8_t>() + off);
+  bind_batch(a, static_cast<size_t>(rows), static_cast<size_t>(tokens));
+  return Status::ok();
+}
+
+// Spec graphs are keyed by batch and draft length, so each replay sees the same offsets.
+// Speculation starts without waiting, so failed steps must drain shared staging buffers before returning.
+// Keep the two head fields first and input_ids last (verify produces those on device).
+void StepCore::bind_batch(Batch* a, size_t rows, size_t tokens) {
+  auto at = [&](const backend::Buffer& b, size_t i) {
+    return b.as<int32_t>() + (i < 5 ? i * rows : 5 * rows + 1 + (i - 5) * tokens);
   };
   a->view.row_seq = at(a->dev, 0);
-  a->view.row_npast = a->d_npast = at(a->dev, 1);
+  a->view.row_npast = a->d_npast = at(a->dev, 3);
   a->view.row_ntok = at(a->dev, 2);
-  a->view.row_logit = at(a->dev, 3);
+  a->view.row_logit = at(a->dev, 1);
   a->view.row_tok0 = at(a->dev, 4);
   a->view.tok_row = at(a->dev, 5);
   a->view.tok_pos = a->d_pos = at(a->dev, 6);
   a->view.input_ids = a->d_ids = at(a->dev, 7);
   a->h_seq = at(a->host, 0);
-  a->h_npast = at(a->host, 1);
+  a->h_npast = at(a->host, 3);
   a->h_ntok = at(a->host, 2);
-  a->h_logit = at(a->host, 3);
+  a->h_logit = at(a->host, 1);
   a->h_tok0 = at(a->host, 4);
   a->h_row = at(a->host, 5);
   a->h_pos = at(a->host, 6);
   a->h_ids = at(a->host, 7);
+}
+
+Status StepCore::upload_metadata(Batch& a, const int32_t* end) {
+  const size_t bytes = static_cast<size_t>(end - a.h_seq) * sizeof(int32_t);
+  TS_RETURN_IF_ERROR(dev_.copy_to_device_async(a.dev, 0, a.host.data(), bytes, *stream_));
+  metadata_bytes_ += bytes;
   return Status::ok();
 }
 
@@ -328,6 +340,12 @@ Status StepCore::admit(int seq, int cap) {
   const int32_t c = cap;
   TS_RETURN_IF_ERROR(dev_.copy_to_device(caps_, i * 4, &c, 4));
   Status s = dev_.fill_bytes_async(last_err_, i * 4, 0, 4, *stream_);
+  // Offset-one MTP reserves the last KV layer. It never writes position zero,
+  // and plain decode can skip draft rows. Reused blocks can contain another
+  // sequence's target KV, so restore the fresh-pool state on admission.
+  if (s.is_ok() && model_.forward->has_mtp() && !model_.forward->has_block_draft() &&
+      model_.forward->mtp_pos_offset() == 1 && kv_.view().layers > 0)
+    s = kv_.clear_layer(dev_, *stream_, seq, kv_.view().layers - 1);
   if (s.is_ok()) s = dev_.fill_bytes_async(last_err_, (S + i) * 4, 0, 4, *stream_);
   if (s.is_ok() && fixed_.valid()) s = dev_.fill_bytes_async(fixed_, i * fixed_view_.stride, 0, fixed_view_.stride, *stream_);
   if (s.is_ok()) s = model_.sampler->reset(*stream_, seq);
@@ -416,8 +434,11 @@ Status StepCore::start_request(int seq, const SampleParams& params) {
   TS_RETURN_IF_ERROR(set_params(seq, params));
   Seq& st = seqs_[static_cast<size_t>(seq)];
   if (st.npast == 0) return Status::ok();  // add_sequence cleared the history
-  const Status s = restart_history(seq, params.repetition_penalty != 1.0f);
+  const bool mark = params.repetition_penalty != 1.0f;
+  const Status s = restart_history(seq, mark);
   if (!s.is_ok()) st.broken = true;  // the history may be half made
+  // A speculative step can rebind pf_ over the final history upload, even if add_prompt failed.
+  if (mark && lost_.is_ok()) TS_RETURN_IF_ERROR(sync());
   return s;
 }
 
@@ -492,7 +513,10 @@ Status StepCore::prefill(int seq, const int32_t* ids, int n, bool want_logits, S
   if (std::find(dec_seqs_.begin(), dec_seqs_.end(), seq) != dec_seqs_.end()) dec_seqs_.clear();
   st.sampled = false;
   Status s = run_prefill(seq, ids, n, want_logits, out);
-  if (!s.is_ok()) st.broken = true;
+  if (!s.is_ok()) {
+    st.broken = true;
+    if (lost_.is_ok()) TS_RETURN_IF_ERROR(sync());
+  }
   return s;
 }
 
@@ -503,6 +527,7 @@ Status StepCore::run_prefill(int seq, const int32_t* ids, int n, bool want_logit
     const int T = std::min(opt_.prefill_chunk, n - t0);
     const bool sample = out && t0 + T == n;
     TS_RETURN_IF_ERROR(sync());  // the staging block is reused
+    bind_batch(&pf_, 1, T);
     pf_.h_seq[0] = seq;
     pf_.h_npast[0] = st.npast;
     pf_.h_ntok[0] = T;
@@ -516,7 +541,7 @@ Status StepCore::run_prefill(int seq, const int32_t* ids, int n, bool want_logit
     }
     if (rows_hook_) rows_hook_(pf_.h_seq, pf_.h_tok0, pf_.h_ntok);
     TS_RETURN_IF_ERROR(blocks::attn_check_rows(1, T, opt_.max_seqs, pf_.h_seq, pf_.h_tok0, pf_.h_ntok));
-    TS_RETURN_IF_ERROR(dev_.copy_to_device_async(pf_.dev, 0, pf_.host.data(), pf_.host.size(), s));
+    TS_RETURN_IF_ERROR(upload_metadata(pf_, pf_.h_ids + T));
     // Stage sample params and mtp_sync_kv metadata right after chunk-start sync() while the stream is idle,
     // avoiding mid-stream H2D copies behind a full 40-layer forward pass.
     if (sample) {
@@ -525,10 +550,30 @@ Status StepCore::run_prefill(int seq, const int32_t* ids, int n, bool want_logit
       model_.sampler->encode(st.params, hp);
       TS_RETURN_IF_ERROR(dev_.copy_to_device_async(params_pf_, 0, hp, pb, s));
     }
-    const int mtp_mt = (model_.forward->has_mtp() && !model_.forward->has_block_draft() && T >= 2) ? (T - 1) : 0;
-    const int mtp_poff = mtp_mt > 0 ? model_.forward->mtp_pos_offset() : 0;
+    const bool native_mtp = model_.forward->has_mtp() && !model_.forward->has_block_draft();
+    const int mtp_mt = native_mtp ? T - 1 : 0;
+    const int mtp_poff = native_mtp ? model_.forward->mtp_pos_offset() : 0;
+    if (mtp_poff == 1 && st.npast > 0) {
+      // The first token of a continuation pairs with the preceding chunk's
+      // final hidden row. Keep its metadata separate from the T-1 pairs below.
+      Batch& anchor = mtp_[0];
+      bind_batch(&anchor, 1, 1);
+      anchor.h_seq[0] = seq;
+      anchor.h_npast[0] = st.npast;
+      anchor.h_ntok[0] = 1;
+      anchor.h_tok0[0] = 0;
+      anchor.h_tok0[1] = 1;
+      anchor.h_logit[0] = -1;
+      anchor.h_row[0] = 0;
+      anchor.h_pos[0] = st.npast;
+      anchor.h_ids[0] = ids[t0];
+      TS_RETURN_IF_ERROR(upload_metadata(anchor, anchor.h_ids + 1));
+      const ForwardArgs ma = forward_args(anchor, 1, 1, false, st.npast + 1, false);
+      TS_RETURN_IF_ERROR(model_.forward->mtp_sync_kv(s, ma, seq));
+    }
     const bool do_mtp_sync = (mtp_mt > 0 && st.npast + mtp_poff + mtp_mt <= st.cap);
     if (do_mtp_sync) {
+      bind_batch(&mtp_sync_, 1, mtp_mt);
       mtp_sync_.h_seq[0] = seq;
       mtp_sync_.h_npast[0] = st.npast + mtp_poff;
       mtp_sync_.h_ntok[0] = mtp_mt;
@@ -540,9 +585,10 @@ Status StepCore::run_prefill(int seq, const int32_t* ids, int n, bool want_logit
         mtp_sync_.h_pos[i] = st.npast + i + mtp_poff;
         mtp_sync_.h_ids[i] = ids[t0 + i + 1];
       }
-      TS_RETURN_IF_ERROR(dev_.copy_to_device_async(mtp_sync_.dev, 0, mtp_sync_.host.data(), mtp_sync_.host.size(), s));
+      TS_RETURN_IF_ERROR(upload_metadata(mtp_sync_, mtp_sync_.h_ids + mtp_mt));
     }
     ForwardArgs a = forward_args(pf_, 1, T, false, st.npast + T, sample);
+    a.prefill_state_only = !sample && !after_chunk;
     if (st.img_rows > 0 && st.npast < static_cast<int>(st.prompt_embed_row.size())) {
       const int avail = std::min(T, static_cast<int>(st.prompt_embed_row.size()) - st.npast);
       std::vector<int32_t> er(static_cast<size_t>(T), -1);
@@ -572,7 +618,7 @@ Status StepCore::run_prefill(int seq, const int32_t* ids, int n, bool want_logit
     if (st.params.repetition_penalty != 1.0f) TS_RETURN_IF_ERROR(model_.sampler->add_prompt(s, seq, a.step.input_ids, T));
     TS_RETURN_IF_ERROR(model_.forward->prepare_step(s, a));
     TS_RETURN_IF_ERROR(model_.forward->forward(s, a));
-    if (sample && model_.forward->has_mtp() && !model_.forward->has_block_draft())
+    if (native_mtp && (sample || mtp_poff == 1))
       TS_RETURN_IF_ERROR(model_.forward->commit_verify_hidden(s, seq, T - 1));
     if (sample) {
       const SampleArgs sa = sample_args(a, params_pf_.data());
@@ -667,6 +713,7 @@ Status StepCore::decode(const std::vector<int>& seqs, const std::vector<bool>& w
   if (!s.is_ok()) {
     dec_seqs_.clear();
     for (int q : seqs) seqs_[static_cast<size_t>(q)].broken = true;
+    if (lost_.is_ok()) TS_RETURN_IF_ERROR(sync());
   }
   return s;
 }
@@ -689,6 +736,13 @@ Status StepCore::run_decode(const std::vector<int>& seqs, const std::vector<bool
     }
   }
   const ForwardArgs prep_args = forward_args(dec_, dec_rows_, dec_rows_, true, kvb, true);
+  const bool mtp = model_.forward->has_mtp() && !model_.forward->has_block_draft();
+  if (mtp && dec_rows_ == 1 && model_.forward->sync_mtp_on_decode()) {
+    // Draft zero would pair the previous hidden state with last_id at npast. Reuse the
+    // live device row before step_end advances it, using the KV-only prefill path.
+    const ForwardArgs ma = forward_args(dec_, 1, 1, false, kvb, false);
+    TS_RETURN_IF_ERROR(model_.forward->mtp_sync_kv(*stream_, ma, seqs[0]));
+  }
   if (opt_.graphs && model_.forward->supports_graphs()) {
     TS_ASSIGN_OR_RETURN(backend::Graph * g, graph(dec_rows_, kvb));
     TS_RETURN_IF_ERROR(model_.forward->prepare_step(*stream_, prep_args));
@@ -703,7 +757,7 @@ Status StepCore::run_decode(const std::vector<int>& seqs, const std::vector<bool
     st.fed.push_back(st.last_id);
   }
   TS_RETURN_IF_ERROR(read_step(seqs, want_logits, out));
-  if (model_.forward->has_mtp() && !model_.forward->has_block_draft()) {
+  if (mtp) {
     for (size_t i = 0; i < seqs.size(); ++i) {
       TS_RETURN_IF_ERROR(model_.forward->commit_verify_hidden(*stream_, seqs[i], static_cast<int>(i)));
     }
@@ -959,6 +1013,7 @@ Status StepCore::speculate(int seq, int k, const std::vector<int32_t>& stop_ids,
   if (!s.is_ok()) {
     dec_seqs_.clear();
     st.broken = true;
+    if (lost_.is_ok()) TS_RETURN_IF_ERROR(sync());
   }
   return s;
 }
@@ -995,11 +1050,14 @@ Status StepCore::run_speculate(int seq, int k, const std::vector<int32_t>& stop_
   int32_t* h_target = h_spec_all + target_off;
 
   const bool has_block = model_.forward->has_block_draft();
-  const bool host_block_draft = has_block && model_.forward->needs_host_verify_ids();
-  if (!use_lookup) {
-    const int n_mtp = has_block ? 1 : k_eff;
+  const bool host_verify = model_.forward->needs_host_verify_ids();
+  const bool host_block_draft = has_block && host_verify;
+  const bool sync_lookup_anchor = use_lookup && !has_block && poff == 1;
+  if (!use_lookup || sync_lookup_anchor) {
+    const int n_mtp = (use_lookup || has_block) ? 1 : k_eff;
     for (int j = 0; j < n_mtp; ++j) {
       const int mpos = has_block ? st.npast : std::max(0, st.npast - 1 + poff + j);
+      bind_batch(&mtp_[j], 1, 1);
       mtp_[j].h_seq[0] = seq;
       mtp_[j].h_npast[0] = mpos;
       mtp_[j].h_ntok[0] = 1;
@@ -1010,18 +1068,20 @@ Status StepCore::run_speculate(int seq, int k, const std::vector<int32_t>& stop_
       mtp_[j].h_pos[0] = mpos;
       mtp_[j].h_ids[0] = st.last_id;
       if (!host_block_draft) {
-        TS_RETURN_IF_ERROR(dev_.copy_to_device_async(mtp_[j].dev, 0, mtp_[j].host.data(), mtp_[j].host.size(), s));
+        TS_RETURN_IF_ERROR(upload_metadata(mtp_[j], mtp_[j].h_ids + 1));
       }
     }
-    if (!host_block_draft) {
+    if (!use_lookup && !host_block_draft) {
       TS_RETURN_IF_ERROR(dev_.copy_to_device_async(spec_ids_, 0, mtp_[0].h_ids, 4, s));
     }
-  } else {
+  }
+  if (use_lookup) {
     h_spec_all[0] = st.last_id;
     for (int j = 0; j < k_eff; ++j) h_draft[j] = lookup_draft[j];
     TS_RETURN_IF_ERROR(dev_.copy_to_device_async(spec_ids_, 0, h_spec_all, static_cast<size_t>(ntok) * 4, s));
   }
 
+  bind_batch(&pf_, 1, ntok);
   pf_.h_seq[0] = seq;
   pf_.h_npast[0] = st.npast;
   pf_.h_ntok[0] = ntok;
@@ -1031,19 +1091,18 @@ Status StepCore::run_speculate(int seq, int k, const std::vector<int32_t>& stop_
   for (int i = 0; i < ntok; ++i) {
     pf_.h_row[i] = 0;
     pf_.h_pos[i] = st.npast + i;
-    pf_.h_ids[i] = 0;
   }
   if (use_lookup) {
     pf_.h_ids[0] = st.last_id;
     for (int j = 0; j < k_eff; ++j) pf_.h_ids[1 + j] = lookup_draft[j];
   }
-  for (int r = 0; r < head_.rows_cap; ++r) {
-    const bool live = r < ntok;
-    head_.h_seq[r] = live ? seq : -1;
-    head_.h_logit[r] = live ? r : -1;
+  bind_batch(&head_, ntok, ntok);
+  for (int r = 0; r < ntok; ++r) {
+    head_.h_seq[r] = seq;
+    head_.h_logit[r] = r;
   }
-  TS_RETURN_IF_ERROR(dev_.copy_to_device_async(pf_.dev, 0, pf_.host.data(), pf_.host.size(), s));
-  TS_RETURN_IF_ERROR(dev_.copy_to_device_async(head_.dev, 0, head_.host.data(), head_.host.size(), s));
+  TS_RETURN_IF_ERROR(upload_metadata(pf_, pf_.h_ids));
+  TS_RETURN_IF_ERROR(upload_metadata(head_, head_.h_logit + ntok));
 
   const int kvb = kv_bucket(st.npast + ntok, opt_.max_context);
   const bool greedy = can_fast_argmax(st.params);
@@ -1056,9 +1115,14 @@ Status StepCore::run_speculate(int seq, int k, const std::vector<int32_t>& stop_
   }
 
   if (use_lookup) {
-    // Prompt-lookup hit: skip mtp_draft completely and jump straight to prepare_step + verify.
+    // Offset-one MTP normally fills P during the first draft. Lookup skips it,
+    // and commit starts at P+1. Use the previous hidden state before verification.
+    if (sync_lookup_anchor) {
+      const ForwardArgs ma = forward_args(mtp_[0], 1, 1, false, kvb, false);
+      TS_RETURN_IF_ERROR(model_.forward->mtp_sync_kv(s, ma, seq));
+    }
     if (couple) TS_RETURN_IF_ERROR(model_.sampler->save_rng(s));
-    if (model_.forward->needs_host_verify_ids()) {
+    if (host_verify) {
       ForwardArgs fa = forward_args(pf_, 1, ntok, false, kvb, false);
       TS_RETURN_IF_ERROR(model_.forward->prepare_step(s, fa));
     }
@@ -1068,7 +1132,7 @@ Status StepCore::run_speculate(int seq, int k, const std::vector<int32_t>& stop_
     } else {
       TS_RETURN_IF_ERROR(enqueue_spec_verify(k_eff, kvb, greedy));
     }
-  } else if (model_.forward->needs_host_verify_ids()) {
+  } else if (host_verify) {
     // Two-phase graphed speculate: Phase 1 graph (k MTP drafts) -> D2H sync -> prepare_step (PLE) -> Phase 2 graph.
     if (opt_.graphs && model_.forward->supports_graphs()) {
       TS_ASSIGN_OR_RETURN(backend::Graph * dg, spec_draft_graph(k_eff, kvb, greedy));
@@ -1104,7 +1168,7 @@ Status StepCore::run_speculate(int seq, int k, const std::vector<int32_t>& stop_
   if (couple) {
     TS_RETURN_IF_ERROR(model_.sampler->copy_saved_rng_to_host(s, h_spec_rng_.as<uint64_t>(), opt_.max_seqs));
   }
-  if (!use_lookup && !host_block_draft) {
+  if (!use_lookup && !host_verify) {
     TS_RETURN_IF_ERROR(dev_.copy_to_host_async(h_draft, spec_ids_, 4, static_cast<size_t>(k_eff) * 4, s));
   }
   TS_RETURN_IF_ERROR(dev_.copy_to_host_async(h_target, spec_ids_, static_cast<size_t>(target_off) * 4,
@@ -1164,6 +1228,7 @@ Status StepCore::run_speculate(int seq, int k, const std::vector<int32_t>& stop_
       // round's mtp_sync_kv DMA has completed, and the next round does not touch mtp_sync_ until after
       // its own readback sync(). No trailing sync() is needed.
       const int mt = m - 1;
+      bind_batch(&mtp_sync_, 1, mt);
       mtp_sync_.h_seq[0] = seq;
       mtp_sync_.h_npast[0] = st.npast + poff;
       mtp_sync_.h_ntok[0] = mt;
@@ -1175,7 +1240,7 @@ Status StepCore::run_speculate(int seq, int k, const std::vector<int32_t>& stop_
         mtp_sync_.h_pos[i] = st.npast + poff + i;
         mtp_sync_.h_ids[i] = (*out_ids)[static_cast<size_t>(i)];
       }
-      TS_RETURN_IF_ERROR(dev_.copy_to_device_async(mtp_sync_.dev, 0, mtp_sync_.host.data(), mtp_sync_.host.size(), s));
+      TS_RETURN_IF_ERROR(upload_metadata(mtp_sync_, mtp_sync_.h_ids + mt));
       ForwardArgs ma = forward_args(mtp_sync_, 1, mt, false, st.npast + poff + mt, false);
       TS_RETURN_IF_ERROR(model_.forward->mtp_sync_kv(s, ma));
     }
@@ -1466,6 +1531,7 @@ Status StepCore::speculate_batch(const std::vector<int>& seqs, int k, const std:
   if (!s.is_ok()) {
     dec_seqs_.clear();
     for (int q : seqs) seqs_[static_cast<size_t>(q)].broken = true;
+    if (lost_.is_ok()) TS_RETURN_IF_ERROR(sync());
   }
   return s;
 }
@@ -1493,6 +1559,7 @@ Status StepCore::run_speculate_batch(const std::vector<int>& seqs, int k, const 
   const int poff = model_.forward->mtp_pos_offset();
   const int n_mtp = has_block ? 1 : k;
   for (int j = 0; j < n_mtp; ++j) {
+    bind_batch(&mtp_[j], B, B);
     for (int b = 0; b < B; ++b) {
       const int sq = seqs[static_cast<size_t>(b)];
       const int mpos = has_block ? seqs_[static_cast<size_t>(sq)].npast
@@ -1507,10 +1574,11 @@ Status StepCore::run_speculate_batch(const std::vector<int>& seqs, int k, const 
       mtp_[j].h_ids[b] = seqs_[static_cast<size_t>(sq)].last_id;
     }
     mtp_[j].h_tok0[B] = B;
-    TS_RETURN_IF_ERROR(dev_.copy_to_device_async(mtp_[j].dev, 0, mtp_[j].host.data(), mtp_[j].host.size(), s));
+    TS_RETURN_IF_ERROR(upload_metadata(mtp_[j], mtp_[j].h_ids + B));
   }
   TS_RETURN_IF_ERROR(dev_.copy_to_device_async(spec_ids_, 0, mtp_[0].h_ids, static_cast<size_t>(B) * 4, s));
 
+  bind_batch(&pf_, B, ntok_tot);
   for (int b = 0; b < B; ++b) {
     const int sq = seqs[static_cast<size_t>(b)];
     const Seq& st = seqs_[static_cast<size_t>(sq)];
@@ -1522,23 +1590,19 @@ Status StepCore::run_speculate_batch(const std::vector<int>& seqs, int k, const 
     for (int j = 0; j < ntok_per; ++j) {
       pf_.h_row[b * ntok_per + j] = b;
       pf_.h_pos[b * ntok_per + j] = st.npast + j;
-      pf_.h_ids[b * ntok_per + j] = 0;
     }
   }
   pf_.h_tok0[B] = ntok_tot;
   // Position-major head layout: row (t * B + b) gathers hidden token (b * ntok_per + t) for seqs[b].
-  for (int r = 0; r < head_.rows_cap; ++r) {
-    head_.h_seq[r] = -1;
-    head_.h_logit[r] = -1;
-  }
+  bind_batch(&head_, ntok_tot, ntok_tot);
   for (int t = 0; t < ntok_per; ++t) {
     for (int b = 0; b < B; ++b) {
       head_.h_seq[t * B + b] = seqs[static_cast<size_t>(b)];
       head_.h_logit[t * B + b] = b * ntok_per + t;
     }
   }
-  TS_RETURN_IF_ERROR(dev_.copy_to_device_async(pf_.dev, 0, pf_.host.data(), pf_.host.size(), s));
-  TS_RETURN_IF_ERROR(dev_.copy_to_device_async(head_.dev, 0, head_.host.data(), head_.host.size(), s));
+  TS_RETURN_IF_ERROR(upload_metadata(pf_, pf_.h_ids));
+  TS_RETURN_IF_ERROR(upload_metadata(head_, head_.h_logit + ntok_tot));
 
   const size_t pb = model_.sampler->params_bytes();
   if (!all_greedy) {
@@ -1554,15 +1618,15 @@ Status StepCore::run_speculate_batch(const std::vector<int>& seqs, int k, const 
   int32_t* h_target = h_spec_ids_.as<int32_t>() + target_off;
 
   // 2. Single CUDA graph (or two-phase graphed for host-PLE models like Qwen4): k batched MTP drafts -> transpose -> verify.
-  const bool host_block_batch = has_block && model_.forward->needs_host_verify_ids();
-  if (model_.forward->needs_host_verify_ids()) {
+  const bool host_verify = model_.forward->needs_host_verify_ids();
+  if (host_verify) {
     if (opt_.graphs && model_.forward->supports_graphs()) {
       TS_ASSIGN_OR_RETURN(backend::Graph * dg, batch_draft_graph(B, k, kvb, all_greedy));
       TS_RETURN_IF_ERROR(dg->launch(s));
     } else {
       TS_RETURN_IF_ERROR(enqueue_batch_draft(B, k, kvb, all_greedy));
     }
-    if (!host_block_batch) {
+    if (!has_block) {
       TS_RETURN_IF_ERROR(
           dev_.copy_to_host_async(h_draft_kb, spec_ids_, static_cast<size_t>(B) * 4, static_cast<size_t>(k * B) * 4, s));
       TS_RETURN_IF_ERROR(sync());
@@ -1592,7 +1656,7 @@ Status StepCore::run_speculate_batch(const std::vector<int>& seqs, int k, const 
   if (couple) {
     TS_RETURN_IF_ERROR(model_.sampler->copy_saved_rng_to_host(s, h_spec_rng_.as<uint64_t>(), opt_.max_seqs));
   }
-  if (!host_block_batch) {
+  if (!host_verify) {
     TS_RETURN_IF_ERROR(
         dev_.copy_to_host_async(h_draft_kb, spec_ids_, static_cast<size_t>(B) * 4, static_cast<size_t>(k * B) * 4, s));
   }
@@ -1613,6 +1677,7 @@ Status StepCore::run_speculate_batch(const std::vector<int>& seqs, int k, const 
   bool any_last_update = false;
   int sync_max_kv = 1;
   int sync_tokens = 0;
+  if (!has_block) bind_batch(&mtp_sync_, B, ntok_tot);
   for (int b = 0; b < B; ++b) {
     const int sq = seqs[static_cast<size_t>(b)];
     Seq& st = seqs_[static_cast<size_t>(sq)];
@@ -1690,7 +1755,7 @@ Status StepCore::run_speculate_batch(const std::vector<int>& seqs, int k, const 
   }
   if (any_mtp_sync) {
     mtp_sync_.h_tok0[B] = sync_tokens;
-    TS_RETURN_IF_ERROR(dev_.copy_to_device_async(mtp_sync_.dev, 0, mtp_sync_.host.data(), mtp_sync_.host.size(), s));
+    TS_RETURN_IF_ERROR(upload_metadata(mtp_sync_, mtp_sync_.h_ids + sync_tokens));
     ForwardArgs ma = forward_args(mtp_sync_, B, sync_tokens, false, sync_max_kv, false);
     TS_RETURN_IF_ERROR(model_.forward->mtp_sync_kv(s, ma));
   }
@@ -1826,6 +1891,7 @@ Status StepCore::score_prompt(int seq, const int32_t* ids, int n, const std::vec
       while (at < positions.size() && positions[at] < first + tokens && group.size() < static_cast<size_t>(opt_.max_batch)) group.push_back(positions[at++]);
       const int B = static_cast<int>(group.size());
       TS_RETURN_IF_ERROR(sync());  // the staging block is reused
+      bind_batch(&head_, head_.rows_cap, head_.tokens_cap);
       for (int b = 0; b < head_.rows_cap; ++b) {
         const bool live = b < B;
         head_.h_seq[b] = live ? seq : -1;
@@ -1841,7 +1907,10 @@ Status StepCore::score_prompt(int seq, const int32_t* ids, int n, const std::vec
     return Status::ok();
   };
   Status s = run_prefill(seq, ids, n, false, nullptr, heads);
-  if (!s.is_ok()) st.broken = true;
+  if (!s.is_ok()) {
+    st.broken = true;
+    if (lost_.is_ok()) TS_RETURN_IF_ERROR(sync());
+  }
   return s;
 }
 
@@ -1881,6 +1950,9 @@ Status StepCore::score_decode(const std::vector<int>& seqs, const std::vector<in
     }
     for (size_t i = 0; i < seqs.size(); ++i) {
       Seq& st = seqs_[static_cast<size_t>(seqs[i])];
+      // A subsequent prompt extension needs the hidden row of the forced token.
+      if (model_.forward->has_mtp() && !model_.forward->has_block_draft() && model_.forward->mtp_pos_offset() == 1)
+        TS_RETURN_IF_ERROR(model_.forward->commit_verify_hidden(*stream_, seqs[i], static_cast<int>(i)));
       st.npast += 1;
       st.fed.push_back(ids[i]);
       st.sampled = false;  // what it sampled follows the forced id, not the caller's
@@ -1891,6 +1963,7 @@ Status StepCore::score_decode(const std::vector<int>& seqs, const std::vector<in
   if (!s.is_ok()) {
     dec_seqs_.clear();
     for (int q : seqs) seqs_[static_cast<size_t>(q)].broken = true;
+    if (lost_.is_ok()) TS_RETURN_IF_ERROR(sync());
   }
   return s;
 }

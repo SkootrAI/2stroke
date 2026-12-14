@@ -25,6 +25,14 @@
 namespace ts {
 namespace blocks {
 
+#if defined(TWOSTROKE_HAVE_HIP)
+// Host-side hint for one decode launch. The immutable FP8 matrix must outlive graph replay.
+struct AttnPrefetch {
+  const void* weights = nullptr;  // [2048][4096], 16-byte aligned
+  bool launched = false;
+};
+#endif
+
 struct AttnShape {
   int heads = 0;     // Hq
   int kv_heads = 0;  // Hkv, divides Hq; query head c uses KV head floor(c / (Hq / Hkv))

@@ -41,6 +41,8 @@ class KvPool {
   // Gives the slot every block of positions [0, cap) and writes its table. The stream must be synchronized. After an
   // error the slot holds nothing.
   Status reserve(backend::Device& device, int seq, int cap);
+  // Clear one layer of a newly reserved slot, coalescing adjacent physical blocks.
+  Status clear_layer(backend::Device& device, backend::Stream& stream, int seq, int layer);
   // Returns the slot's blocks (host only: the caller made sure that no work uses them).
   void release(int seq);
 

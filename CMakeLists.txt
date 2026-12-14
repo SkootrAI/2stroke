@@ -359,13 +359,56 @@ if(TWOSTROKE_ENABLE_GPU OR TWOSTROKE_ENABLE_METAL)
   add_executable(twostroke_tests_metal_ops_gpu
     tests/test_main.cpp
     tests/blocks/test_metal_ops_gpu.cpp)
-  target_link_libraries(twostroke_tests_metal_ops_gpu PRIVATE twostroke_blocks_linear twostroke_dense)
+  target_link_libraries(twostroke_tests_metal_ops_gpu PRIVATE twostroke_blocks_linear twostroke_dense twostroke_blocks_attn_kv)
   add_dependencies(tests twostroke_tests_metal_ops_gpu)
   add_test(NAME metal_ops_gpu COMMAND ${TWOSTROKE_GPU_TEST_PREFIX} $<TARGET_FILE:twostroke_tests_metal_ops_gpu>)
   if(TWOSTROKE_ENABLE_METAL)
     set_tests_properties(metal_ops_gpu PROPERTIES LABELS "gpu;metal")
+    set_property(TEST metal_ops_gpu PROPERTY ENVIRONMENT
+                 TS_MTL_GQA_FIXED=0 TS_MTL_MOE_T1_FIXED=0 TS_MTL_MOE_T3_FIXED=0 TS_MTL_MOE_GATE_FIXED=0
+                 TS_MTL_MOE_FUSED_DOWN=0 TS_MTL_FP8_T3_K2048=0 TS_MTL_FP8_T1_2R=0
+                 TS_MTL_HC_FIXED=0 TS_MTL_HC_T3_FIXED=0 TS_MTL_FP8_OUT_FIXED=0 TS_MTL_FP8_GLU_FIXED=0 TS_MTL_FP8_GLU_T3_FIXED=0
+                 TS_MTL_FP8_HEAD_FIXED=0 TS_MTL_MOE_ORDERED=0)
+    add_test(NAME metal_fp8_wide_2r COMMAND ${TWOSTROKE_GPU_TEST_PREFIX}
+             $<TARGET_FILE:twostroke_tests_metal_ops_gpu> qwen4_fp8_wide_projection)
+    set_tests_properties(metal_fp8_wide_2r PROPERTIES LABELS "gpu;metal" ENVIRONMENT "TS_MTL_FP8_T1_2R=1")
+    add_test(NAME metal_fp8_k2048_specialized COMMAND ${TWOSTROKE_GPU_TEST_PREFIX}
+             $<TARGET_FILE:twostroke_tests_metal_ops_gpu> qwen4_fp8_wide_projection)
+    set_tests_properties(metal_fp8_k2048_specialized PROPERTIES LABELS "gpu;metal"
+                         ENVIRONMENT "TS_MTL_FP8_T1_2R=1;TS_MTL_FP8_T3_K2048=1")
+    add_test(NAME metal_fp8_head_specialized COMMAND ${TWOSTROKE_GPU_TEST_PREFIX}
+             $<TARGET_FILE:twostroke_tests_metal_ops_gpu> metal_fp8_head_projection)
+    set_tests_properties(metal_fp8_head_specialized PROPERTIES LABELS "gpu;metal"
+                         ENVIRONMENT "TS_MTL_FP8_T1_2R=0;TS_MTL_FP8_HEAD_FIXED=1")
+    add_test(NAME metal_fp8_output_specialized COMMAND ${TWOSTROKE_GPU_TEST_PREFIX}
+             $<TARGET_FILE:twostroke_tests_metal_ops_gpu> metal_fp8_output_projections metal_fp8_shared_gate)
+    set_tests_properties(metal_fp8_output_specialized PROPERTIES LABELS "gpu;metal"
+                         ENVIRONMENT "TS_MTL_FP8_OUT_FIXED=1;TS_MTL_FP8_GLU_FIXED=1;TS_MTL_FP8_GLU_T3_FIXED=1")
+    add_test(NAME metal_gqa_specialized COMMAND ${TWOSTROKE_GPU_TEST_PREFIX}
+             $<TARGET_FILE:twostroke_tests_metal_ops_gpu> metal_gqa_verify)
+    set_tests_properties(metal_gqa_specialized PROPERTIES LABELS "gpu;metal"
+                         ENVIRONMENT "TS_MTL_GQA_DECODE=1;TS_MTL_GQA_FIXED=1")
+    add_test(NAME metal_hc_fixed COMMAND ${TWOSTROKE_GPU_TEST_PREFIX}
+             $<TARGET_FILE:twostroke_tests_metal_ops_gpu> "qwen4_hc_fp8_*")
+    set_tests_properties(metal_hc_fixed PROPERTIES LABELS "gpu;metal" ENVIRONMENT "TS_MTL_HC_FIXED=1;TS_MTL_HC_T3_FIXED=1")
+    add_test(NAME metal_moe_ordered_specialized COMMAND ${TWOSTROKE_GPU_TEST_PREFIX}
+             $<TARGET_FILE:twostroke_tests_metal_ops_gpu> metal_moe_nvfp4_prefill_order)
+    set_tests_properties(metal_moe_ordered_specialized PROPERTIES LABELS "gpu;metal"
+                         ENVIRONMENT "TS_MTL_MOE_ORDERED=1")
+    foreach(case IN ITEMS moe_nvfp4_single_token metal_moe_nvfp4_three_tokens metal_moe_nvfp4_small_batch)
+      add_test(NAME ${case}_specialized COMMAND ${TWOSTROKE_GPU_TEST_PREFIX}
+               $<TARGET_FILE:twostroke_tests_metal_ops_gpu> ${case})
+      set_tests_properties(${case}_specialized PROPERTIES LABELS "gpu;metal"
+                           ENVIRONMENT "TS_MTL_MOE_T1_FIXED=1;TS_MTL_MOE_GATE_FIXED=1;TS_MTL_MOE_T3_FIXED=1;TS_MTL_MOE_FUSED_DOWN=1")
+    endforeach()
   else()
     set_tests_properties(metal_ops_gpu PROPERTIES LABELS gpu)
+    if(TWOSTROKE_ENABLE_HIP)
+      set_tests_properties(metal_ops_gpu PROPERTIES ENVIRONMENT "TS_HIP_HC_FIXED=0")
+      add_test(NAME hip_hc_fixed COMMAND ${TWOSTROKE_GPU_TEST_PREFIX}
+               $<TARGET_FILE:twostroke_tests_metal_ops_gpu> qwen4_hc_fp8_single_token)
+      set_tests_properties(hip_hc_fixed PROPERTIES LABELS "gpu;hip" ENVIRONMENT "TS_HIP_HC_FIXED=1")
+    endif()
   endif()
 endif()
 

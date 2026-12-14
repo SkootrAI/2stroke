@@ -14,7 +14,12 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) read_kernel(const uint8_t* w, int rows, int
   const int lane = static_cast<int>(ts_lane()), wave = static_cast<int>(ts_block_x()) * 8 + static_cast<int>(ts_warp());
   if (PAD_KB > 0) {
     TS_SHARED uint32_t pad[PAD_KB > 0 ? PAD_KB * 256 : 1];
-    __asm__ volatile("" : : "r"(&pad[0]) : "memory");  // the group gets the memory; nothing is done with it
+    // Reserve the padding without accessing it. CUDA generic pointers need a 64-bit operand.
+#if defined(TS_DEVICE_CUDA)
+    __asm__ volatile("" : : "l"(&pad[0]) : "memory");
+#else
+    __asm__ volatile("" : : "r"(&pad[0]) : "memory");
+#endif
   }
   if (wave * 8 >= rows) return;
   const uint8_t* base = w + static_cast<size_t>(wave) * 8 * row_bytes;
