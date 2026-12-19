@@ -68,7 +68,7 @@ Constraint::~Constraint() = default;
 void set_framing(const engine::ReplyFormat& format, Options* options) {
   if (format.kind == engine::ReplyFormat::Kind::kInlineThink) {
     options->framing = Options::Framing::kInlineThink;
-    options->inline_ids = {format.think_open, format.think_close, format.tool_open, format.tool_close};
+    options->inline_ids = {format.think_open, format.think_close, format.tool_open, format.tool_close, format.tool_args};
     options->end_ids = format.end_of_turn;
     return;
   }
@@ -132,7 +132,8 @@ Result<std::shared_ptr<const Constraint>> Constraint::tool_call(const std::vecto
                                                                 const Options& options) {
   TS_RETURN_IF_ERROR(check_options(options));
   const bool inl = options.framing == Options::Framing::kInlineThink;
-  if (inl && (options.inline_ids.tool_open < 0 || options.inline_ids.tool_close < 0))
+  const bool inl_split = inl && options.inline_ids.tool_args >= 0;
+  if (inl && (options.inline_ids.tool_open < 0 || (!inl_split && options.inline_ids.tool_close < 0)))
     return Status(StatusCode::kInvalidArgument, "constrain: the model has no tool call ids");
   if (tools.empty()) return Status(StatusCode::kInvalidArgument, "constrain: a tool call needs at least one tool");
   for (size_t i = 0; i < tools.size(); ++i) {
@@ -193,19 +194,27 @@ Result<std::shared_ptr<const Constraint>> Constraint::tool_call(const std::vecto
     Node seq;
     seq.kind = NodeKind::kSeq;
     seq.where = "tools[" + sel[i]->name + "]";
-    detail::SeqItem a, b, e;
-    // kInlineThink: the part up to the colon is the name literal (it picks the tool); the space before the value and
-    // the LF before </tool_call> belong to the body, so that a token may join them to the braces.
-    a.lit = inl ? std::string(" ") : "{\"name\":" + json::quote(sel[i]->name) + ",\"args\":";
-    b.node = r;
-    e.lit = inl ? "}\n" : "}";
-    seq.seq = {a, b, e};
-    seq.tight = inl;
+    if (inl_split) {
+      // Tekken v15: [TOOL_CALLS]<name>[ARGS]<json_object> with no wrapper around the arguments object.
+      detail::SeqItem b;
+      b.node = r;
+      seq.seq = {b};
+      seq.tight = true;
+    } else {
+      detail::SeqItem a, b, e;
+      // kInlineThink: the part up to the colon is the name literal (it picks the tool); the space before the value and
+      // the LF before </tool_call> belong to the body, so that a token may join them to the braces.
+      a.lit = inl ? std::string(" ") : "{\"name\":" + json::quote(sel[i]->name) + ",\"args\":";
+      b.node = r;
+      e.lit = inl ? "}\n" : "}";
+      seq.seq = {a, b, e};
+      seq.tight = inl;
+    }
     c->tool_seq_.push_back(g->add(std::move(seq)));
     c->tool_names_.push_back(sel[i]->name);
   }
   std::vector<std::string> heads = c->tool_names_;
-  if (inl)
+  if (inl && !inl_split)
     for (std::string& n : heads) n = "\n{\"name\": " + json::quote(n) + ", \"arguments\":";
   c->name_seq_ = g->add_literal(heads, "(tool names)");
   if (inl) g->nodes[static_cast<size_t>(c->name_seq_)].tight = true;
@@ -479,9 +488,19 @@ void Matcher::compute_mask(uint32_t* out) {
   }
   const bool end = m_->can_end(top_);
   if (inl) {
-    if (phase_ == kName) return;  // the literal ends in the body, without an id of its own
+    if (phase_ == kName) {
+      if (split_inline_tool() && end) allow(in.tool_args);
+      return;
+    }
     if (c_->is_tool_call()) {
-      if (end) allow(in.tool_close);
+      if (end) {
+        if (in.tool_close >= 0) {
+          allow(in.tool_close);
+        } else {
+          for (TokenId e : c_->options().end_ids) allow(e);
+          if (c_->options().parallel_tool_calls) allow(in.tool_open);
+        }
+      }
       return;
     }
     if (body_.empty()) {
@@ -561,9 +580,18 @@ bool Matcher::allowed(TokenId id) const {
       case kDone: return false;
       default: break;
     }
+    if (phase_ == kName && split_inline_tool() && id == in.tool_args) return m_->can_end(top_);
     if (phase_ == kBody) {
       if (!c_->is_tool_call() && body_.empty() && ((id == in.think_open && thinking_allowed()) || lf)) return true;
-      if (m_->can_end(top_) && (c_->is_tool_call() ? id == in.tool_close : is_end)) return true;
+      if (m_->can_end(top_)) {
+        if (!c_->is_tool_call()) {
+          if (is_end) return true;
+        } else if (in.tool_close >= 0) {
+          if (id == in.tool_close) return true;
+        } else {
+          if (is_end || (c_->options().parallel_tool_calls && id == in.tool_open)) return true;
+        }
+      }
     }
     if (!normal) return false;
     const Machine::Mark mk = m_->mark();
@@ -635,16 +663,28 @@ Status Matcher::advance(TokenId id) {
       phase_ = v.special[static_cast<size_t>(id)] ? kDone : kHeader;
       return Status::ok();
     }
-    if (phase_ == kBody && v.special[static_cast<size_t>(id)]) {  // tool_close, or an end id
+    if (phase_ == kName && split_inline_tool() && id == in.tool_args) {
+      const auto& names = c_->tool_names();
+      const size_t t = static_cast<size_t>(std::find(names.begin(), names.end(), body_) - names.begin());
+      if (t >= names.size()) return Status(StatusCode::kInternal, "constrain: tool name '" + body_ + "' not found");
+      start_body(c_->tool_seq_[t]);
+      return Status::ok();
+    }
+    if (phase_ == kBody && v.special[static_cast<size_t>(id)]) {  // tool_close, tool_open (parallel), or an end id
       ++calls_;
-      phase_ = c_->is_tool_call() ? kAfterBody : kDone;
+      if (c_->is_tool_call() && in.tool_close < 0 && id == in.tool_open) {
+        after_think_ = false;
+        start_name();
+      } else {
+        phase_ = (c_->is_tool_call() && in.tool_close >= 0) ? kAfterBody : kDone;
+      }
       return Status::ok();
     }
     int32_t s = -1;
     if (!step_token(id, &s)) return Status(StatusCode::kInternal, "constrain: allowed token rejected by the machine");
     commit(s);
     body_ += v.bytes[static_cast<size_t>(id)];
-    if (phase_ == kName) {
+    if (phase_ == kName && !split_inline_tool()) {
       const auto& heads = c_->tool_heads_;
       const size_t t = static_cast<size_t>(std::find(heads.begin(), heads.end(), body_) - heads.begin());
       if (t < heads.size()) start_body(c_->tool_seq_[t]);

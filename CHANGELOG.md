@@ -1,5 +1,13 @@
 # Changelog
 
+## v2026.12.18
+
+### Highlights
+
+- **NemoChonk-Nano-95B-A7B-Preview across all three backends:** Added full text, Pixtral vision (`Q8_0`), DeepSeek Sparse Attention (DSA), and 1-layer native MTP speculative decoding support on NVIDIA CUDA (`sm_120a`/`sm_121a`), AMD ROCm (`gfx1151`), and Apple Silicon Metal (`64 GB` unified memory). Verified with the `opt1` premix (`turbo4` KV): RTX PRO 6000 Blackwell (`198.9 tok/s` plain, `230.6-329.5 tok/s` `--spec`, `16,537 tok/s` `pp2048`), NVIDIA DGX Spark GB10 (`50.2 tok/s` plain, `57.5-79.5 tok/s` `--spec`, `3,820 tok/s` `pp2048`), Apple M1 Ultra (`61.2 tok/s` plain, `55.3-77.0 tok/s` `--spec`, `148.6 / 153.2 tok/s` `4s/8s`), and AMD Strix Halo (`44.9 tok/s` plain, `47.7-66.5 tok/s` `--spec`, `1,711 tok/s` `pp4096`).
+- **Prefill and decode optimizations:** Added chunked parallel WY-form GDP prefill on CUDA and ROCm, Blackwell native MXFP4 Tensor Core grouped MoE prefill, lossless sparse MXFP4 `W2` zero-skipping, a 32K shortlist MTP draft head, fused CUDA NVFP4 activation quantization, ROCm M-grouped NVFP4 prefill, and 16-byte aligned split `Q8_0` `lm_head` on Metal.
+- **Memory-aware DSA & prefill sizing:** Sized the DSA index cache dynamically from context limits and available VRAM, and automatically stepped `prefill_chunk` down to `1024` on tight-VRAM devices so 64 GB Macs run `--spec` cleanly without swapping.
+
 ## v2026.12.14
 
 ### Highlights

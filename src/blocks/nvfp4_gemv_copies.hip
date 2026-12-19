@@ -23,7 +23,8 @@ struct GemvCopy {
   }
   static bool fits(const Nvfp4Args& a) {
     return a.tokens >= 2 && a.tokens <= kNvfp4GemvMax && a.w.n == N && a.w.k == K && a.ldx == K && a.ldy == N &&
-           a.y_type == kernels::dense::DType::kBF16 && a.glu == GLU && (a.residual != nullptr) == RES && (!RES || a.ld_residual == N);
+           a.y_type == kernels::dense::DType::kBF16 && a.glu == GLU && (a.residual != nullptr) == RES && (!RES || a.ld_residual == N) &&
+           (!((GLU || RES) && a.sq_relu_clamp > 0.0f));
   }
 };
 
@@ -32,7 +33,13 @@ struct GemvCopy {
   X(6144, 4096, false, false)   \
   X(4096, 4096, false, true)    \
   X(12288, 4096, true, false)   \
-  X(4096, 12288, false, true)
+  X(4096, 12288, false, true)   \
+  X(18432, 3072, false, false)  \
+  X(3072, 1536, false, false)   \
+  X(4096, 3072, false, false)   \
+  X(3072, 4096, false, false)   \
+  X(12288, 3072, false, false)  \
+  X(3072, 12288, false, false)
 
 template <class C>
 Status run(backend::Stream& s, const Nvfp4Args& a, const GemvParams& p, int blocks) {

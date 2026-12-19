@@ -33,8 +33,10 @@ extern const char kQwen35SplitPattern[];
 extern const char kIcuQwen35SplitPattern[];
 extern const char kMiniCpm5SplitPattern[];
 extern const char kIcuMiniCpm5SplitPattern[];
+extern const char kTekkenSplitPattern[];
+extern const char kIcuTekkenSplitPattern[];
 
-enum class SplitKind { kInkling, kQwen3, kQwen35, kMiniCpm5 };
+enum class SplitKind { kInkling, kQwen3, kQwen35, kMiniCpm5, kTekken };
 
 struct PieceRange {
   uint32_t begin;

@@ -60,6 +60,17 @@ Status linear(backend::Stream& s, const LinearArgs& a) {
     v.ldy = a.ldy;
     v.residual = a.residual;
     v.ld_residual = a.ld_residual;
+    v.sq_relu_clamp = a.sq_relu_clamp;
+#if defined(TWOSTROKE_HAVE_HIP)
+    if (a.fp8_prefill_scratch && a.fp8_prefill_scratch->valid() &&
+        a.fp8_prefill_scratch->kind() == backend::MemoryKind::kDevice) {
+      v.prefill_scratch = a.fp8_prefill_scratch->data();
+      v.prefill_scratch_bytes = a.fp8_prefill_scratch->size();
+    }
+#endif
+    if (v.residual && v.sq_relu_clamp > 0.0f) {
+      return invalid_argument("linear: residual and sq_relu_clamp cannot both be set");
+    }
     const bool decode = a.path == LinearPath::kGemv ||
                         (a.path == LinearPath::kAuto && a.tokens <= nvfp4_auto_gemv_max(device_arch(s)));
     return decode ? nvfp4_gemv(s, v) : nvfp4_gemm(s, v);
@@ -75,6 +86,7 @@ Status linear(backend::Stream& s, const LinearArgs& a) {
     f.ldy = a.ldy;
     f.residual = a.residual;
     f.ld_residual = a.ld_residual;
+    f.sq_relu_clamp = a.sq_relu_clamp;
 #if defined(TWOSTROKE_HAVE_HIP)
     f.fp8_prefill_scratch = a.fp8_prefill_scratch;
 #endif

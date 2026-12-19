@@ -14,6 +14,7 @@
 #include "text/gemma4_chat.h"
 #include "text/minicpm5_chat.h"
 #include "text/nanbeige_chat.h"
+#include "text/nemochonk_chat.h"
 #include "text/qwen3_chat.h"
 #include "text/qwen4_chat.h"
 #include "weights/sw2.h"
@@ -72,6 +73,7 @@ const text::ChatFormat* chat_by_name(const std::string& name) {
   if (name == text::inkling_chat_format().name()) return &text::inkling_chat_format();
   if (name == text::minicpm5_chat_format().name()) return &text::minicpm5_chat_format();
   if (name == text::nanbeige_chat_format().name()) return &text::nanbeige_chat_format();
+  if (name == text::nemochonk_chat_format().name()) return &text::nemochonk_chat_format();
   return nullptr;
 }
 
@@ -226,6 +228,7 @@ Result<std::unique_ptr<FolderPlan>> plan_folder(const Config& cfg, const std::ve
     }
   }
   p.create.spec_enabled = spec_enabled;
+  TS_ASSIGN_OR_RETURN(p.create.vision_enabled, cfg.get_bool("vision", true));
   p.spec_auto = spec_auto;
   so.spec_tokens = spec_enabled ? req_spec_single : 0;
   so.spec_batch_tokens = spec_enabled ? req_spec_batch : 0;
@@ -262,7 +265,11 @@ Result<std::unique_ptr<FolderPlan>> plan_folder(const Config& cfg, const std::ve
     p.model = std::move(m).value();
   }
   TS_ASSIGN_OR_RETURN(p.family, family::find_family(families, *p.model));
-  TS_ASSIGN_OR_RETURN(const std::string tok_text, p.model->folder.text("tokenizer.json"));
+  auto tok_res = p.model->folder.text("tokenizer.json");
+  if (!tok_res.is_ok() && tok_res.status().code() == StatusCode::kNotFound) {
+    tok_res = p.model->folder.text("tekken.json");
+  }
+  TS_ASSIGN_OR_RETURN(const std::string tok_text, std::move(tok_res));
   {
     auto t = text::Tokenizer::load_json(tok_text);
     if (!t.is_ok()) return t.status().with_context("loading the tokenizer");
@@ -276,7 +283,8 @@ Result<std::unique_ptr<FolderPlan>> plan_folder(const Config& cfg, const std::ve
   if (!own) return internal_error("%s: this program has no chat format '%s'", spec.name.c_str(), serve.chat_format.c_str());
   TS_ASSIGN_OR_RETURN(const std::string tmpl, folder_template(p.model->folder));
   const bool known_template = !tmpl.empty() && text::chat_format_for_template(tmpl) != nullptr;
-  TS_ASSIGN_OR_RETURN(p.chat, text::select_chat_format(tmpl, *own, allow_template));
+  const bool allow_missing_tmpl = allow_template || (tmpl.empty() && serve.chat_format == "nemochonk");
+  TS_ASSIGN_OR_RETURN(p.chat, text::select_chat_format(tmpl, *own, allow_missing_tmpl));
   TS_RETURN_IF_ERROR(p.chat->check_tokenizer(*p.tokenizer));
   for (const auto& t : serve.token_ids) {
     const auto id = p.tokenizer->special_token_id(t.first);
@@ -367,8 +375,12 @@ Result<std::unique_ptr<FolderServer>> FolderServer::start(std::unique_ptr<Folder
   const backend::DeviceInfo& di = device.info();
   if (p.engine.core.prefill_chunk == 0) {
     int chunk = m->prefill_chunk > 0 ? m->prefill_chunk : p.about.spec.prefill_chunk;
-    if (di.total_memory >= (size_t{48} << 30) && chunk < 4096) {
+    const bool tight_vram = (di.free_memory > 0 && di.free_memory < (size_t{4} << 30));
+    const bool ample_vram = (di.free_memory == 0 || di.free_memory >= (size_t{6} << 30));
+    if (di.total_memory >= (size_t{48} << 30) && ample_vram && chunk < 4096) {
       chunk = 4096;
+    } else if (tight_vram && chunk > 1024) {
+      chunk = 1024;
     }
     if (p.engine.core.max_context > 0 && chunk > p.engine.core.max_context) {
       chunk = p.engine.core.max_context;
@@ -405,7 +417,7 @@ Result<std::unique_ptr<FolderServer>> FolderServer::start(std::unique_ptr<Folder
     } else {
       p.engine.scheduler.spec_auto = true;
       p.engine.scheduler.spec_auto_max_k = (family_id == "minicpm5_moe") ? 6 : 3;
-      if (family_id == "minicpm5_moe") p.engine.scheduler.spec_batch_tokens = 0;
+      if (family_id == "minicpm5_moe" || family_id == "nemochonk_moe") p.engine.scheduler.spec_batch_tokens = 0;
       p.engine.scheduler.spec_prompt_lookup = true;
       p.engine.core.spec_prompt_lookup = true;
       TS_LOG_INFO("2stroke-serve: speculative decoding auto -> adaptive(0..%d)+lookup, batch=%d (family=%s, %s, %s)",

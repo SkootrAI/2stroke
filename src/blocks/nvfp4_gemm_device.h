@@ -36,6 +36,7 @@ struct GemmParams {
   const uint8_t* next_scales;
   int next_n;
   int next_k;
+  float sq_relu_clamp = 0.0f;
 };
 
 // Eight codes (one word) times a block scale as eight BF16 values.
@@ -71,6 +72,7 @@ TS_DEVICE dev::u32x4 expand_word(uint32_t word, float s) {
 template <class T>
 struct Nvfp4Source {
   using P = GemmParams;
+  static constexpr bool kWantsSqReluEpi = true;
   static_assert(T::kBN == 128 && T::kKB % 64 == 0, "a warp a band, whole scale words");
   static constexpr int kC = T::kKB / 64;  // chunks of 32 codes a thread moves per step
   int wr, wc;

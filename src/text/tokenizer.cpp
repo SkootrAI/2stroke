@@ -179,6 +179,7 @@ Result<std::string> read_file(const std::string& path) {
 class BpeTokenizer final : public Tokenizer {
  public:
   static Result<std::unique_ptr<Tokenizer>> from_json(std::string_view json, const std::string& tiktoken_path);
+  static Result<std::unique_ptr<Tokenizer>> from_tekken_json(const tjson::Value& root);
 
   std::vector<TokenId> encode(std::string_view text, const EncodeOptions& options) const override;
   std::string decode(Span<const TokenId> ids, const DecodeOptions& options) const override;
@@ -232,11 +233,18 @@ class BpeTokenizer final : public Tokenizer {
   void encode_piece(std::string_view piece, std::vector<TokenId>* out) const;
   void encode_run(std::string_view text, std::vector<TokenId>* out, bool at_start = false) const;
   void bpe(std::string_view piece, std::vector<TokenId>* out) const {
-    if (piece.size() <= 128) bpe_small(piece, out);
-    else bpe_large(piece, out);
+    if (tekken_bpe_) {
+      if (piece.size() <= 128) bpe_tekken_small(piece, out);
+      else bpe_tekken_large(piece, out);
+    } else {
+      if (piece.size() <= 128) bpe_small(piece, out);
+      else bpe_large(piece, out);
+    }
   }
   void bpe_small(std::string_view piece, std::vector<TokenId>* out) const;
   void bpe_large(std::string_view piece, std::vector<TokenId>* out) const;
+  void bpe_tekken_small(std::string_view piece, std::vector<TokenId>* out) const;
+  void bpe_tekken_large(std::string_view piece, std::vector<TokenId>* out) const;
 
   // Token bytes, concatenated; token i is pool_[offsets_[i], offsets_[i+1]).
   std::string pool_;
@@ -255,6 +263,7 @@ class BpeTokenizer final : public Tokenizer {
   bool sp_bpe_ = false;
   bool sp_prepend_first_ = false;
   bool sp_prepend_always_ = false;
+  bool tekken_bpe_ = false;
   TokenId byte_id_[256];
 
   std::vector<TokenId> piece_table_;  // open addressing, -1 = empty
@@ -293,6 +302,17 @@ Result<std::unique_ptr<Tokenizer>> BpeTokenizer::from_json(std::string_view json
   limits.max_values = kMaxJsonValues;
   TS_ASSIGN_OR_RETURN(tjson::Value root, tjson::parse(json, limits));
   if (!root.is_object()) return invalid_argument("tokenizer.json: not an object");
+
+  // Detect Tekken JSON (config + vocab array + special_tokens array, no model key).
+  if (!root.find("model")) {
+    const tjson::Value* cfg = root.find("config");
+    const tjson::Value* vocab = root.find("vocab");
+    const tjson::Value* specials = root.find("special_tokens");
+    if (cfg && cfg->is_object() && cfg->find("pattern") && cfg->find("default_num_special_tokens") &&
+        vocab && vocab->is_array() && specials && specials->is_array()) {
+      return from_tekken_json(root);
+    }
+  }
 
   // --- check that this is a tokenizer we implement ------------------------------------------
   const auto present = [](const tjson::Value* v) { return v && v->type != tjson::Type::kNull; };
@@ -604,6 +624,115 @@ Result<std::unique_ptr<Tokenizer>> BpeTokenizer::from_json(std::string_view json
   return std::unique_ptr<Tokenizer>(std::move(tok));
 }
 
+Result<std::unique_ptr<Tokenizer>> BpeTokenizer::from_tekken_json(const tjson::Value& root) {
+  Timer timer;
+  const tjson::Value* cfg = root.find("config");
+  const tjson::Value* pat = cfg->find("pattern");
+  const tjson::Value* num_sp_v = cfg->find("default_num_special_tokens");
+  if (!pat || !pat->is_string()) return invalid_argument("tekken.json: config.pattern is not a string");
+  if (pat->str != kTekkenSplitPattern)
+    return unimplemented("tekken.json: split pattern is not the supported Tekken v15 pattern");
+  if (!num_sp_v || num_sp_v->type != tjson::Type::kInt)
+    return invalid_argument("tekken.json: config.default_num_special_tokens is not an integer");
+  const long num_special = std::strtol(num_sp_v->str.c_str(), nullptr, 10);
+  if (num_special < 0 || num_special >= kMaxIds)
+    return invalid_argument("tekken.json: default_num_special_tokens %ld out of range", num_special);
+
+  long max_vocab_ranks = -1;
+  if (const tjson::Value* dvs = cfg->find("default_vocab_size")) {
+    if (dvs->type != tjson::Type::kInt)
+      return invalid_argument("tekken.json: config.default_vocab_size is not an integer");
+    const long vocab_cap = std::strtol(dvs->str.c_str(), nullptr, 10);
+    if (vocab_cap < num_special || vocab_cap > kMaxIds)
+      return invalid_argument("tekken.json: default_vocab_size %ld out of range", vocab_cap);
+    max_vocab_ranks = vocab_cap - num_special;
+  }
+
+  std::unique_ptr<BpeTokenizer> tok(new BpeTokenizer());
+  tok->ignore_merges_ = true;
+  tok->tekken_bpe_ = true;
+  for (int b = 0; b < 256; ++b) tok->byte_id_[b] = -1;
+
+  std::vector<std::string> bytes_of(static_cast<size_t>(num_special));
+  std::vector<uint8_t> flags(static_cast<size_t>(num_special), 0);
+
+  // --- special tokens (0 .. num_special - 1) -----------------------------------------------
+  const tjson::Value* specials = root.find("special_tokens");
+  if (specials->array.size() > kMaxAddedTokens)
+    return invalid_argument("tekken.json: %zu special tokens, at most %zu", specials->array.size(), kMaxAddedTokens);
+  for (const tjson::Value& a : specials->array) {
+    if (!a.is_object()) return invalid_argument("tekken.json: malformed special token");
+    const tjson::Value* rank_v = a.find("rank");
+    if (!rank_v || rank_v->type != tjson::Type::kInt)
+      return invalid_argument("tekken.json: special token rank is not an integer");
+    const long rank = std::strtol(rank_v->str.c_str(), nullptr, 10);
+    if (rank < 0 || rank >= num_special)
+      return invalid_argument("tekken.json: special token rank %ld out of range [0, %ld)", rank, num_special);
+    const tjson::Value* is_ctrl_v = a.find("is_control");
+    if (is_ctrl_v && is_ctrl_v->type != tjson::Type::kBool)
+      return invalid_argument("tekken.json: special token is_control is not a boolean");
+    const bool is_control = !is_ctrl_v || is_ctrl_v->boolean;
+    const tjson::Value* str_v = a.find("token_str");
+    if (str_v && str_v->type != tjson::Type::kNull && !str_v->is_string())
+      return invalid_argument("tekken.json: special token token_str is not a string");
+    if (str_v && str_v->is_string() && !str_v->str.empty()) {
+      if (str_v->str.size() > kMaxAddedBytes || !is_valid_utf8(str_v->str))
+        return invalid_argument("tekken.json: special token %ld is too long or not UTF-8", rank);
+      if (!bytes_of[rank].empty() || !tok->added_by_name_.emplace(str_v->str, static_cast<TokenId>(rank)).second)
+        return invalid_argument("tekken.json: duplicate special token rank %ld or text", rank);
+      bytes_of[rank] = str_v->str;
+      flags[rank] = kAdded | (is_control ? kSpecial : 0);
+    } else {
+      flags[rank] = is_control ? kSpecial : 0;
+    }
+  }
+
+  // --- vocab tokens (id = rank + num_special) ----------------------------------------------
+  const tjson::Value* vocab = root.find("vocab");
+  std::string decoded;
+  for (const tjson::Value& v : vocab->array) {
+    if (!v.is_object()) return invalid_argument("tekken.json: malformed vocab entry");
+    const tjson::Value* rank_v = v.find("rank");
+    const tjson::Value* tb_v = v.find("token_bytes");
+    if (!rank_v || rank_v->type != tjson::Type::kInt || !tb_v || !tb_v->is_string())
+      return invalid_argument("tekken.json: malformed vocab entry");
+    const long rank = std::strtol(rank_v->str.c_str(), nullptr, 10);
+    if (rank < 0) return invalid_argument("tekken.json: negative vocab rank %ld", rank);
+    if (max_vocab_ranks >= 0 && rank >= max_vocab_ranks) continue;
+    const long id = rank + num_special;
+    if (id < num_special || id >= kMaxIds)
+      return invalid_argument("tekken.json: vocab id %ld out of range", id);
+    if (!base64_decode(tb_v->str, &decoded) || decoded.empty() || decoded.size() > kMaxTokenBytes)
+      return invalid_argument("tekken.json: bad token_bytes for rank %ld", rank);
+    if (static_cast<size_t>(id) >= bytes_of.size()) {
+      bytes_of.resize(static_cast<size_t>(id) + 1);
+      flags.resize(bytes_of.size(), 0);
+    }
+    if (!bytes_of[id].empty()) return invalid_argument("tekken.json: duplicate vocab rank %ld", rank);
+    bytes_of[id] = decoded;
+  }
+
+  tok->offsets_.reserve(bytes_of.size() + 1);
+  tok->offsets_.push_back(0);
+  for (const std::string& b : bytes_of) {
+    tok->pool_ += b;
+    tok->offsets_.push_back(static_cast<uint32_t>(tok->pool_.size()));
+  }
+  tok->flags_ = std::move(flags);
+  for (const auto& kv : tok->added_by_name_)
+    tok->added_by_first_byte_[static_cast<uint8_t>(kv.first[0])].push_back(kv.second);
+  for (auto& list : tok->added_by_first_byte_)
+    std::sort(list.begin(), list.end(), [&](TokenId a, TokenId b) {
+      return tok->token_bytes(a).size() > tok->token_bytes(b).size();
+    });
+
+  TS_RETURN_IF_ERROR(tok->build_tables());
+  TS_ASSIGN_OR_RETURN(tok->pretok_, Pretokenizer::create(SplitKind::kTekken));
+  TS_LOG_DEBUG("tokenizer (tekken): %zu tokens, %zu added, loaded in %.0f ms", tok->vocab_size(),
+               tok->added_by_name_.size(), timer.elapsed_ms());
+  return std::unique_ptr<Tokenizer>(std::move(tok));
+}
+
 Status BpeTokenizer::build_tables() {
   const size_t n = vocab_size();
   // Whole-piece table over the normal tokens.
@@ -635,31 +764,33 @@ Status BpeTokenizer::build_tables() {
       if (byte_id_[b] < 0) return invalid_argument("tokenizer.json: byte fallback <0x%02X> has no token", b);
     }
   }
-  // Pair table.
-  cap = 1;
-  while (cap < merges_.size() * 2 + 2) cap <<= 1;
-  pair_table_.assign(cap, PairEntry{0, 0, 0});
-  pair_mask_ = cap - 1;
-  std::string joined;
-  for (size_t rank = 0; rank < merges_.size(); ++rank) {
-    const TokenId l = merges_[rank].first, r = merges_[rank].second;
-    joined.assign(piece_bytes(l));
-    joined.append(piece_bytes(r));
-    const TokenId result = lookup_piece(joined);
-    if (result < 0) return invalid_argument("tokenizer.json: merge %zu gives a string that is not a token", rank);
-    const uint64_t key = ((static_cast<uint64_t>(l) << 32) | static_cast<uint32_t>(r)) | (1ull << 63);
-    uint64_t h = mix64(key) & pair_mask_;
-    bool dup = false;
-    size_t probe = 0;
-    while (pair_table_[h].key != 0) {
-      if (++probe > kMaxProbe) return invalid_argument("tokenizer.json: degenerate merge list");
-      if (pair_table_[h].key == key) {
-        dup = true;  // a repeated pair keeps its first (lowest) rank
-        break;
+  // Pair table (unused for rank-based Tekken BPE).
+  if (!tekken_bpe_) {
+    cap = 1;
+    while (cap < merges_.size() * 2 + 2) cap <<= 1;
+    pair_table_.assign(cap, PairEntry{0, 0, 0});
+    pair_mask_ = cap - 1;
+    std::string joined;
+    for (size_t rank = 0; rank < merges_.size(); ++rank) {
+      const TokenId l = merges_[rank].first, r = merges_[rank].second;
+      joined.assign(piece_bytes(l));
+      joined.append(piece_bytes(r));
+      const TokenId result = lookup_piece(joined);
+      if (result < 0) return invalid_argument("tokenizer.json: merge %zu gives a string that is not a token", rank);
+      const uint64_t key = ((static_cast<uint64_t>(l) << 32) | static_cast<uint32_t>(r)) | (1ull << 63);
+      uint64_t h = mix64(key) & pair_mask_;
+      bool dup = false;
+      size_t probe = 0;
+      while (pair_table_[h].key != 0) {
+        if (++probe > kMaxProbe) return invalid_argument("tokenizer.json: degenerate merge list");
+        if (pair_table_[h].key == key) {
+          dup = true;  // a repeated pair keeps its first (lowest) rank
+          break;
+        }
+        h = (h + 1) & pair_mask_;
       }
-      h = (h + 1) & pair_mask_;
+      if (!dup) pair_table_[h] = PairEntry{key, static_cast<uint32_t>(rank), result};
     }
-    if (!dup) pair_table_[h] = PairEntry{key, static_cast<uint32_t>(rank), result};
   }
   // Pieces that are one token. With ignore_merges that is every vocabulary entry. Without, a piece
   // is always built by the merges; look up only the tokens that the merges do build, so that the
@@ -796,6 +927,98 @@ void BpeTokenizer::bpe_large(std::string_view piece, std::vector<TokenId>* out) 
   for (int32_t i = 0; i >= 0; i = parts[i].next) out->push_back(parts[i].id);
 }
 
+// Rank-based byte-BPE for Tekken: repeatedly merge the adjacent pair whose byte concatenation
+// has the lowest vocab rank (equivalently, lowest TokenId since id = rank + num_special), leftmost on ties.
+void BpeTokenizer::bpe_tekken_small(std::string_view piece, std::vector<TokenId>* out) const {
+  const size_t n = piece.size();
+  if (n == 0) return;
+  std::vector<TokenId> ids(n);
+  std::vector<uint32_t> pos(n + 1);
+  for (size_t i = 0; i < n; ++i) {
+    ids[i] = byte_id_[static_cast<uint8_t>(piece[i])];
+    pos[i] = static_cast<uint32_t>(i);
+  }
+  pos[n] = static_cast<uint32_t>(n);
+
+  auto pair_id = [&](size_t i) -> TokenId {
+    return lookup_piece(piece.substr(pos[i], pos[i + 2] - pos[i]));
+  };
+  std::vector<uint32_t> ranks(n - 1);
+  std::vector<TokenId> results(n - 1);
+  for (size_t i = 0; i + 1 < n; ++i) {
+    const TokenId res = pair_id(i);
+    results[i] = res;
+    ranks[i] = res >= 0 ? static_cast<uint32_t>(res) : kNoRank;
+  }
+  while (!ranks.empty()) {
+    size_t best = 0;
+    for (size_t i = 1; i < ranks.size(); ++i)
+      if (ranks[i] < ranks[best]) best = i;  // strict: leftmost on equal rank
+    if (ranks[best] == kNoRank) break;
+    ids[best] = results[best];
+    ids.erase(ids.begin() + best + 1);
+    pos.erase(pos.begin() + best + 1);
+    ranks.erase(ranks.begin() + best);
+    results.erase(results.begin() + best);
+    if (best > 0) {
+      const TokenId res = pair_id(best - 1);
+      results[best - 1] = res;
+      ranks[best - 1] = res >= 0 ? static_cast<uint32_t>(res) : kNoRank;
+    }
+    if (best < ranks.size()) {
+      const TokenId res = pair_id(best);
+      results[best] = res;
+      ranks[best] = res >= 0 ? static_cast<uint32_t>(res) : kNoRank;
+    }
+  }
+  out->insert(out->end(), ids.begin(), ids.end());
+}
+
+void BpeTokenizer::bpe_tekken_large(std::string_view piece, std::vector<TokenId>* out) const {
+  const size_t n = piece.size();
+  if (n == 0) return;
+  struct Part {
+    TokenId id;
+    uint32_t begin, end;
+    int32_t prev, next;
+  };
+  std::vector<Part> parts(n);
+  for (size_t i = 0; i < n; ++i) {
+    parts[i] = Part{byte_id_[static_cast<uint8_t>(piece[i])], static_cast<uint32_t>(i), static_cast<uint32_t>(i + 1),
+                    static_cast<int32_t>(i) - 1, i + 1 < n ? static_cast<int32_t>(i + 1) : -1};
+  }
+  struct Cand {
+    uint32_t rank;
+    int32_t pos;
+    TokenId left, right, result;
+    bool operator>(const Cand& o) const { return rank != o.rank ? rank > o.rank : pos > o.pos; }
+  };
+  std::priority_queue<Cand, std::vector<Cand>, std::greater<Cand>> heap;
+  auto push = [&](int32_t pos) {
+    const int32_t nx = parts[pos].next;
+    if (nx < 0) return;
+    const TokenId res = lookup_piece(piece.substr(parts[pos].begin, parts[nx].end - parts[pos].begin));
+    if (res >= 0) heap.push(Cand{static_cast<uint32_t>(res), pos, parts[pos].id, parts[nx].id, res});
+  };
+  for (size_t i = 0; i + 1 < n; ++i) push(static_cast<int32_t>(i));
+  std::vector<uint8_t> dead(n, 0);
+  while (!heap.empty()) {
+    const Cand c = heap.top();
+    heap.pop();
+    if (dead[c.pos]) continue;
+    const int32_t nx = parts[c.pos].next;
+    if (nx < 0 || parts[c.pos].id != c.left || parts[nx].id != c.right) continue;
+    parts[c.pos].id = c.result;
+    parts[c.pos].end = parts[nx].end;
+    dead[nx] = 1;
+    parts[c.pos].next = parts[nx].next;
+    if (parts[nx].next >= 0) parts[parts[nx].next].prev = c.pos;
+    if (parts[c.pos].prev >= 0) push(parts[c.pos].prev);
+    push(c.pos);
+  }
+  for (int32_t i = 0; i >= 0; i = parts[i].next) out->push_back(parts[i].id);
+}
+
 void BpeTokenizer::encode_piece(std::string_view piece, std::vector<TokenId>* out) const {
   if (!sp_bpe_ && piece.size() == 1) {
     out->push_back(byte_id_[static_cast<uint8_t>(piece[0])]);
@@ -914,8 +1137,14 @@ std::string BpeTokenizer::decode(Span<const TokenId> ids, const DecodeOptions& o
 }  // namespace
 
 Result<std::unique_ptr<Tokenizer>> Tokenizer::load(const std::string& model_dir) {
-  TS_ASSIGN_OR_RETURN(std::string json, read_file(model_dir + "/tokenizer.json"));
-  auto r = BpeTokenizer::from_json(json, model_dir + "/tiktoken/tokenizer.model");
+  std::string tiktoken_path = model_dir + "/tiktoken/tokenizer.model";
+  auto json = read_file(model_dir + "/tokenizer.json");
+  if (!json.is_ok() && json.status().code() == StatusCode::kNotFound) {
+    json = read_file(model_dir + "/tekken.json");
+    tiktoken_path.clear();
+  }
+  TS_RETURN_IF_ERROR(json.status());
+  auto r = BpeTokenizer::from_json(*json, tiktoken_path);
   if (!r.is_ok()) return r.status().with_context(model_dir);
   return r;
 }

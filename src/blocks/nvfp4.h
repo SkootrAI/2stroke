@@ -5,6 +5,7 @@
 // The GEMM feeds the WMMA with BF16(e * s), which is exact, so there is no range limit on x and no shift.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -46,6 +47,11 @@ struct Nvfp4Args {
   int seg_row[2] = {0, 0};
   // Optional hint: immediately-following NVFP4 linear consuming this SwiGLU output (skips BF16 y write + overlaps detile).
   const MatrixDesc* next_w = nullptr;
+  // Optional fused clamped squared-ReLU epilogue: v = max(0, c * tanh(x / c)); y = v * v (0 disables; not with glu/residual).
+  float sq_relu_clamp = 0.0f;
+  // Optional device workspace for pre-unpacked BF16 weights during grouped prefill (disjoint from all operands).
+  void* prefill_scratch = nullptr;
+  std::size_t prefill_scratch_bytes = 0;
 };
 
 // The K split (its log2) a device uses for a matrix of k inputs, or -1: the planner splits only to have enough waves. A
@@ -61,6 +67,16 @@ void nvfp4_warm_cublaslt();
 void nvfp4_prefetch_detile(backend::Stream& s, const MatrixDesc& w, int tokens);
 // Fused RMSNorm + NVFP4 activation pre-quantization for small-batch decode (returns true if handled).
 bool nvfp4_rmsnorm_quant(backend::Stream& s, const NormArgs& args, Status* out_status);
+struct Nvfp4QuantSlot {
+  uint32_t* x_fp4 = nullptr;
+  uint32_t* x_sc = nullptr;
+  int m_pad = 0;
+};
+bool nvfp4_quant_cache_slot(backend::Stream& s, const void* x_ptr, int m, int k, int ldx,
+                            Nvfp4QuantSlot* out, int slot_idx = 0);
+// Fused NVFP4 + BF16 paired GEMV sharing one BF16 input vector (returns launched=true when handled).
+Status try_nvfp4_bf16_paired_gemv(backend::Stream& s, const Nvfp4Args& a, const MatrixDesc& bf16, uint16_t* y_bf16,
+                                  int ld_bf16, bool& launched);
 #if defined(TS_DEVICE_CUDA) && defined(TS_HAVE_CUBLASLT)
 bool nvfp4_cublaslt_bf16_gemm(backend::Stream& s, int m, int n, int k, const void* w, const void* x, int ldx,
                               const void* res, int ld_res, void* y, int ldy);

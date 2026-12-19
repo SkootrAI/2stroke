@@ -13,6 +13,19 @@ Cross-vendor measurements taken through `2stroke serve` (`/v1/chat/completions`,
 
 ---
 
+## [NemoChonk-Nano-95B-A7B-Preview-premix](https://huggingface.co/SkootrAI/NemoChonk-Nano-95B-A7B-Preview-premix) (Skootr Premix, `turbo4` KV)
+
+Measured with `opt1` premix weights (`55.51 GB`, `enable_thinking = False`).
+
+| Hardware | Prefill (`512 / 2048 / 4096`) | Decode `1s` (plain) | Decode `1s` (`--spec`) | Decode `4s / 8s` (agg) |
+|---|---:|---:|---:|---:|
+| **AMD Strix Halo iGPU** (`gfx1151`) | `1,164 / 1,571 / 1,711` | `44.9` | `47.7-66.5` | `111.1 / 145.8` |
+| **Apple M1 Ultra** (Metal) | `585 / 661 / 550` | `61.2` | `55.3-77.0` | `148.6 / 153.2` |
+| **NVIDIA DGX Spark** (`GB10`, `sm_121`) | `2,370 / 3,820 / 3,797` | `50.2` | `57.5-79.5` | `104.6 / 157.9` |
+| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`) | `11,853 / 16,537 / 16,099` | `198.9` | `230.6-329.5` | `602.2 / 863.9` |
+
+---
+
 ## [Qwen4-35B-A3B-premix](https://huggingface.co/SkootrAI/Qwen4-35B-A3B-premix) (Skootr Premix, `turbo4` KV)
 
 Measured using the `1207` MTP premix weights (`e45bb952`).

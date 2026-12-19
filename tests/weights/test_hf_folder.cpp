@@ -19,6 +19,8 @@
 #include "server/json.h"
 #include "weights/hf_detect.h"
 #include "weights/hf_folder.h"
+#include "weights/pack.h"
+#include "weights/sw2.h"
 #include "weights/tensor_plan.h"
 
 using namespace ts;
@@ -1012,13 +1014,13 @@ TEST(hf_refuses_missing_and_odd_files) {
   CHECK_REFUSED(with([](const std::string&) {}, lim), kTooBig, "4 tensors");
   // Very many JSON values are refused before they are parsed.
   CHECK_REFUSED(with([](const std::string& d) {
-                  std::string h = "{\"a\":[" + std::string(2000000, '0');
+                  std::string h = "{\"a\":[" + std::string(4000000, '0');
                   for (size_t i = 7; i < h.size(); i += 2) h[i] = ',';
                   h += "]}";
                   std::string b(8, '\0');
                   for (int i = 0; i < 8; ++i) b[i] = static_cast<char>((h.size() >> (8 * i)) & 0xff);
                   write_file(d + "/model.safetensors", b + h);
-                }), kTooBig, "model.safetensors", "65536 tensors");
+                }), kTooBig, "model.safetensors", "131072 tensors");
 }
 
 TEST(hf_refuses_bad_safetensors) {
@@ -1758,4 +1760,408 @@ TEST(hf_real_qwen3_06b) {
   CHECK_EQ(s.to_string(), "OK");
   CHECK_EQ(count.bytes, f.tensor_bytes() - 311164928u);  // without the second copy of the embedding
   CHECK_EQ(count.end, r->plan.total_bytes);
+}
+
+TEST(hf_nemochonk_folder_and_detect) {
+  // Tiny NemoChonk-style model exercising all 4 layer groups (M, -, *E, ME), MTP, vision,
+  // params.json fallback, tekken.json fallback, and consolidated.safetensors(.index.json).
+  const int64_t d = 32, ffn_dim = 64, vocab = 64;
+  const int64_t n_heads = 2, n_kv_heads = 1, head_dim = 16;
+  const int64_t q_dim = n_heads * head_dim, kv_dim = n_kv_heads * head_dim;
+  const int64_t n_res = 3;
+  const int64_t gdp_qk_h = 2, gdp_v_h = 2, gdp_qk_d = 16, gdp_v_d = 8, gdp_hh = 2, gdp_conv = 4;
+  const int64_t gdp_q = gdp_qk_h * gdp_qk_d, gdp_k = gdp_qk_h * gdp_hh * gdp_qk_d;
+  const int64_t gdp_v = gdp_v_h * gdp_hh * gdp_v_d, gdp_o = gdp_v_h * gdp_v_d, gdp_beta = gdp_v_h * gdp_hh;
+  const int64_t dsa_h = 2, dsa_d = 16, dsa_q = dsa_h * dsa_d;
+  const int64_t n_exp = 2, exp_h = 64, exp_lat = 32;
+  const int64_t vd = 16, vi = 32, vp = 2, vm = 2;
+  // Pattern "M-*EME" has length 6 -> physical indices 0 (M), 1 (-), 2 (*E), 4 (ME).
+  const std::string params = R"({
+    "dim": 32, "n_layers": 6, "head_dim": 16, "hidden_dim": 64, "n_heads": 2, "n_kv_heads": 1,
+    "rope_theta": 10000.0, "norm_eps": 1e-5, "vocab_size": 64, "tied_embeddings": false,
+    "max_position_embeddings": 1024, "hybrid_layer_pattern": "M-*EME",
+    "squared_relu_tanh_clamp_scale": 16.0, "unemb_logits_in_fp32": true,
+    "residual": {"wide_residual": {"num_residuals": 3, "wide_embedding": false, "retention": {"max_forget": 0.1}}},
+    "gdp": {"n_qk_heads": 2, "n_v_heads": 2, "qk_head_dim": 16, "v_head_dim": 8, "conv_kernel_size": 4, "output_gate": "mamba2", "num_householder": 2},
+    "dsa": {"topk": 16, "n_heads": 2, "head_dim": 16, "norm_eps": 1e-6, "fp8_indexer": true},
+    "moe": {"num_experts": 2, "num_experts_per_tok": 1, "routed_scale": 3.16, "expert_hidden_dim": 64, "expert_latent_dim": 32, "expert_latent_rms_norm": true, "num_shared_experts": 1, "shortcut_moe_pos1": true, "experts_fake_quant": "mxfp4"},
+    "mtp": {"n_layers": 1, "depth": 3, "is_moe": true, "shortcut_moe": true},
+    "vision_encoder": {"image_token_id": 10, "image_break_token_id": 12, "image_end_token_id": 13, "hidden_size": 16, "intermediate_size": 32, "num_hidden_layers": 1, "num_attention_heads": 2, "patch_size": 2, "image_size": 16, "spatial_merge_size": 2, "rope_theta": 10000.0}
+  })";
+
+  Tensors t;
+  uint32_t seed = 1;
+  auto add_bf16 = [&](const std::string& name, std::vector<int64_t> sh) { t[name] = make("BF16", sh, seed++); };
+  auto add_f32 = [&](const std::string& name, std::vector<int64_t> sh) { t[name] = make("F32", sh, seed++); };
+  auto add_lin = [&](const std::string& base, int64_t out, int64_t in, bool qscale) {
+    add_bf16(base + ".weight", {out, in});
+    if (qscale) add_f32(base + ".qscale_weight", {out, in / 32});
+  };
+  auto add_conn = [&](const std::string& pfx) {
+    add_bf16(pfx + ".reader.read_logit", {n_res});
+    add_bf16(pfx + ".writer.write_logit", {n_res});
+    add_bf16(pfx + ".writer.discount.retention_logit", {n_res});
+  };
+  auto add_gdp = [&](const std::string& p) {
+    add_bf16(p + "attention_norm.weight", {d});
+    add_lin(p + "attention.wq", gdp_q, d, false);
+    add_lin(p + "attention.wk", gdp_k, d, false);
+    add_lin(p + "attention.wv", gdp_v, d, false);
+    add_lin(p + "attention.wo_gate", gdp_o, d, false);
+    add_lin(p + "attention.wo", d, gdp_o, false);
+    add_lin(p + "attention.w_decay", gdp_v_h, d, false);
+    add_lin(p + "attention.w_beta", gdp_beta, d, false);
+    add_bf16(p + "attention.q_conv1d.weight", {gdp_q, gdp_conv});
+    add_bf16(p + "attention.k_conv1d.weight", {gdp_k, gdp_conv});
+    add_bf16(p + "attention.v_conv1d.weight", {gdp_v, gdp_conv});
+    add_bf16(p + "attention.decay.A_log", {gdp_v_h});
+    add_bf16(p + "attention.decay.dt_bias", {gdp_v_h});
+    add_bf16(p + "attention.o_norm.weight", {gdp_o});
+  };
+  auto add_mqa = [&](const std::string& p) {
+    add_bf16(p + "attention_norm.weight", {d});
+    add_lin(p + "attention.wq", q_dim, d, true);
+    add_lin(p + "attention.wk", kv_dim, d, true);
+    add_lin(p + "attention.wv", kv_dim, d, true);
+    add_lin(p + "attention.wo", d, q_dim, true);
+    add_bf16(p + "attention.indexer.q_input_norm.weight", {d});
+    add_bf16(p + "attention.indexer.q_input_norm.bias", {d});
+    add_bf16(p + "attention.indexer.k_norm.weight", {dsa_d});
+    add_bf16(p + "attention.indexer.k_norm.bias", {dsa_d});
+    add_lin(p + "attention.indexer.wq_b", dsa_q, d, true);
+    add_lin(p + "attention.indexer.wk", dsa_d, d, false);
+    add_lin(p + "attention.indexer.weights_proj", dsa_h, d, false);
+  };
+  auto add_moe = [&](const std::string& p, bool wide) {
+    add_bf16(p + "ffn_norm.weight", {d});
+    add_bf16(p + "shortcut_moe_pre_norm.weight", {d});
+    if (wide) add_bf16(p + "shortcut_moe_reader.read_logit", {n_res});
+    add_lin(p + "gate", n_exp, d, false);
+    add_f32(p + "router_biases", {n_exp});
+    add_lin(p + "routed_expert_down_proj", exp_lat, d, false);
+    add_bf16(p + "routed_expert_norm.weight", {exp_lat});
+    add_lin(p + "routed_expert_up_proj", d, exp_lat, false);
+    add_lin(p + "shared_experts.w1", exp_h, d, true);
+    add_lin(p + "shared_experts.w2", d, exp_h, true);
+    for (int64_t e = 0; e < n_exp; ++e) {
+      const std::string ep = p + "experts." + std::to_string(e) + ".";
+      t[ep + "w1.weight"] = make("U8", {exp_h, exp_lat / 2}, seed++);
+      t[ep + "w1.weight_scale"] = make("U8", {exp_h, exp_lat / 32}, seed++);
+      t[ep + "w2.weight"] = make("U8", {exp_lat, exp_h / 2}, seed++);
+      t[ep + "w2.weight_scale"] = make("U8", {exp_lat, exp_h / 32}, seed++);
+    }
+  };
+
+  add_bf16("tok_embeddings.weight", {vocab, d});
+  add_bf16("norm.weight", {d});
+  add_bf16("output.weight", {vocab, d});
+  add_bf16("wide_residual_readout.read_logit", {n_res});
+
+  // Layer 0 (M)
+  add_conn("layers.0.attention_connection");
+  add_gdp("layers.0.");
+  // Layer 1 (-)
+  add_conn("layers.1.ffn_connection");
+  add_bf16("layers.1.ffn_norm.weight", {d});
+  add_lin("layers.1.ffn.ffn.w1", ffn_dim, d, true);
+  add_lin("layers.1.ffn.ffn.w2", d, ffn_dim, true);
+  // Layer 2 (*E)
+  add_conn("layers.2.attention_connection");
+  add_mqa("layers.2.");
+  add_conn("layers.2.ffn_connection");
+  add_moe("layers.2.", true);
+  // Layer 4 (ME)
+  add_conn("layers.4.attention_connection");
+  add_gdp("layers.4.");
+  add_conn("layers.4.ffn_connection");
+  add_moe("layers.4.", true);
+
+  // MTP
+  add_bf16("mtp_norm_e.weight", {d});
+  add_bf16("mtp_norm_h.weight", {d});
+  add_lin("mtp_linear", d, 2 * d, true);
+  add_bf16("mtp_norm.weight", {d});
+  add_mqa("mtp_layers.0.");
+  add_moe("mtp_layers.0.", false);
+
+  // Vision
+  add_bf16("vision_encoder.patch_conv.weight", {vd, 3, vp, vp});
+  add_bf16("vision_encoder.ln_pre.weight", {vd});
+  add_bf16("vision_encoder.transformer.layers.0.attention_norm.weight", {vd});
+  add_lin("vision_encoder.transformer.layers.0.attention.wq", vd, vd, false);
+  add_lin("vision_encoder.transformer.layers.0.attention.wk", vd, vd, false);
+  add_lin("vision_encoder.transformer.layers.0.attention.wv", vd, vd, false);
+  add_lin("vision_encoder.transformer.layers.0.attention.wo", vd, vd, false);
+  add_bf16("vision_encoder.transformer.layers.0.ffn_norm.weight", {vd});
+  add_lin("vision_encoder.transformer.layers.0.feed_forward.w1", vi, vd, false);
+  add_lin("vision_encoder.transformer.layers.0.feed_forward.w2", vd, vi, false);
+  add_lin("vision_encoder.transformer.layers.0.feed_forward.w3", vi, vd, false);
+  add_bf16("pre_mm_projector_norm.weight", {vd});
+  add_lin("patch_merger.merging_layer", vd, vd * vm * vm, false);
+  add_lin("vision_language_adapter.w_in", d, vd, false);
+  add_lin("vision_language_adapter.w_out", d, d, false);
+
+  // 1) Single-file consolidated.safetensors + params.json + tekken.json
+  TempDir d1;
+  write_file(d1.path + "/params.json", params);
+  write_file(d1.path + "/tekken.json", "{\"config\":{\"version\":\"v15\"}}");
+  write_file(d1.path + "/consolidated.safetensors", st_file(t));
+  HfFolder f1;
+  Status s = f1.open(d1.path);
+  CHECK_EQ(s.to_string(), "OK");
+  REQUIRE(s.is_ok());
+  auto tok_txt = f1.text("tokenizer.json");
+  CHECK_EQ(tok_txt.status().to_string(), "OK");
+  REQUIRE(tok_txt.is_ok());
+  CHECK_EQ(*tok_txt, "{\"config\":{\"version\":\"v15\"}}");
+
+  DetectOptions opts;
+  opts.allow_untested = true;
+  auto det = detect_hf_model(f1, opts);
+  CHECK_EQ(det.status().to_string(), "OK");
+  REQUIRE(det.is_ok());
+  CHECK_EQ(det->family, "nemochonk_moe");
+  CHECK(det->nemochonk.present);
+  CHECK(det->nemochonk.has_mtp);
+  CHECK(det->nemochonk.has_vision);
+  CHECK_EQ(det->plan.items.size(), 3u);
+  CHECK_EQ(det->plan.skipped.size(), t.size() - 3u);
+
+  // 2) Sharded consolidated.safetensors.index.json + leftover tensor rejection
+  TempDir d2;
+  write_file(d2.path + "/params.json", params);
+  write_file(d2.path + "/tekken.json", "{}");
+  t["unexpected.weight"] = make("BF16", {4}, seed++);
+  write_file(d2.path + "/consolidated-00001-of-00001.safetensors", st_file(t));
+  json::Object wm;
+  uint64_t total_sz = 0;
+  for (const auto& kv : t) {
+    wm.push_back({kv.first, json::Value("consolidated-00001-of-00001.safetensors")});
+    total_sz += kv.second.data.size();
+  }
+  json::Object meta{{"total_size", json::Value(total_sz)}};
+  json::Object idx{{"metadata", json::Value(std::move(meta))}, {"weight_map", json::Value(std::move(wm))}};
+  write_file(d2.path + "/consolidated.safetensors.index.json", json::serialize(json::Value(std::move(idx))));
+  HfFolder f2;
+  CHECK_EQ(f2.open(d2.path).to_string(), "OK");
+  auto det2 = detect_hf_model(f2, opts);
+  CHECK_REFUSED(det2.status(), kNoSupport, "unexpected tensor 'unexpected.weight'");
+}
+
+TEST(hf_nemochonk_opt1_pack_and_detect) {
+  // Tiny NemoChonk model with 64-aligned inner dimensions to exercise Option 1 .2sw packing:
+  // Q8_0 tok_embeddings + output + 2D vision linears, FP8 per-row linears (dropping .qscale_weight),
+  // stacked 3D MXFP4 experts, BF16 norms/gates/patch_conv.
+  const int64_t d = 64, ffn_dim = 128, vocab = 64;
+  const int64_t n_heads = 2, n_kv_heads = 1, head_dim = 32;
+  const int64_t q_dim = n_heads * head_dim, kv_dim = n_kv_heads * head_dim;
+  const int64_t n_res = 3;
+  const int64_t gdp_qk_h = 2, gdp_v_h = 2, gdp_qk_d = 32, gdp_v_d = 32, gdp_hh = 2, gdp_conv = 4;
+  const int64_t gdp_q = gdp_qk_h * gdp_qk_d, gdp_k = gdp_qk_h * gdp_hh * gdp_qk_d;
+  const int64_t gdp_v = gdp_v_h * gdp_hh * gdp_v_d, gdp_o = gdp_v_h * gdp_v_d, gdp_beta = gdp_v_h * gdp_hh;
+  const int64_t dsa_h = 2, dsa_d = 16, dsa_q = dsa_h * dsa_d;
+  const int64_t n_exp = 2, exp_h = 128, exp_lat = 64;
+  const int64_t vd = 32, vi = 64, vp = 2, vm = 2;
+  const std::string params = R"({
+    "dim": 64, "n_layers": 6, "head_dim": 32, "hidden_dim": 128, "n_heads": 2, "n_kv_heads": 1,
+    "rope_theta": 10000.0, "norm_eps": 1e-5, "vocab_size": 64, "tied_embeddings": false,
+    "max_position_embeddings": 1024, "hybrid_layer_pattern": "M-*EME",
+    "squared_relu_tanh_clamp_scale": 16.0, "unemb_logits_in_fp32": true,
+    "residual": {"wide_residual": {"num_residuals": 3, "wide_embedding": false, "retention": {"max_forget": 0.1}}},
+    "gdp": {"n_qk_heads": 2, "n_v_heads": 2, "qk_head_dim": 32, "v_head_dim": 32, "conv_kernel_size": 4, "output_gate": "mamba2", "num_householder": 2},
+    "dsa": {"topk": 16, "n_heads": 2, "head_dim": 16, "norm_eps": 1e-6, "fp8_indexer": true},
+    "moe": {"num_experts": 2, "num_experts_per_tok": 1, "routed_scale": 3.16, "expert_hidden_dim": 128, "expert_latent_dim": 64, "expert_latent_rms_norm": true, "num_shared_experts": 1, "shortcut_moe_pos1": true, "experts_fake_quant": "mxfp4"},
+    "mtp": {"n_layers": 1, "depth": 3, "is_moe": true, "shortcut_moe": true},
+    "vision_encoder": {"image_token_id": 10, "image_break_token_id": 12, "image_end_token_id": 13, "hidden_size": 32, "intermediate_size": 64, "num_hidden_layers": 1, "num_attention_heads": 2, "patch_size": 2, "image_size": 16, "spatial_merge_size": 2, "rope_theta": 10000.0}
+  })";
+
+  Tensors t;
+  uint32_t seed = 100;
+  auto add_bf16 = [&](const std::string& name, std::vector<int64_t> sh) { t[name] = make("BF16", sh, seed++); };
+  auto add_f32 = [&](const std::string& name, std::vector<int64_t> sh) { t[name] = make("F32", sh, seed++); };
+  auto add_lin = [&](const std::string& base, int64_t out, int64_t in, bool qscale) {
+    add_bf16(base + ".weight", {out, in});
+    if (qscale) add_f32(base + ".qscale_weight", {out, in / 32});
+  };
+  auto add_conn = [&](const std::string& pfx) {
+    add_bf16(pfx + ".reader.read_logit", {n_res});
+    add_bf16(pfx + ".writer.write_logit", {n_res});
+    add_bf16(pfx + ".writer.discount.retention_logit", {n_res});
+  };
+  auto add_gdp = [&](const std::string& p) {
+    add_bf16(p + "attention_norm.weight", {d});
+    add_lin(p + "attention.wq", gdp_q, d, false);
+    add_lin(p + "attention.wk", gdp_k, d, false);
+    add_lin(p + "attention.wv", gdp_v, d, false);
+    add_lin(p + "attention.wo_gate", gdp_o, d, false);
+    add_lin(p + "attention.wo", d, gdp_o, false);
+    add_lin(p + "attention.w_decay", gdp_v_h, d, false);
+    add_lin(p + "attention.w_beta", gdp_beta, d, false);
+    add_bf16(p + "attention.q_conv1d.weight", {gdp_q, gdp_conv});
+    add_bf16(p + "attention.k_conv1d.weight", {gdp_k, gdp_conv});
+    add_bf16(p + "attention.v_conv1d.weight", {gdp_v, gdp_conv});
+    add_bf16(p + "attention.decay.A_log", {gdp_v_h});
+    add_bf16(p + "attention.decay.dt_bias", {gdp_v_h});
+    add_bf16(p + "attention.o_norm.weight", {gdp_o});
+  };
+  auto add_mqa = [&](const std::string& p) {
+    add_bf16(p + "attention_norm.weight", {d});
+    add_lin(p + "attention.wq", q_dim, d, true);
+    add_lin(p + "attention.wk", kv_dim, d, true);
+    add_lin(p + "attention.wv", kv_dim, d, true);
+    add_lin(p + "attention.wo", d, q_dim, true);
+    add_bf16(p + "attention.indexer.q_input_norm.weight", {d});
+    add_bf16(p + "attention.indexer.q_input_norm.bias", {d});
+    add_bf16(p + "attention.indexer.k_norm.weight", {dsa_d});
+    add_bf16(p + "attention.indexer.k_norm.bias", {dsa_d});
+    add_lin(p + "attention.indexer.wq_b", dsa_q, d, true);
+    add_lin(p + "attention.indexer.wk", dsa_d, d, false);
+    add_lin(p + "attention.indexer.weights_proj", dsa_h, d, false);
+  };
+  auto add_moe = [&](const std::string& p, bool wide) {
+    add_bf16(p + "ffn_norm.weight", {d});
+    add_bf16(p + "shortcut_moe_pre_norm.weight", {d});
+    if (wide) add_bf16(p + "shortcut_moe_reader.read_logit", {n_res});
+    add_lin(p + "gate", n_exp, d, false);
+    add_f32(p + "router_biases", {n_exp});
+    add_lin(p + "routed_expert_down_proj", exp_lat, d, false);
+    add_bf16(p + "routed_expert_norm.weight", {exp_lat});
+    add_lin(p + "routed_expert_up_proj", d, exp_lat, false);
+    add_lin(p + "shared_experts.w1", exp_h, d, true);
+    add_lin(p + "shared_experts.w2", d, exp_h, true);
+    for (int64_t e = 0; e < n_exp; ++e) {
+      const std::string ep = p + "experts." + std::to_string(e) + ".";
+      t[ep + "w1.weight"] = make("U8", {exp_h, exp_lat / 2}, seed++);
+      t[ep + "w1.weight_scale"] = make("U8", {exp_h, exp_lat / 32}, seed++);
+      t[ep + "w2.weight"] = make("U8", {exp_lat, exp_h / 2}, seed++);
+      t[ep + "w2.weight_scale"] = make("U8", {exp_lat, exp_h / 32}, seed++);
+    }
+  };
+
+  add_bf16("tok_embeddings.weight", {vocab, d});
+  add_bf16("norm.weight", {d});
+  add_bf16("output.weight", {vocab, d});
+  add_bf16("wide_residual_readout.read_logit", {n_res});
+  add_conn("layers.0.attention_connection");
+  add_gdp("layers.0.");
+  add_conn("layers.1.ffn_connection");
+  add_bf16("layers.1.ffn_norm.weight", {d});
+  add_lin("layers.1.ffn.ffn.w1", ffn_dim, d, true);
+  add_lin("layers.1.ffn.ffn.w2", d, ffn_dim, true);
+  add_conn("layers.2.attention_connection");
+  add_mqa("layers.2.");
+  add_conn("layers.2.ffn_connection");
+  add_moe("layers.2.", true);
+  add_conn("layers.4.attention_connection");
+  add_gdp("layers.4.");
+  add_conn("layers.4.ffn_connection");
+  add_moe("layers.4.", true);
+  add_bf16("mtp_norm_e.weight", {d});
+  add_bf16("mtp_norm_h.weight", {d});
+  add_lin("mtp_linear", d, 2 * d, true);
+  add_bf16("mtp_norm.weight", {d});
+  add_mqa("mtp_layers.0.");
+  add_moe("mtp_layers.0.", false);
+  add_bf16("vision_encoder.patch_conv.weight", {vd, 3, vp, vp});
+  add_bf16("vision_encoder.ln_pre.weight", {vd});
+  add_bf16("vision_encoder.transformer.layers.0.attention_norm.weight", {vd});
+  add_lin("vision_encoder.transformer.layers.0.attention.wq", vd, vd, false);
+  add_lin("vision_encoder.transformer.layers.0.attention.wk", vd, vd, false);
+  add_lin("vision_encoder.transformer.layers.0.attention.wv", vd, vd, false);
+  add_lin("vision_encoder.transformer.layers.0.attention.wo", vd, vd, false);
+  add_bf16("vision_encoder.transformer.layers.0.ffn_norm.weight", {vd});
+  add_lin("vision_encoder.transformer.layers.0.feed_forward.w1", vi, vd, false);
+  add_lin("vision_encoder.transformer.layers.0.feed_forward.w2", vd, vi, false);
+  add_lin("vision_encoder.transformer.layers.0.feed_forward.w3", vi, vd, false);
+  add_bf16("pre_mm_projector_norm.weight", {vd});
+  add_lin("patch_merger.merging_layer", vd, vd * vm * vm, false);
+  add_lin("vision_language_adapter.w_in", d, vd, false);
+  add_lin("vision_language_adapter.w_out", d, d, false);
+
+  TempDir src_dir, out_dir;
+  write_file(src_dir.path + "/params.json", params);
+  write_file(src_dir.path + "/tekken.json", "{\"config\":{\"version\":\"v15\"}}");
+  write_file(src_dir.path + "/consolidated.safetensors", st_file(t));
+
+  HfFolder folder;
+  REQUIRE_OK(folder.open(src_dir.path));
+  DetectOptions opts;
+  opts.allow_untested = true;
+  auto det = detect_hf_model(folder, opts);
+  REQUIRE_OK(det.status());
+
+  PackOptions po;
+  po.name = "nemochonk-tiny-opt1";
+  po.quantization = "opt1";
+  auto est_bytes = packed_bytes(folder, *det, po);
+  REQUIRE_OK(est_bytes.status());
+
+  const std::string out_path = out_dir.path + "/nemochonk-tiny-opt1.2sw";
+  auto packed = pack_model(folder, *det, out_path, po);
+  CHECK_EQ(packed.status().to_string(), "OK");
+  REQUIRE_OK(packed.status());
+  CHECK_EQ(packed->file_bytes, *est_bytes);
+
+  Sw2File sw2;
+  REQUIRE_OK(sw2.open(out_path));
+  REQUIRE_OK(sw2.verify());
+  CHECK(sw2.manifest().quantization.find("nemochonk-opt1") == 0);
+  CHECK(sw2.manifest().quantization.find("q8_0-vision") != std::string::npos);
+
+  auto det_sw2 = detect_hf_model(sw2, opts);
+  CHECK_EQ(det_sw2.status().to_string(), "OK");
+  REQUIRE_OK(det_sw2.status());
+  CHECK_EQ(det_sw2->family, "nemochonk_moe");
+  CHECK(det_sw2->nemochonk.has_mtp);
+  CHECK(det_sw2->nemochonk.has_vision);
+
+  // Verify Option 1 tensor formats.
+  const TensorList& tl = sw2.tensors();
+  const StTensor* emb = tl.find("tok_embeddings.weight");
+  const StTensor* head = tl.find("output.weight");
+  REQUIRE(emb != nullptr && head != nullptr);
+  CHECK(emb->dtype == StDType::kU8);
+  CHECK(emb->shape == (std::vector<int64_t>{vocab, d / 32, 34}));
+  CHECK(head->dtype == StDType::kU8);
+  CHECK(head->shape == (std::vector<int64_t>{vocab, d / 32, 34}));
+
+  const StTensor* ffn_w1 = tl.find("layers.1.ffn.ffn.w1.weight");
+  const StTensor* ffn_w1_sc = tl.find("layers.1.ffn.ffn.w1.weight_scale");
+  REQUIRE(ffn_w1 != nullptr && ffn_w1_sc != nullptr);
+  CHECK(ffn_w1->dtype == StDType::kF8E4M3);
+  CHECK(ffn_w1_sc->dtype == StDType::kF32);
+  CHECK(ffn_w1_sc->shape == (std::vector<int64_t>{ffn_dim}));
+  CHECK(tl.find("layers.1.ffn.ffn.w1.qscale_weight") == nullptr);
+
+  const StTensor* stacked_w1 = tl.find("layers.2.experts.w1.weight");
+  const StTensor* stacked_w1_sc = tl.find("layers.2.experts.w1.weight_scale");
+  REQUIRE(stacked_w1 != nullptr && stacked_w1_sc != nullptr);
+  CHECK(stacked_w1->dtype == StDType::kU8);
+  CHECK(stacked_w1->shape == (std::vector<int64_t>{n_exp, exp_h, exp_lat / 2}));
+  CHECK(stacked_w1_sc->shape == (std::vector<int64_t>{n_exp, exp_h, exp_lat / 32}));
+  CHECK(tl.find("layers.2.experts.0.w1.weight") == nullptr);
+
+  const StTensor* gate = tl.find("layers.2.gate.weight");
+  const StTensor* vis_conv = tl.find("vision_encoder.patch_conv.weight");
+  const StTensor* vis_ln = tl.find("vision_encoder.ln_pre.weight");
+  const StTensor* vis_q = tl.find("vision_encoder.transformer.layers.0.attention.wq.weight");
+  const StTensor* vis_w1 = tl.find("vision_encoder.transformer.layers.0.feed_forward.w1.weight");
+  const StTensor* vis_merge = tl.find("patch_merger.merging_layer.weight");
+  const StTensor* vis_in = tl.find("vision_language_adapter.w_in.weight");
+  const StTensor* vis_out = tl.find("vision_language_adapter.w_out.weight");
+  REQUIRE(gate != nullptr && vis_conv != nullptr && vis_ln != nullptr && vis_q != nullptr && vis_w1 != nullptr &&
+          vis_merge != nullptr && vis_in != nullptr && vis_out != nullptr);
+  CHECK(gate->dtype == StDType::kBF16);
+  CHECK(vis_conv->dtype == StDType::kBF16);
+  CHECK(vis_ln->dtype == StDType::kBF16);
+  CHECK(vis_q->dtype == StDType::kU8);
+  CHECK(vis_q->shape == (std::vector<int64_t>{vd, vd / 32, 34}));
+  CHECK(vis_w1->dtype == StDType::kU8);
+  CHECK(vis_w1->shape == (std::vector<int64_t>{vi, vd / 32, 34}));
+  CHECK(vis_merge->dtype == StDType::kU8);
+  CHECK(vis_merge->shape == (std::vector<int64_t>{vd, (vd * vm * vm) / 32, 34}));
+  CHECK(vis_in->dtype == StDType::kU8);
+  CHECK(vis_in->shape == (std::vector<int64_t>{d, vd / 32, 34}));
+  CHECK(vis_out->dtype == StDType::kU8);
+  CHECK(vis_out->shape == (std::vector<int64_t>{d, d / 32, 34}));
 }

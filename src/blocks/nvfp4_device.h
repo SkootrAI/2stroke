@@ -80,7 +80,7 @@ TS_DEVICE float segment_scale(const Segments& s, int row) {
 constexpr int kThreads = 256;
 constexpr int kWarps = kThreads / TS_WARP_SIZE;
 #if defined(TS_DEVICE_CUDA)
-constexpr int kTargetWarps = 4096;  // saturate high-SM NVIDIA GPUs (e.g. 188 SMs on RTX PRO 6000 Blackwell)
+constexpr int kTargetWarps = 2048;  // saturate high-SM NVIDIA GPUs without over-splitting medium/large N
 #else
 constexpr int kTargetWarps = 1024;  // keep all SIMDs well-occupied (e.g. 64 CUs / 128 SIMDs on gfx1201)
 #endif
@@ -106,6 +106,7 @@ struct GemvParams {
   int glu;
   const uint16_t* x_seg[2];
   int seg_row[2];
+  float sq_relu_clamp = 0.0f;
 };
 
 // The waves a SIMD the decode kernel is scheduled and limited to, for b rows (TS_NVFP4_WAVES below), an architecture's own. It is
@@ -159,7 +160,7 @@ struct LoopTune {
 #define TS_NVFP4_WAVES(n)
 #endif
 template <int B, class Shape>
-TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) TS_NVFP4_WAVES(LoopTune<Shape>::waves(B)) gemv_kernel(GemvParams p) {
+TS_DEVICE void gemv_body(GemvParams p, int blk_idx) {
   TS_SHARED float part[kWarps][16][B];
   Shape::apply(p);
   const int lane = static_cast<int>(ts_lane());
@@ -171,7 +172,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) TS_NVFP4_WAVES(LoopTune<Shape>::waves(
   const int units = kWarps >> p.ks_shift;
   const int mat = p.glu ? unit & 1 : 0;           // 0 gate or the matrix, 1 up
   const int outs = p.glu ? units / 2 : units;     // output bands of a block
-  const int band = static_cast<int>(ts_block_x()) * outs + (p.glu ? unit >> 1 : unit);
+  const int band = blk_idx * outs + (p.glu ? unit >> 1 : unit);
   // Bands past the matrix read the last one; their sums are never stored.
   const int live_band = (band + 1) * 16 <= p.n ? band : p.n / 16 - 1;
   const uint8_t* cband = (mat ? p.codes_up : p.codes) + static_cast<size_t>(live_band) * 8 * p.k + lane * 16;
@@ -244,18 +245,11 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) TS_NVFP4_WAVES(LoopTune<Shape>::waves(
       // Scale x by 2^-3 in __hfma2 to keep FP16 accumulation overflow-free; fold *8.0f into E4M3 scale (256 * 8 = 2048).
       const float s0 = half_lo(((sw_cur & 0x7fu) << 7) | ((sw_cur & 0x80u) << 8)) * 2048.0f;
       const float s1 = half_lo((((sw_cur >> 8) & 0x7fu) << 7) | (((sw_cur >> 8) & 0x80u) << 8)) * 2048.0f;
-#else
-      const float s0 = e4m3_f(sw_cur), s1 = e4m3_f(sw_cur >> 8);
-#endif
 #pragma unroll
       for (int blk = 0; blk < 2; ++blk) {
-        float v0[B], v1[B];
-#pragma unroll
-        for (int b = 0; b < B; ++b) v0[b] = v1[b] = 0.0f;
+        __half2 h0[B], h1[B];
 #pragma unroll
         for (int w = 2 * blk; w < 2 * blk + 2; ++w) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && \
-    (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
           uint32_t pr[4];
           asm("{ .reg .b8 b0, b1, b2, b3; \n"
               "  mov.b32 {b0, b1, b2, b3}, %4; \n"
@@ -278,14 +272,31 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) TS_NVFP4_WAVES(LoopTune<Shape>::waves(
             const __half2 x1 = __floats2half2_rn(__uint_as_float(xv[1] << 16) * 0.125f, __uint_as_float(xv[1] & 0xffff0000u) * 0.125f);
             const __half2 x2 = __floats2half2_rn(__uint_as_float(xv[2] << 16) * 0.125f, __uint_as_float(xv[2] & 0xffff0000u) * 0.125f);
             const __half2 x3 = __floats2half2_rn(__uint_as_float(xv[3] << 16) * 0.125f, __uint_as_float(xv[3] & 0xffff0000u) * 0.125f);
-            const __half2 p0 = __hfma2(w1, x1, __hmul2(w0, x0));
-            const __half2 p1 = __hfma2(w3, x3, __hmul2(w2, x2));
-            const float2 f0 = __half22float2(p0);
-            const float2 f1 = __half22float2(p1);
-            v0[b] += f0.x + f0.y;
-            v1[b] += f1.x + f1.y;
+            if (w == 2 * blk) {
+              h0[b] = __hfma2(w1, x1, __hmul2(w0, x0));
+              h1[b] = __hfma2(w3, x3, __hmul2(w2, x2));
+            } else {
+              h0[b] = __hfma2(w1, x1, __hfma2(w0, x0, h0[b]));
+              h1[b] = __hfma2(w3, x3, __hfma2(w2, x2, h1[b]));
+            }
           }
+        }
+        const float sc = blk ? s1 : s0;
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+          const float2 f = __half22float2(__hadd2(h0[b], h1[b]));
+          acc[b] = fmaf(sc, f.x + f.y, acc[b]);
+        }
+      }
 #else
+      const float s0 = e4m3_f(sw_cur), s1 = e4m3_f(sw_cur >> 8);
+#pragma unroll
+      for (int blk = 0; blk < 2; ++blk) {
+        float v0[B], v1[B];
+#pragma unroll
+        for (int b = 0; b < B; ++b) v0[b] = v1[b] = 0.0f;
+#pragma unroll
+        for (int w = 2 * blk; w < 2 * blk + 2; ++w) {
           float e[8];
 #pragma unroll
           for (int j = 0; j < 4; ++j) {
@@ -304,12 +315,12 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) TS_NVFP4_WAVES(LoopTune<Shape>::waves(
               v1[b] = fmaf(e[2 * j + 1], __uint_as_float(xv[j] & 0xffff0000u), v1[b]);
             }
           }
-#endif
         }
         const float sc = blk ? s1 : s0;
 #pragma unroll
         for (int b = 0; b < B; ++b) acc[b] = fmaf(sc, v0[b] + v1[b], acc[b]);
       }
+#endif
       if (has_next) {
         i_cur = i_nxt;
         q_cur = q_nxt;
@@ -324,8 +335,31 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) TS_NVFP4_WAVES(LoopTune<Shape>::waves(
     }
   }
 #pragma unroll
+  for (int b = 0; b < B; ++b) acc[b] += ts_shfl_xor(acc[b], 16);
+  if (p.ks_shift == 0 && !p.glu) {
+    if (lane >= 16) return;
+    const int row = band * 16 + lane;
+    if (row >= p.n) return;
+    const float sc = segment_scale(p.seg, row);
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+      if (b >= p.nb) break;
+      float v = acc[b] * sc;
+      if (p.residual) v += dev::load_elem(p.y_type, p.residual, static_cast<size_t>(b) * p.ld_residual + row);
+      if (p.sq_relu_clamp > 0.0f) {
+        if (v <= 0.0f) {
+          v = 0.0f;
+        } else {
+          const float t = p.sq_relu_clamp * tanhf(v / p.sq_relu_clamp);
+          v = t * t;
+        }
+      }
+      dev::store_elem(p.y_type, p.y, static_cast<size_t>(b) * p.ldy + row, v);
+    }
+    return;
+  }
+#pragma unroll
   for (int b = 0; b < B; ++b) {
-    acc[b] += ts_shfl_xor(acc[b], 16);
     if (lane < 16) part[warp][lane][b] = acc[b];
   }
   ts_barrier();
@@ -345,9 +379,104 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) TS_NVFP4_WAVES(LoopTune<Shape>::waves(
       v = dev::silu(v) * (u * segment_scale(p.seg_up, row));
     }
     if (p.residual) v += dev::load_elem(p.y_type, p.residual, static_cast<size_t>(b) * p.ld_residual + row);
+    if (p.sq_relu_clamp > 0.0f) {
+      if (v <= 0.0f) {
+        v = 0.0f;
+      } else {
+        const float t = p.sq_relu_clamp * tanhf(v / p.sq_relu_clamp);
+        v = t * t;
+      }
+    }
     dev::store_elem(p.y_type, p.y, static_cast<size_t>(b) * p.ldy + row, v);
   }
 }
+
+template <int B, class Shape>
+TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) TS_NVFP4_WAVES(LoopTune<Shape>::waves(B)) gemv_kernel(GemvParams p) {
+  gemv_body<B, Shape>(p, static_cast<int>(ts_block_x()));
+}
+
+#if defined(TS_DEVICE_CUDA)
+template <int B, int BF16_KS>
+TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads)
+nvfp4_bf16_paired_gemv_kernel(GemvParams p, const uint16_t* w_bf16, int n_bf16, uint16_t* y_bf16, int ld_bf16,
+                              int bf16_blocks) {
+  static_assert(kWarps % BF16_KS == 0 && TS_WARP_SIZE == 32);
+  const int blk = static_cast<int>(ts_block_x());
+  if (blk < bf16_blocks) {
+    const int lane = static_cast<int>(ts_lane());
+    const int warp = static_cast<int>(ts_warp());
+    const int kslice = warp % BF16_KS;
+    const int unit = warp / BF16_KS;
+    constexpr int kUnits = kWarps / BF16_KS;
+    const int row = blk * kUnits + unit;
+    const int live_row = row < n_bf16 ? row : (n_bf16 - 1);
+
+    const int total_vec8 = p.k >> 3;  // p.k % 64 == 0
+    const int per_slice = (total_vec8 + BF16_KS - 1) / BF16_KS;
+    const int beg = kslice * per_slice;
+    const int end = min(total_vec8, beg + per_slice);
+
+    const uint8_t* wrow = reinterpret_cast<const uint8_t*>(w_bf16 + static_cast<size_t>(live_row) * p.k);
+    const uint16_t* xrow[B];
+#pragma unroll
+    for (int b = 0; b < B; ++b) xrow[b] = p.x + static_cast<size_t>(b < p.nb ? b : p.nb - 1) * p.ldx;
+
+    float acc[B];
+#pragma unroll
+    for (int b = 0; b < B; ++b) acc[b] = 0.0f;
+
+    for (int v = beg + lane; v < end; v += TS_WARP_SIZE) {
+      const dev::u32x4 wv = nvfp4_ld_u32x4(wrow + static_cast<size_t>(v) * 16u);
+      float wf[8];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        wf[2 * j] = __uint_as_float(wv[j] << 16);
+        wf[2 * j + 1] = __uint_as_float(wv[j] & 0xffff0000u);
+      }
+#pragma unroll
+      for (int b = 0; b < B; ++b) {
+        const dev::u32x4 xv = reinterpret_cast<const dev::u32x4*>(xrow[b])[v];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          acc[b] = fmaf(wf[2 * j], __uint_as_float(xv[j] << 16), acc[b]);
+          acc[b] = fmaf(wf[2 * j + 1], __uint_as_float(xv[j] & 0xffff0000u), acc[b]);
+        }
+      }
+    }
+
+    if constexpr (BF16_KS == 1) {
+      if (row >= n_bf16) return;
+#pragma unroll
+      for (int b = 0; b < B; ++b) {
+        if (b >= p.nb) break;
+        const float sum = ts_warp_sum(acc[b]);
+        if (lane == 0) y_bf16[static_cast<size_t>(b) * ld_bf16 + row] = static_cast<uint16_t>(dev::to_bf16(sum));
+      }
+    } else {
+      TS_SHARED float bpart[kWarps][B];
+#pragma unroll
+      for (int b = 0; b < B; ++b) {
+        const float sum = ts_warp_sum(acc[b]);
+        if (lane == 0) bpart[warp][b] = sum;
+      }
+      ts_barrier();
+      if (kslice == 0 && lane == 0 && row < n_bf16) {
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+          if (b >= p.nb) break;
+          float total = 0.0f;
+#pragma unroll
+          for (int j = 0; j < BF16_KS; ++j) total += bpart[warp + j][b];
+          y_bf16[static_cast<size_t>(b) * ld_bf16 + row] = static_cast<uint16_t>(dev::to_bf16(total));
+        }
+      }
+    }
+    return;
+  }
+  gemv_body<B, dev::RuntimeShape>(p, blk - bf16_blocks);
+}
+#endif
 
 Segments segments_of(const MatrixDesc& m);
 Status plan_gemv(const Nvfp4Args& a, GemvParams* p, int* blocks);

@@ -1589,7 +1589,7 @@ int main(int argc, char** argv) {
     return 1;
 #else
     std::string target, mdir;
-    bool yes = false, keep_orig = false, remove_orig = false;
+    bool yes = false, keep_orig = false, remove_orig = false, direct = false;
     std::vector<std::string> pass;
     for (int i = 2; i < argc; ++i) {
       std::string a = argv[i];
@@ -1602,6 +1602,8 @@ int main(int argc, char** argv) {
         keep_orig = true;
       } else if (a == "--remove-original") {
         remove_orig = true;
+      } else if (a == "--direct") {
+        direct = true;
       } else if (a.compare(0, 13, "--models-dir=") == 0) {
         mdir = a.substr(13);
       } else if (a == "--models-dir" && i + 1 < argc) {
@@ -1617,7 +1619,11 @@ int main(int argc, char** argv) {
       }
     }
     std::string path_2sw;
-    if (!resolve_to_2sw(target, get_models_dir(mdir), yes, keep_orig, remove_orig, &path_2sw, term)) return 1;
+    if (direct && is_dir(target)) {
+      path_2sw = target;
+    } else if (!resolve_to_2sw(target, get_models_dir(mdir), yes, keep_orig, remove_orig, &path_2sw, term)) {
+      return 1;
+    }
     if (cmd == "chat") return run_chat_session(path_2sw, pass, term);
     return invoke_serve_2sw(path_2sw, pass);
 #endif

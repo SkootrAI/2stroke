@@ -1,6 +1,9 @@
 #include "blocks/decode_copies.h"
 #include "blocks/nvfp4_gemm_device.h"
 #include "blocks/nvfp4_table.h"
+#if defined(TS_DEVICE_HIP)
+#include "blocks/nvfp4_table_device.h"
+#endif
 #include "core/log.h"
 
 #include <cstring>
@@ -89,6 +92,15 @@ TS_DEVICE void tma_mbar_wait(uint64_t* bar, uint32_t phase) {
       "}\n"
       :: "r"(addr), "r"(phase) : "memory");
 }
+
+TS_DEVICE float apply_sq_relu_clamp(float v, float c) {
+  if (c > 0.0f) {
+    if (v <= 0.0f) return 0.0f;
+    const float t = c * tanhf(v / c);
+    return t * t;
+  }
+  return v;
+}
 #endif
 
 // 1D TMA (cp.async.bulk) kBK=128 2-stage 128x128x128 Blackwell FP4 Tensor Core GEMM (256 threads = 8 MMA warps).
@@ -103,6 +115,7 @@ fp4_mma_gemm_kernel(GemmParams p, const uint32_t* x_fp4, const uint32_t* x_sc, i
   constexpr int kStages = 2;
   constexpr bool kGlu = (EPI == gemm_detail::Epi::kSwiglu);
   constexpr bool kRes = (EPI == gemm_detail::Epi::kResidual);
+  constexpr bool kSqRelu = (EPI == gemm_detail::Epi::kSqRelu);
   constexpr int kNOut = kGlu ? (kBN / 2) : kBN;
 
   TS_SHARED alignas(128) uint32_t xs_fp4[kStages][2][2][kBM][4];     // 16 KB (stage, sub, half, row, u32x4)
@@ -279,6 +292,8 @@ fp4_mma_gemm_kernel(GemmParams p, const uint32_t* x_fp4, const uint32_t* x_sc, i
       } else {
         out_v += __uint_as_float(static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(p.residual)[roff]) << 16);
       }
+    } else if constexpr (kSqRelu) {
+      out_v = apply_sq_relu_clamp(out_v, p.sq_relu_clamp);
     }
     const size_t yoff = static_cast<size_t>(row) * p.ldy + col;
     if constexpr (YF32) {
@@ -408,15 +423,18 @@ nvfp4_quant_x_kernel(const uint16_t* x, int ldx, int m, int m_pad, int steps, ui
 }
 
 // Per-device fixed 48 MB scratch for pre-quantized activations (covers up to M=4096, K=17408; CUDA-graph safe).
+// Split into two 24 MB halves (slots 0 and 1) for small-batch decode/verify caching and ping-pong fused epilogues.
 struct Fp4QuantScratch {
   static constexpr size_t kCapBytes = 48u * 1024u * 1024u;
   static constexpr size_t kHalfBytes = 24u * 1024u * 1024u;
+  struct Slot {
+    const void* x_ptr = nullptr;
+    int m = 0;
+    int k = 0;
+    int ld = 0;
+  };
   uint8_t* ptr = nullptr;
-  const void* cached_x_ptr = nullptr;
-  int cached_x_m = 0;
-  int cached_x_k = 0;
-  int cached_x_ld = 0;
-  bool cached_in_half = false;
+  Slot cached[2];
 };
 
 Fp4QuantScratch* get_fp4_quant_scratch_ctx(backend::Stream& s) {
@@ -695,9 +713,11 @@ fp4_mma_small_kernel(GemmParams p, const uint32_t* x_fp4, const uint32_t* x_sc, 
 // Small-batch (m <= 64) linear/residual FP4 MMA kernel: zero shared memory and zero syncs in K-loop!
 template <gemm_detail::Epi EPI, bool YF32, int MTILES, int WARPS = 4, int NBANDS = 1>
 TS_GLOBAL void TS_LAUNCH_BOUNDS(WARPS * 32)
-fp4_mma_small_linear_kernel(GemmParams p, const uint32_t* x_fp4, const uint32_t* x_sc) {
+fp4_mma_small_linear_kernel(GemmParams p, const uint32_t* x_fp4, const uint32_t* x_sc,
+                            uint32_t* out_fp4 = nullptr, uint32_t* out_sc = nullptr) {
 #if TS_BLOCKS_FP4_MMA
   constexpr bool kRes = (EPI == gemm_detail::Epi::kResidual);
+  constexpr bool kSqRelu = (EPI == gemm_detail::Epi::kSqRelu);
   constexpr int kBM = 16 * MTILES;
   constexpr int kNOut = 16 * NBANDS;
   constexpr int kBK = 64;
@@ -827,12 +847,45 @@ fp4_mma_small_linear_kernel(GemmParams p, const uint32_t* x_fp4, const uint32_t*
       } else {
         out_v += __uint_as_float(static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(p.residual)[roff]) << 16);
       }
+    } else if constexpr (kSqRelu) {
+      out_v = apply_sq_relu_clamp(out_v, p.sq_relu_clamp);
     }
     const size_t yoff = static_cast<size_t>(row) * p.ldy + col;
     if constexpr (YF32) {
       reinterpret_cast<float*>(p.y)[yoff] = out_v;
     } else {
       reinterpret_cast<uint16_t*>(p.y)[yoff] = ts_bit_cast<uint16_t>(__float2bfloat16_rn(out_v));
+    }
+  };
+
+  const int base_lane = g_lane * 4;
+  const int out_st = b_band0 >> 2;
+  const int out_blk = b_band0 & 3;
+  const int out_h = out_blk >> 1;
+  const int out_w4 = (out_blk & 1) * 2;
+  auto quant_row = [&](int row, float v0, float v1, float v4, float v5) {
+    const bool live = (row < p.m);
+    float am = live ? fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v4), fabsf(v5))) : 0.0f;
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+    const uint8_t sc_b = (live && am > 0.0f) ? cvt_f32_to_ue4m3(am * (1.0f / 6.0f)) : 0u;
+    const float sc_q = ue4m3_to_f32(sc_b);
+    const float inv_sc = sc_q > 0.0f ? __frcp_rn(sc_q) : 0.0f;
+    const uint32_t blo = live ? cvt_f32x2_to_e2m1x2_u32(v0 * inv_sc, v1 * inv_sc) : 0u;
+    const uint32_t bhi = live ? cvt_f32x2_to_e2m1x2_u32(v4 * inv_sc, v5 * inv_sc) : 0u;
+    const uint32_t q0 = __shfl_sync(0xffffffffu, blo, base_lane + 0) |
+                        (__shfl_sync(0xffffffffu, blo, base_lane + 1) << 8) |
+                        (__shfl_sync(0xffffffffu, blo, base_lane + 2) << 16) |
+                        (__shfl_sync(0xffffffffu, blo, base_lane + 3) << 24);
+    const uint32_t q1 = __shfl_sync(0xffffffffu, bhi, base_lane + 0) |
+                        (__shfl_sync(0xffffffffu, bhi, base_lane + 1) << 8) |
+                        (__shfl_sync(0xffffffffu, bhi, base_lane + 2) << 16) |
+                        (__shfl_sync(0xffffffffu, bhi, base_lane + 3) << 24);
+    if (t4_lane == 0 && row < m_pad) {
+      uint32_t* dst = out_fp4 + ((static_cast<size_t>(out_st) * 2 + out_h) * m_pad + row) * 4 + out_w4;
+      dst[0] = q0;
+      dst[1] = q1;
+      reinterpret_cast<uint8_t*>(out_sc)[(static_cast<size_t>(out_st) * m_pad + row) * 4 + out_blk] = sc_b;
     }
   };
 
@@ -859,6 +912,21 @@ fp4_mma_small_linear_kernel(GemmParams p, const uint32_t* x_fp4, const uint32_t*
         acc[nb][mt][6] += red[w][nb][r1][c_hi];
         acc[nb][mt][7] += red[w][nb][r1][c_hi + 1];
       }
+      if constexpr (kSqRelu && NBANDS == 1) {
+        if (out_fp4) {
+          const float y00 = apply_sq_relu_clamp(acc[0][mt][0] * sg_lo0, p.sq_relu_clamp);
+          const float y01 = apply_sq_relu_clamp(acc[0][mt][1] * sg_lo1, p.sq_relu_clamp);
+          const float y10 = apply_sq_relu_clamp(acc[0][mt][2] * sg_lo0, p.sq_relu_clamp);
+          const float y11 = apply_sq_relu_clamp(acc[0][mt][3] * sg_lo1, p.sq_relu_clamp);
+          const float y04 = apply_sq_relu_clamp(acc[0][mt][4] * sg_hi0, p.sq_relu_clamp);
+          const float y05 = apply_sq_relu_clamp(acc[0][mt][5] * sg_hi1, p.sq_relu_clamp);
+          const float y14 = apply_sq_relu_clamp(acc[0][mt][6] * sg_hi0, p.sq_relu_clamp);
+          const float y15 = apply_sq_relu_clamp(acc[0][mt][7] * sg_hi1, p.sq_relu_clamp);
+          quant_row(m0 + r0, y00, y01, y04, y05);
+          quant_row(m0 + r1, y10, y11, y14, y15);
+          continue;
+        }
+      }
       store_one(m0 + r0, col_lo, acc[nb][mt][0], sg_lo0);
       store_one(m0 + r0, col_lo + 1, acc[nb][mt][1], sg_lo1);
       store_one(m0 + r1, col_lo, acc[nb][mt][2], sg_lo0);
@@ -873,6 +941,8 @@ fp4_mma_small_linear_kernel(GemmParams p, const uint32_t* x_fp4, const uint32_t*
   (void)p;
   (void)x_fp4;
   (void)x_sc;
+  (void)out_fp4;
+  (void)out_sc;
 #endif
 }
 
@@ -880,7 +950,11 @@ template <gemm_detail::Epi EPI>
 Status launch_fp4_mma_epi(backend::Stream& s, const GemmParams& p, dim3 grid, int small_mtiles,
                           const uint32_t* x_fp4, const uint32_t* x_sc, uint32_t* out_fp4, uint32_t* out_sc,
                           int m_pad) {
-  const bool w8 = (p.k >= 4096);
+  // Each warp steps by kBK=64, so K>=3072 divisible by 512 (8 * kBK) splits evenly across 8 warps on high-SM parts;
+  // on 48-SM sm_121 (GB10), keep 4 warps (1.5 KB smem) for K=3072 to preserve occupancy.
+  const char* arch = device_arch(s);
+  const bool is_sm121 = (arch && std::strncmp(arch, "sm_121", 6) == 0);
+  const bool w8 = (p.k >= 4096) || (!is_sm121 && p.k >= 3072 && (p.k % 512) == 0);
   if (small_mtiles == 1) {
     if constexpr (EPI == gemm_detail::Epi::kSwiglu) {
       if (w8) {
@@ -893,12 +967,12 @@ Status launch_fp4_mma_epi(backend::Stream& s, const GemmParams& p, dim3 grid, in
       return TS_LAUNCH((fp4_mma_small_kernel<EPI, false, 1, 4>), grid, dim3(128), 0, s, p, x_fp4, x_sc, out_fp4, out_sc);
     } else if (w8) {
       if (p.y_type == dev::DType::kF32)
-        return TS_LAUNCH((fp4_mma_small_linear_kernel<EPI, true, 1, 8>), grid, dim3(256), 0, s, p, x_fp4, x_sc);
-      return TS_LAUNCH((fp4_mma_small_linear_kernel<EPI, false, 1, 8>), grid, dim3(256), 0, s, p, x_fp4, x_sc);
+        return TS_LAUNCH((fp4_mma_small_linear_kernel<EPI, true, 1, 8>), grid, dim3(256), 0, s, p, x_fp4, x_sc, out_fp4, out_sc);
+      return TS_LAUNCH((fp4_mma_small_linear_kernel<EPI, false, 1, 8>), grid, dim3(256), 0, s, p, x_fp4, x_sc, out_fp4, out_sc);
     } else {
       if (p.y_type == dev::DType::kF32)
-        return TS_LAUNCH((fp4_mma_small_linear_kernel<EPI, true, 1, 4>), grid, dim3(128), 0, s, p, x_fp4, x_sc);
-      return TS_LAUNCH((fp4_mma_small_linear_kernel<EPI, false, 1, 4>), grid, dim3(128), 0, s, p, x_fp4, x_sc);
+        return TS_LAUNCH((fp4_mma_small_linear_kernel<EPI, true, 1, 4>), grid, dim3(128), 0, s, p, x_fp4, x_sc, out_fp4, out_sc);
+      return TS_LAUNCH((fp4_mma_small_linear_kernel<EPI, false, 1, 4>), grid, dim3(128), 0, s, p, x_fp4, x_sc, out_fp4, out_sc);
     }
   }
   if (small_mtiles == 2) {
@@ -913,12 +987,12 @@ Status launch_fp4_mma_epi(backend::Stream& s, const GemmParams& p, dim3 grid, in
       return TS_LAUNCH((fp4_mma_small_kernel<EPI, false, 2, 4>), grid, dim3(128), 0, s, p, x_fp4, x_sc, out_fp4, out_sc);
     } else if (w8) {
       if (p.y_type == dev::DType::kF32)
-        return TS_LAUNCH((fp4_mma_small_linear_kernel<EPI, true, 2, 8, 1>), grid, dim3(256), 0, s, p, x_fp4, x_sc);
-      return TS_LAUNCH((fp4_mma_small_linear_kernel<EPI, false, 2, 8, 1>), grid, dim3(256), 0, s, p, x_fp4, x_sc);
+        return TS_LAUNCH((fp4_mma_small_linear_kernel<EPI, true, 2, 8, 1>), grid, dim3(256), 0, s, p, x_fp4, x_sc, out_fp4, out_sc);
+      return TS_LAUNCH((fp4_mma_small_linear_kernel<EPI, false, 2, 8, 1>), grid, dim3(256), 0, s, p, x_fp4, x_sc, out_fp4, out_sc);
     } else {
       if (p.y_type == dev::DType::kF32)
-        return TS_LAUNCH((fp4_mma_small_linear_kernel<EPI, true, 2, 4>), grid, dim3(128), 0, s, p, x_fp4, x_sc);
-      return TS_LAUNCH((fp4_mma_small_linear_kernel<EPI, false, 2, 4>), grid, dim3(128), 0, s, p, x_fp4, x_sc);
+        return TS_LAUNCH((fp4_mma_small_linear_kernel<EPI, true, 2, 4>), grid, dim3(128), 0, s, p, x_fp4, x_sc, out_fp4, out_sc);
+      return TS_LAUNCH((fp4_mma_small_linear_kernel<EPI, false, 2, 4>), grid, dim3(128), 0, s, p, x_fp4, x_sc, out_fp4, out_sc);
     }
   }
   if (small_mtiles == 3) {
@@ -928,12 +1002,12 @@ Status launch_fp4_mma_epi(backend::Stream& s, const GemmParams& p, dim3 grid, in
       return TS_LAUNCH((fp4_mma_small_kernel<EPI, false, 3, 4>), grid, dim3(128), 0, s, p, x_fp4, x_sc, out_fp4, out_sc);
     } else if (w8) {
       if (p.y_type == dev::DType::kF32)
-        return TS_LAUNCH((fp4_mma_small_linear_kernel<EPI, true, 3, 8>), grid, dim3(256), 0, s, p, x_fp4, x_sc);
-      return TS_LAUNCH((fp4_mma_small_linear_kernel<EPI, false, 3, 8>), grid, dim3(256), 0, s, p, x_fp4, x_sc);
+        return TS_LAUNCH((fp4_mma_small_linear_kernel<EPI, true, 3, 8>), grid, dim3(256), 0, s, p, x_fp4, x_sc, out_fp4, out_sc);
+      return TS_LAUNCH((fp4_mma_small_linear_kernel<EPI, false, 3, 8>), grid, dim3(256), 0, s, p, x_fp4, x_sc, out_fp4, out_sc);
     } else {
       if (p.y_type == dev::DType::kF32)
-        return TS_LAUNCH((fp4_mma_small_linear_kernel<EPI, true, 3, 4>), grid, dim3(128), 0, s, p, x_fp4, x_sc);
-      return TS_LAUNCH((fp4_mma_small_linear_kernel<EPI, false, 3, 4>), grid, dim3(128), 0, s, p, x_fp4, x_sc);
+        return TS_LAUNCH((fp4_mma_small_linear_kernel<EPI, true, 3, 4>), grid, dim3(128), 0, s, p, x_fp4, x_sc, out_fp4, out_sc);
+      return TS_LAUNCH((fp4_mma_small_linear_kernel<EPI, false, 3, 4>), grid, dim3(128), 0, s, p, x_fp4, x_sc, out_fp4, out_sc);
     }
   }
   if (p.y_type == dev::DType::kF32)
@@ -1126,7 +1200,42 @@ nvfp4_swiglu_bf16_kernel(const uint16_t* gate, uint16_t* y, int m, int n, int ld
 }
 
 TS_GLOBAL void TS_LAUNCH_BOUNDS(256)
-nvfp4_apply_seg_bf16_kernel(uint16_t* y, const uint16_t* residual, int m, int n, int ldy, int ld_res, Segments seg) {
+nvfp4_sq_relu_clamp_bf16_kernel(uint16_t* y, int m, int n, int ldy, float clamp) {
+  const size_t idx = static_cast<size_t>(ts_block_x()) * 256u + ts_thread_x();
+  const int n8 = n >> 3;
+  const int r = static_cast<int>(idx / static_cast<size_t>(n8));
+  if (r >= m) return;
+  const int c = static_cast<int>(idx - static_cast<size_t>(r) * static_cast<size_t>(n8)) * 8;
+  uint16_t* yp = y + static_cast<size_t>(r) * ldy + c;
+  const dev::u32x4 yv = *reinterpret_cast<const dev::u32x4*>(yp);
+  dev::u32x4 ov;
+  const float inv_c = 1.0f / clamp;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    float v0 = __uint_as_float(yv[i] << 16);
+    float v1 = __uint_as_float(yv[i] & 0xffff0000u);
+    if (v0 <= 0.0f) {
+      v0 = 0.0f;
+    } else {
+      const float t = clamp * tanhf(v0 * inv_c);
+      v0 = t * t;
+    }
+    if (v1 <= 0.0f) {
+      v1 = 0.0f;
+    } else {
+      const float t = clamp * tanhf(v1 * inv_c);
+      v1 = t * t;
+    }
+    const uint16_t b0 = ts_bit_cast<uint16_t>(__float2bfloat16_rn(v0));
+    const uint16_t b1 = ts_bit_cast<uint16_t>(__float2bfloat16_rn(v1));
+    ov[i] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
+  }
+  *reinterpret_cast<dev::u32x4*>(yp) = ov;
+}
+
+TS_GLOBAL void TS_LAUNCH_BOUNDS(256)
+nvfp4_apply_seg_bf16_kernel(uint16_t* y, const uint16_t* residual, int m, int n, int ldy, int ld_res, Segments seg,
+                            float sq_relu_clamp) {
   const size_t idx = static_cast<size_t>(ts_block_x()) * 256u + ts_thread_x();
   const int n8 = n >> 3;
   const int r = static_cast<int>(idx / static_cast<size_t>(n8));
@@ -1143,6 +1252,19 @@ nvfp4_apply_seg_bf16_kernel(uint16_t* y, const uint16_t* residual, int m, int n,
     if (residual) {
       v0 += __uint_as_float(rv[i] << 16);
       v1 += __uint_as_float(rv[i] & 0xffff0000u);
+    } else if (sq_relu_clamp > 0.0f) {
+      if (v0 <= 0.0f) {
+        v0 = 0.0f;
+      } else {
+        const float t = sq_relu_clamp * tanhf(v0 / sq_relu_clamp);
+        v0 = t * t;
+      }
+      if (v1 <= 0.0f) {
+        v1 = 0.0f;
+      } else {
+        const float t = sq_relu_clamp * tanhf(v1 / sq_relu_clamp);
+        v1 = t * t;
+      }
     }
     const uint16_t b0 = ts_bit_cast<uint16_t>(__float2bfloat16_rn(v0));
     const uint16_t b1 = ts_bit_cast<uint16_t>(__float2bfloat16_rn(v1));
@@ -1330,7 +1452,12 @@ bool run_cublaslt_fp4_one(CublasLtFp4Ctx& ctx, cudaStream_t stream, int m, int n
 }
 
 bool try_launch_fp4_cublaslt(backend::Stream& s, const GemmParams& p, Status* out_status) {
-  if (p.m < 768 || (p.n & 127) != 0 || (p.k & 63) != 0 || p.y_type != dev::DType::kBF16) return false;
+  if (p.m < 512 || (p.n & 127) != 0 || (p.k & 63) != 0 || (p.m < 768 && (p.k & 127) != 0) ||
+      p.y_type != dev::DType::kBF16)
+    return false;
+  if (p.sq_relu_clamp > 0.0f &&
+      (p.glu || p.residual != nullptr || (p.ldy & 7) != 0 || (reinterpret_cast<uintptr_t>(p.y) & 15u) != 0))
+    return false;
   CublasLtFp4Ctx* ctx = get_cublaslt_fp4_ctx();
   if (!ctx) return false;
 
@@ -1535,7 +1662,14 @@ bool try_launch_fp4_cublaslt(backend::Stream& s, const GemmParams& p, Status* ou
         }
       }
       if (all_ok) {
-        *out_status = Status::ok();
+        if (p.sq_relu_clamp > 0.0f) {
+          const size_t e_total = static_cast<size_t>(p.m) * static_cast<size_t>(p.n / 8);
+          *out_status = TS_LAUNCH(nvfp4_sq_relu_clamp_bf16_kernel,
+                                  dim3(static_cast<uint32_t>((e_total + 255u) / 256u)), dim3(256), 0, s,
+                                  static_cast<uint16_t*>(p.y), p.m, p.n, p.ldy, p.sq_relu_clamp);
+        } else {
+          *out_status = Status::ok();
+        }
         return true;
       }
     }
@@ -1551,7 +1685,13 @@ bool try_launch_fp4_cublaslt(backend::Stream& s, const GemmParams& p, Status* ou
     const size_t e_total = static_cast<size_t>(p.m) * static_cast<size_t>(p.n / 8);
     *out_status = TS_LAUNCH(nvfp4_apply_seg_bf16_kernel, dim3(static_cast<uint32_t>((e_total + 255u) / 256u)),
                             dim3(256), 0, s, static_cast<uint16_t*>(p.y), static_cast<const uint16_t*>(p.residual),
-                            p.m, p.n, p.ldy, p.ld_residual, p.seg);
+                            p.m, p.n, p.ldy, p.ld_residual, p.seg, p.sq_relu_clamp);
+    return true;
+  }
+  if (p.sq_relu_clamp > 0.0f) {
+    const size_t e_total = static_cast<size_t>(p.m) * static_cast<size_t>(p.n / 8);
+    *out_status = TS_LAUNCH(nvfp4_sq_relu_clamp_bf16_kernel, dim3(static_cast<uint32_t>((e_total + 255u) / 256u)),
+                            dim3(256), 0, s, static_cast<uint16_t*>(p.y), p.m, p.n, p.ldy, p.sq_relu_clamp);
     return true;
   }
   *out_status = Status::ok();
@@ -1575,25 +1715,40 @@ Status launch_fp4_mma(backend::Stream& s, const GemmParams& p) {
   if (!scratch || fp4_bytes + sc_bytes > Fp4QuantScratch::kCapBytes) {
     return invalid_argument("nvfp4: pre-quant scratch exceeded (%zu bytes)", fp4_bytes + sc_bytes);
   }
-  const bool hit_small_cache = (!p.glu || !qctx->cached_in_half) && (qctx->cached_x_ptr == p.x) &&
-                               (qctx->cached_x_m == p.m) && (qctx->cached_x_k == p.k) && (qctx->cached_x_ld == p.ldx) &&
-                               (fp4_bytes + sc_bytes <= Fp4QuantScratch::kHalfBytes);
-  const bool hit_in_half = qctx->cached_in_half;
-  qctx->cached_x_ptr = nullptr;
-  qctx->cached_in_half = false;
+  int hit_slot = -1;
+  if (fp4_bytes + sc_bytes <= Fp4QuantScratch::kHalfBytes) {
+    for (int sl = 0; sl < 2; ++sl) {
+      const auto& c = qctx->cached[sl];
+      if (c.x_ptr == p.x && c.m == p.m && c.k == p.k && c.ld == p.ldx) {
+        hit_slot = sl;
+        break;
+      }
+    }
+  }
 
+  int input_slot = 0;
   uint32_t* d_fp4 = nullptr;
   uint32_t* d_sc = nullptr;
-  if (hit_small_cache) {
-    uint8_t* base = scratch + (hit_in_half ? Fp4QuantScratch::kHalfBytes : 0u);
+  if (hit_slot >= 0) {
+    input_slot = hit_slot;
+    uint8_t* base = scratch + (hit_slot == 1 ? Fp4QuantScratch::kHalfBytes : 0u);
     d_fp4 = reinterpret_cast<uint32_t*>(base);
     d_sc = reinterpret_cast<uint32_t*>(base + fp4_bytes);
+    qctx->cached[hit_slot] = {};
   } else {
+    input_slot = 0;
     d_fp4 = reinterpret_cast<uint32_t*>(scratch);
     d_sc = reinterpret_cast<uint32_t*>(scratch + fp4_bytes);
     const int qthreads = m_pad * steps * 4;
     TS_RETURN_IF_ERROR(TS_LAUNCH(nvfp4_quant_x_kernel, dim3(backend::div_up(qthreads, 256)), dim3(256), 0, s, p.x,
                                  p.ldx, p.m, m_pad, steps, d_fp4, d_sc));
+    qctx->cached[0] = {};
+    if (fp4_bytes + sc_bytes > Fp4QuantScratch::kHalfBytes) {
+      qctx->cached[1] = {};
+    }
+  }
+  for (int sl = 0; sl < 2; ++sl) {
+    if (qctx->cached[sl].x_ptr == p.y) qctx->cached[sl] = {};
   }
 
   const int small_mtiles = (p.m <= 16 ? 1 : (p.m <= 32 ? 2 : (p.m <= 48 ? 3 : (p.m <= 64 ? 2 : 0))));
@@ -1603,25 +1758,24 @@ Status launch_fp4_mma(backend::Stream& s, const GemmParams& p) {
 
   uint32_t* out_fp4 = nullptr;
   uint32_t* out_sc = nullptr;
-  if (p.glu && small_mtiles > 0 && p.next_codes && (p.n % 64) == 0 && p.y_type == dev::DType::kBF16) {
+  if ((p.glu || p.sq_relu_clamp > 0.0f) && small_mtiles > 0 && p.next_codes && (p.n % 64) == 0 &&
+      p.y_type == dev::DType::kBF16) {
     const int out_steps = p.n / 64;
     const size_t out_fp4_bytes = ((static_cast<size_t>(m_pad) * out_steps * 32 + 255) & ~size_t(255));
     const size_t out_sc_bytes = static_cast<size_t>(m_pad) * out_steps * 4;
     if (fp4_bytes + sc_bytes <= Fp4QuantScratch::kHalfBytes &&
         out_fp4_bytes + out_sc_bytes <= Fp4QuantScratch::kHalfBytes) {
-      uint8_t* out_base = scratch + Fp4QuantScratch::kHalfBytes;
+      const int out_slot = 1 - input_slot;
+      uint8_t* out_base = scratch + (out_slot == 1 ? Fp4QuantScratch::kHalfBytes : 0u);
       out_fp4 = reinterpret_cast<uint32_t*>(out_base);
       out_sc = reinterpret_cast<uint32_t*>(out_base + out_fp4_bytes);
-      qctx->cached_x_ptr = p.y;
-      qctx->cached_x_m = p.m;
-      qctx->cached_x_k = p.n;
-      qctx->cached_x_ld = p.ldy;
-      qctx->cached_in_half = true;
+      qctx->cached[out_slot] = {p.y, p.m, p.n, p.ldy};
     }
   }
 
   if (p.glu) return launch_fp4_mma_epi<gemm_detail::Epi::kSwiglu>(s, p, grid, small_mtiles, d_fp4, d_sc, out_fp4, out_sc, m_pad);
   if (p.residual) return launch_fp4_mma_epi<gemm_detail::Epi::kResidual>(s, p, grid, small_mtiles, d_fp4, d_sc, nullptr, nullptr, m_pad);
+  if (p.sq_relu_clamp > 0.0f) return launch_fp4_mma_epi<gemm_detail::Epi::kSqRelu>(s, p, grid, small_mtiles, d_fp4, d_sc, out_fp4, out_sc, m_pad);
   return launch_fp4_mma_epi<gemm_detail::Epi::kNone>(s, p, grid, small_mtiles, d_fp4, d_sc, nullptr, nullptr, m_pad);
 }
 
@@ -1739,7 +1893,120 @@ nvfp4_rmsnorm_quant_kernel(const uint16_t* x, int ldx, const uint16_t* gain, uin
 }  // namespace
 #endif  // TS_DEVICE_CUDA
 
+#if defined(TS_DEVICE_HIP)
+namespace {
+
+// Dequantize T16 NVFP4 weights once into tiled BF16 layout [padded_n/128, k/64, 128, 8 vectors] for grouped prefill.
+// Block scales are folded into the exact BF16 values; global segment scales remain in the WMMA epilogue.
+// Rows with row >= n_rows are zero-filled so runtime N does not need to be a multiple of 128.
+TS_GLOBAL void TS_LAUNCH_BOUNDS(256)
+pack_nvfp4_prefill_weights(const uint8_t* codes, const uint8_t* scales, dev::u32x4* tiles, int n_rows, int k) {
+  const int nt = static_cast<int>(ts_block_x());
+  const int step = static_cast<int>(ts_block_y());
+  const int tid = static_cast<int>(ts_thread_x());
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int r = lane & 15;
+  const int h = lane >> 4;
+  const int band = nt * 8 + warp;
+  const int row = band * 16 + r;
+  const size_t k_steps = static_cast<size_t>(k >> 6);
+  dev::u32x4* dst =
+      tiles +
+      ((static_cast<size_t>(nt) * k_steps + static_cast<size_t>(step)) * 128u + static_cast<size_t>(warp * 16 + r)) *
+          8u +
+      static_cast<size_t>(h * 4);
+  if (row < n_rows) {
+    const dev::u32x4 q = *reinterpret_cast<const dev::u32x4*>(
+        codes + static_cast<size_t>(band) * 8u * static_cast<size_t>(k) + static_cast<size_t>(step) * 512u +
+        static_cast<size_t>(h) * 256u + static_cast<size_t>(r) * 16u);
+    const uint32_t sw = *reinterpret_cast<const uint32_t*>(
+                            scales + static_cast<size_t>(band) * static_cast<size_t>(k) +
+                            static_cast<size_t>(step) * 64u + static_cast<size_t>(r) * 4u) >>
+                        (16 * h);
+    const MagTable t0 = mag_table(e4m3_f(sw));
+    const MagTable t1 = mag_table(e4m3_f(sw >> 8));
+#pragma unroll
+    for (int w = 0; w < 4; ++w) dst[w] = expand_word(q[w], w < 2 ? t0 : t1);
+  } else {
+#pragma unroll
+    for (int w = 0; w < 4; ++w) dst[w] = dev::u32x4{0u, 0u, 0u, 0u};
+  }
+}
+
+struct PackedNvfp4PrefillSource {
+  using P = GemmParams;
+  static constexpr bool kWantsSqReluEpi = true;
+  int wr, wc;
+  const dev::u32x4* row;
+  dev::u32x4 data[4];
+  template <bool GLU>
+  TS_DEVICE void init(const P& p, int t, int n0) {
+    static_assert(!GLU);
+    wr = t / 2;
+    wc = (t & 1) * 32;
+    row = reinterpret_cast<const dev::u32x4*>(p.codes) + static_cast<size_t>(n0) * static_cast<size_t>(p.k >> 3) +
+          wr * 8 + (wc >> 3);
+  }
+  TS_DEVICE void fetch(int kt) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) data[i] = row[static_cast<size_t>(kt) * 1024u + i];
+  }
+  TS_DEVICE void put(dev::u32x4* dst) const {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) dst[i] = data[i];
+  }
+  static TS_DEVICE float finish(const P& p, float sum, int n, bool up) {
+    return sum * segment_scale(up ? p.seg_up : p.seg, n);
+  }
+};
+
+bool try_grouped_prefill(backend::Stream& s, const GemmParams& p, void* scratch, size_t scratch_bytes,
+                         Status* out_status) {
+  using T = gemm_detail::Tile<4, 2, 2, 4, 64, 1>;
+  static_assert(T::kBM == 128 && T::kBN == 128 && T::kKB == 64);
+  if (!scratch) return false;
+  const int padded_n = (p.n + 127) & ~127;
+  const size_t need_bytes = static_cast<size_t>(padded_n) * static_cast<size_t>(p.k) * sizeof(uint16_t);
+  if (scratch_bytes < need_bytes) return false;
+  if ((reinterpret_cast<uintptr_t>(p.codes) | reinterpret_cast<uintptr_t>(scratch)) & 15u) return false;
+
+  const unsigned gn = static_cast<unsigned>(padded_n / T::kBN);
+  const unsigned k_steps = static_cast<unsigned>(p.k / T::kKB);
+  Status st = TS_LAUNCH(pack_nvfp4_prefill_weights, dim3(gn, k_steps), dim3(256), 0, s, p.codes, p.scales,
+                        static_cast<dev::u32x4*>(scratch), p.n, p.k);
+  if (!st.is_ok()) {
+    *out_status = st;
+    return true;
+  }
+  GemmParams q = p;
+  q.codes = static_cast<const uint8_t*>(scratch);
+  const unsigned gm = static_cast<unsigned>(backend::div_up(p.m, T::kBM));
+  const unsigned group = (gm % 4u == 0u) ? 4u : ((gm % 2u == 0u) ? 2u : 1u);
+  const dim3 packed_grid(group, gn, gm / group);
+  if (p.residual) {
+    *out_status = TS_LAUNCH((gemm_detail::gemm_kernel<T, PackedNvfp4PrefillSource, gemm_detail::Epi::kResidual, false,
+                                                      dev::RuntimeShape, true>),
+                            packed_grid, dim3(256), 0, s, q);
+  } else if (p.sq_relu_clamp > 0.0f) {
+    *out_status = TS_LAUNCH((gemm_detail::gemm_kernel<T, PackedNvfp4PrefillSource, gemm_detail::Epi::kSqRelu, false,
+                                                      dev::RuntimeShape, true>),
+                            packed_grid, dim3(256), 0, s, q);
+  } else {
+    *out_status = TS_LAUNCH((gemm_detail::gemm_kernel<T, PackedNvfp4PrefillSource, gemm_detail::Epi::kNone, false,
+                                                      dev::RuntimeShape, true>),
+                            packed_grid, dim3(256), 0, s, q);
+  }
+  return true;
+}
+
+}  // namespace
+#endif  // TS_DEVICE_HIP
+
 Status plan_gemm(const Nvfp4Args& a, GemmParams* out) {
+  if ((a.residual || a.glu) && a.sq_relu_clamp > 0.0f) {
+    return invalid_argument("nvfp4: sq_relu_clamp cannot be combined with glu or residual");
+  }
   // The shared checks, without the row limit of the decode kernel.
   GemvParams g;
   int blocks = 0;
@@ -1776,6 +2043,7 @@ Status plan_gemm(const Nvfp4Args& a, GemmParams* out) {
     p.next_n = a.next_w->n;
     p.next_k = a.next_w->k;
   }
+  p.sq_relu_clamp = a.sq_relu_clamp;
   *out = p;
   return Status::ok();
 }
@@ -1785,11 +2053,22 @@ Status plan_gemm(const Nvfp4Args& a, GemmParams* out) {
 Status nvfp4_gemm_plain(backend::Stream& s, const Nvfp4Args& a) {
   using namespace nvfp4_detail;
   using gemm_detail::BigTile;
+  using gemm_detail::Epi;
   using gemm_detail::SmallTile;
   GemmParams p;
   TS_RETURN_IF_ERROR(plan_gemm(a, &p));
-  if (p.m <= SmallTile::kBM && p.k % SmallTile::kKB == 0)
+  const bool f32 = p.y_type == dev::DType::kF32;
+  if (p.m <= SmallTile::kBM && p.k % SmallTile::kKB == 0) {
+    if (p.sq_relu_clamp > 0.0f) {
+      return f32 ? gemm_detail::launch_one<SmallTile, Nvfp4Source<SmallTile>, Epi::kSqRelu, true, dev::RuntimeShape>(s, p)
+                 : gemm_detail::launch_one<SmallTile, Nvfp4Source<SmallTile>, Epi::kSqRelu, false, dev::RuntimeShape>(s, p);
+    }
     return gemm_detail::launch<SmallTile, dev::RuntimeShape, Nvfp4Source<SmallTile>>(s, p);
+  }
+  if (p.sq_relu_clamp > 0.0f) {
+    return f32 ? gemm_detail::launch_one<BigTile, Nvfp4Source<BigTile>, Epi::kSqRelu, true, dev::RuntimeShape>(s, p)
+               : gemm_detail::launch_one<BigTile, Nvfp4Source<BigTile>, Epi::kSqRelu, false, dev::RuntimeShape>(s, p);
+  }
   return gemm_detail::launch<BigTile, dev::RuntimeShape, Nvfp4Source<BigTile>>(s, p);
 }
 
@@ -1804,6 +2083,16 @@ Status nvfp4_gemm(backend::Stream& s, const Nvfp4Args& a) {
     nvfp4_detail::GemmParams p;
     TS_RETURN_IF_ERROR(nvfp4_detail::plan_gemm(a, &p));
     return nvfp4_detail::launch_fp4_mma(s, p);
+  }
+#endif
+#if defined(TS_DEVICE_HIP)
+  if (a.prefill_scratch && a.tokens >= 512 && (a.w.k % 64) == 0 && !a.glu &&
+      a.y_type == kernels::dense::DType::kBF16 && std::strcmp(device_arch(s), "gfx1151") == 0) {
+    nvfp4_detail::GemmParams p;
+    TS_RETURN_IF_ERROR(nvfp4_detail::plan_gemm(a, &p));
+    Status grouped_st;
+    if (nvfp4_detail::try_grouped_prefill(s, p, a.prefill_scratch, a.prefill_scratch_bytes, &grouped_st))
+      return grouped_st;
   }
 #endif
   return nvfp4_gemm_by_table(s, a) ? nvfp4_gemm_table(s, a, true) : nvfp4_gemm_plain(s, a);
@@ -1885,11 +2174,7 @@ bool nvfp4_rmsnorm_quant(backend::Stream& s, const NormArgs& a, Status* out_stat
                           static_cast<const uint16_t*>(a.x), a.ldx, a.gain, a.h, a.ldh, a.step.tokens, m_pad, a.width,
                           1.0f / static_cast<float>(a.width), a.eps, a.gain_bias, d_fp4, d_sc);
   if (out_status->is_ok()) {
-    qctx->cached_x_ptr = a.h;
-    qctx->cached_x_m = a.step.tokens;
-    qctx->cached_x_k = a.width;
-    qctx->cached_x_ld = a.ldh;
-    qctx->cached_in_half = false;
+    qctx->cached[0] = {a.h, a.step.tokens, a.width, a.ldh};
   }
   return true;
 #else
@@ -1898,9 +2183,36 @@ bool nvfp4_rmsnorm_quant(backend::Stream& s, const NormArgs& a, Status* out_stat
 #endif
 }
 
+bool nvfp4_quant_cache_slot(backend::Stream& s, const void* x_ptr, int m, int k, int ldx,
+                            Nvfp4QuantSlot* out, int slot_idx) {
+#if defined(TS_DEVICE_CUDA) && defined(TS_CUDA_HAVE_SM120A)
+  if (!x_ptr || !out || m < 3 || m > 64 || k <= 0 || (k & 63) != 0 || slot_idx < 0 || slot_idx > 1 ||
+      std::strncmp(device_arch(s), "sm_12", 5) != 0) {
+    return false;
+  }
+  auto* qctx = nvfp4_detail::get_fp4_quant_scratch_ctx(s);
+  if (!qctx || !qctx->ptr) return false;
+  const int steps = k / 64;
+  const int m_pad = (m + 15) & ~15;
+  const size_t fp4_bytes = ((static_cast<size_t>(m_pad) * steps * 32 + 255) & ~size_t(255));
+  const size_t sc_bytes = static_cast<size_t>(m_pad) * steps * 4;
+  if (fp4_bytes + sc_bytes > nvfp4_detail::Fp4QuantScratch::kHalfBytes) return false;
+  uint8_t* base = qctx->ptr + (slot_idx == 1 ? nvfp4_detail::Fp4QuantScratch::kHalfBytes : 0u);
+  out->x_fp4 = reinterpret_cast<uint32_t*>(base);
+  out->x_sc = reinterpret_cast<uint32_t*>(base + fp4_bytes);
+  out->m_pad = m_pad;
+  qctx->cached[slot_idx] = {x_ptr, m, k, ldx};
+  return true;
+#else
+  (void)s; (void)x_ptr; (void)m; (void)k; (void)ldx; (void)out; (void)slot_idx;
+  return false;
+#endif
+}
+
 void nvfp4_prefetch_detile(backend::Stream& s, const MatrixDesc& w, int tokens) {
 #if defined(TS_DEVICE_CUDA) && defined(TS_HAVE_CUBLASLT)
-  if (tokens < 768 || w.format != MatrixFormat::kNVFP4 || !w.data || !w.scales || (w.n & 127) != 0 || (w.k & 63) != 0)
+  if (tokens < 512 || (tokens < 768 && (w.k & 127) != 0) || w.format != MatrixFormat::kNVFP4 || !w.data || !w.scales ||
+      (w.n & 127) != 0 || (w.k & 63) != 0)
     return;
   auto* ctx = nvfp4_detail::get_cublaslt_fp4_ctx();
   if (!ctx || !ctx->detile_stream || !ctx->ev_start || !ctx->ev_up_ready) return;

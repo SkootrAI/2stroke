@@ -19,9 +19,12 @@ namespace weights {
 namespace {
 
 constexpr const char* kIndexName = "model.safetensors.index.json";
+constexpr const char* kAltIndexName = "consolidated.safetensors.index.json";
 constexpr const char* kSingleName = "model.safetensors";
-constexpr const char* kTextFiles[] = {"tokenizer.json",    "tokenizer_config.json",   "vocab.json",         "merges.txt",
-                                      "added_tokens.json", "special_tokens_map.json", "chat_template.jinja"};
+constexpr const char* kAltSingleName = "consolidated.safetensors";
+constexpr const char* kTextFiles[] = {"tokenizer.json",   "tekken.json",           "tokenizer_config.json",
+                                      "vocab.json",       "merges.txt",            "added_tokens.json",
+                                      "special_tokens_map.json", "chat_template.jinja"};
 
 bool ends_with(std::string_view s, std::string_view tail) {
   return s.size() >= tail.size() && s.substr(s.size() - tail.size()) == tail;
@@ -329,8 +332,15 @@ std::string HfFolder::text_file(const std::string& name) const {
 }
 
 Result<std::string> HfFolder::text(const std::string& name) const {
-  if (!text_files_.count(name)) return not_found("%s: the model folder has no such file", shown(name).c_str());
-  return read_text(dir_, name, static_cast<size_t>(limits_.max_tokenizer_bytes));
+  auto it = text_files_.find(name);
+  if (it == text_files_.end()) return not_found("%s: the model folder has no such file", shown(name).c_str());
+  auto r = read_text(dir_, name, static_cast<size_t>(limits_.max_tokenizer_bytes));
+  if (!r.is_ok() && r.status().code() == StatusCode::kNotFound && name == "tokenizer.json") {
+    auto tk = text_files_.find("tekken.json");
+    if (tk != text_files_.end() && tk->second == it->second)
+      return read_text(dir_, "tekken.json", static_cast<size_t>(limits_.max_tokenizer_bytes));
+  }
+  return r;
 }
 
 Result<std::string> HfFolder::extra_text(const std::string& name, size_t max_bytes) const {
@@ -396,10 +406,21 @@ Status HfFolder::open_files(const std::string& dir, const HfLimits& limits, bool
     if (r.is_ok()) {
       if (r->empty()) return in_dir(invalid_argument("%s: empty file", c.name));
       *c.text = std::move(*r);
+    } else if (std::strcmp(c.name, "config.json") == 0 && r.status().code() == StatusCode::kNotFound) {
+      auto p = read_text(f.dir_, "params.json", limits.max_config_bytes);
+      if (p.is_ok()) {
+        if (p->empty()) return in_dir(invalid_argument("params.json: empty file"));
+        f.config_ = std::move(*p);
+      } else if (p.status().code() == StatusCode::kNotFound) {
+        return in_dir(r.status());
+      } else {
+        return in_dir(p.status());
+      }
     } else if (c.required || r.status().code() != StatusCode::kNotFound) {
       return in_dir(r.status());
     }
   }
+  Status tokenizer_missing = Status::ok();
   for (const char* name : kTextFiles) {
     auto r = open_inside(f.dir_, name);
     if (r.is_ok()) {
@@ -407,8 +428,18 @@ Status HfFolder::open_files(const std::string& dir, const HfLimits& limits, bool
         return in_dir(resource_exhausted("%s: %llu bytes, the limit is %llu", name, ull(r->size),
                                          ull(limits.max_tokenizer_bytes)));
       f.text_files_[name] = r->path;
-    } else if (r.status().code() != StatusCode::kNotFound || std::strcmp(name, "tokenizer.json") == 0) {
+    } else if (r.status().code() != StatusCode::kNotFound) {
       return in_dir(r.status());
+    } else if (std::strcmp(name, "tokenizer.json") == 0) {
+      tokenizer_missing = r.status();
+    }
+  }
+  if (!f.text_files_.count("tokenizer.json")) {
+    auto tk = f.text_files_.find("tekken.json");
+    if (tk != f.text_files_.end()) {
+      f.text_files_["tokenizer.json"] = tk->second;
+    } else {
+      return in_dir(tokenizer_missing);
     }
   }
 
@@ -421,29 +452,31 @@ Status HfFolder::open_files(const std::string& dir, const HfLimits& limits, bool
   HfIndex index;
   const bool sharded = !index_files.empty();
   if (sharded) {
-    if (index_files.size() != 1 || index_files[0] != kIndexName)
-      return in_dir(invalid_argument("found index files: %s; supported is one, named %s", join(index_files).c_str(),
-                                     kIndexName));
-    auto text = read_text(f.dir_, kIndexName, limits.max_index_bytes);
+    if (index_files.size() != 1 || (index_files[0] != kIndexName && index_files[0] != kAltIndexName))
+      return in_dir(invalid_argument("found index files: %s; supported is one, named %s or %s",
+                                     join(index_files).c_str(), kIndexName, kAltIndexName));
+    const std::string& index_name = index_files[0];
+    auto text = read_text(f.dir_, index_name, limits.max_index_bytes);
     if (!text.is_ok()) return in_dir(text.status());
     auto parsed = parse_hf_index(*text, limits);
-    if (!parsed.is_ok()) return in_dir(parsed.status().with_context(kIndexName));
+    if (!parsed.is_ok()) return in_dir(parsed.status().with_context(index_name));
     index = std::move(*parsed);
     std::vector<std::string> strays;
     for (const std::string& n : weight_files)
       if (!std::binary_search(index.shards.begin(), index.shards.end(), n) && n != "mtp.safetensors")
         strays.push_back(n);
     if (!strays.empty())
-      return in_dir(invalid_argument("weight files that %s does not name: %s", kIndexName, join(strays).c_str()));
+      return in_dir(invalid_argument("weight files that %s does not name: %s", index_name.c_str(),
+                                     join(strays).c_str()));
   } else if (weight_files.empty()) {
     return in_dir(not_found("no weights: found %s; supported is %s, or %s with its shards",
                             other_weights.empty() ? "no weight file" : join(other_weights).c_str(), kSingleName,
                             kIndexName));
-  } else if (weight_files.size() != 1 || weight_files[0] != kSingleName) {
-    return in_dir(invalid_argument("found %s and no index; supported is one file named %s, or %s with its shards",
-                                   join(weight_files).c_str(), kSingleName, kIndexName));
+  } else if (weight_files.size() != 1 || (weight_files[0] != kSingleName && weight_files[0] != kAltSingleName)) {
+    return in_dir(invalid_argument("found %s and no index; supported is one file named %s or %s, or %s with its shards",
+                                   join(weight_files).c_str(), kSingleName, kAltSingleName, kIndexName));
   } else {
-    index.shards.push_back(kSingleName);
+    index.shards.push_back(weight_files[0]);
   }
 
   // Open and check every shard.

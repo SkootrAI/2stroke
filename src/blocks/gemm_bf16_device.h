@@ -16,6 +16,8 @@
 // the two sums meet in the epilogue of one block.
 #pragma once
 
+#include <type_traits>
+
 #include "blocks/block_device.h"
 #if defined(TS_DEVICE_HIP)
 #include <cstdlib>
@@ -81,7 +83,12 @@ struct Params {
 };
 
 // What happens to a finished sum. Options are template parameters, so a kernel's inner epilogue has no branches on them.
-enum class Epi : int { kNone, kResidual, kSwiglu, kHcMix, kHcMixDirect };
+enum class Epi : int { kNone, kResidual, kSwiglu, kHcMix, kHcMixDirect, kSqRelu };
+
+template <class Src, class = void>
+struct WantsSqReluEpi : std::false_type {};
+template <class Src>
+struct WantsSqReluEpi<Src, std::enable_if_t<Src::kWantsSqReluEpi>> : std::true_type {};
 
 // A source's put() writes this thread's share of a step, kWv vectors of 8 BF16 values from row wr(), column wc() of the
 // tile on, and finish() turns a finished sum of output row n (second matrix of SwiGLU: up) into its value.
@@ -241,7 +248,18 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) gemm_kernel(typename Src::P p) {
         else
           v = Src::finish(p, out[lr * kBN + c], n, false);
         if (kGlu) v = dev::silu(v) * Src::finish(p, out[lr * kBN + kBN / 2 + c], n, true);
-        if (EPI == Epi::kResidual) v += dev::load_elem(kY, p.residual, static_cast<size_t>(m) * p.ld_residual + n);
+        if constexpr (EPI == Epi::kResidual) {
+          v += dev::load_elem(kY, p.residual, static_cast<size_t>(m) * p.ld_residual + n);
+        } else if constexpr (EPI == Epi::kSqRelu) {
+          if (p.sq_relu_clamp > 0.0f) {
+            if (v <= 0.0f) {
+              v = 0.0f;
+            } else {
+              const float t = p.sq_relu_clamp * tanhf(v / p.sq_relu_clamp);
+              v = t * t;
+            }
+          }
+        }
         dev::store_elem(kY, p.y, static_cast<size_t>(m) * p.ldy + n, v);
       }
     }
@@ -264,6 +282,9 @@ Status launch(backend::Stream& s, const typename Src::P& p) {
 #define TS_GEMM_LAUNCH(E) (f32 ? launch_one<T, Src, E, true, Shape>(s, p) : launch_one<T, Src, E, false, Shape>(s, p))
   if (p.glu) return TS_GEMM_LAUNCH(Epi::kSwiglu);
   if (p.residual) return TS_GEMM_LAUNCH(Epi::kResidual);
+  if constexpr (WantsSqReluEpi<Src>::value) {
+    if (p.sq_relu_clamp > 0.0f) return TS_GEMM_LAUNCH(Epi::kSqRelu);
+  }
   return TS_GEMM_LAUNCH(Epi::kNone);
 #undef TS_GEMM_LAUNCH
 }

@@ -72,15 +72,17 @@ struct K {
   uint32_t* error;
   uint8_t* ws;
   int max_seqs;
-  int vocab_, logits_ld_;
+  int vocab_, full_vocab_, logits_ld_;
   int32_t ban_ids_[kMaxBans];
 
   // The sizes of the kernels. Values, or constants in a build for one exact size (the 2 % speed gate).
 #ifdef TS_SAMPLER_FIXED_V
   TS_HOST_DEVICE int vocab() const { return TS_SAMPLER_FIXED_V; }
+  TS_HOST_DEVICE int full_vocab() const { return TS_SAMPLER_FIXED_V; }
   TS_HOST_DEVICE int logits_ld() const { return TS_SAMPLER_FIXED_LD; }
 #else
   TS_HOST_DEVICE int vocab() const { return vocab_; }
+  TS_HOST_DEVICE int full_vocab() const { return full_vocab_; }
   TS_HOST_DEVICE int logits_ld() const { return logits_ld_; }
 #endif
 #ifdef TS_SAMPLER_FIXED_BAN
@@ -90,14 +92,17 @@ struct K {
 #endif
   TS_HOST_DEVICE int chunks() const { return chunk_count(vocab()); }
 
-  // Workspace of one row: processed logits [V], then (one per chunk) parts, candidates and top lists.
-  TS_HOST_DEVICE size_t parts_off() const { return static_cast<size_t>(counts_ld(vocab())) * sizeof(float); }
-  TS_HOST_DEVICE size_t cands_off() const { return parts_off() + static_cast<size_t>(chunks()) * sizeof(ChunkPart); }
+  // Workspace of one row: processed logits [full_V], then (one per full chunk) parts, candidates and top lists.
+  TS_HOST_DEVICE size_t parts_off() const { return static_cast<size_t>(counts_ld(full_vocab())) * sizeof(float); }
+  TS_HOST_DEVICE size_t cands_off() const {
+    return parts_off() + static_cast<size_t>(chunk_count(full_vocab())) * sizeof(ChunkPart);
+  }
   TS_HOST_DEVICE size_t tops_off() const {
-    return cands_off() + static_cast<size_t>(chunks()) * kCandidates * sizeof(Cand);
+    return cands_off() + static_cast<size_t>(chunk_count(full_vocab())) * kCandidates * sizeof(Cand);
   }
   TS_HOST_DEVICE size_t row_ws() const {
-    return (tops_off() + static_cast<size_t>(chunks()) * kMaxTopLogprobs * sizeof(Cand) + kAlign - 1) / kAlign * kAlign;
+    return (tops_off() + static_cast<size_t>(chunk_count(full_vocab())) * kMaxTopLogprobs * sizeof(Cand) + kAlign - 1) /
+           kAlign * kAlign;
   }
 };
 
@@ -286,9 +291,9 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kChunkThreads) chunk_kernel(K p) {
   const int tid = static_cast<int>(ts_thread_x());
   const int c0 = chunk * kChunk;
   const size_t lrow = static_cast<size_t>(b) * p.logits_ld();
-  const size_t srow = static_cast<size_t>(seq) * counts_ld(vocab);
-  const size_t mrow = static_cast<size_t>(seq) * mask_words(vocab);
-  const size_t arow = static_cast<size_t>(b) * mask_words(vocab);
+  const size_t srow = static_cast<size_t>(seq) * counts_ld(p.full_vocab());
+  const size_t mrow = static_cast<size_t>(seq) * mask_words(p.full_vocab());
+  const size_t arow = static_cast<size_t>(b) * mask_words(p.full_vocab());
   const bool use_rep = P.repetition_penalty != 1.0f;
   const bool use_cnt = P.presence_penalty != 0.0f || P.frequency_penalty != 0.0f;
   const bool use_mask = (P.flags & kSampleUseMask) && p.allow_mask;
@@ -807,9 +812,9 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kRowThreadsS) row_kernel(K p) {
       const float x = p.logits[static_cast<size_t>(b) * p.logits_ld() + tok];
       p.out_logprob[b] = (isfinite(x) ? x : -INFINITY) - s.raw_logZ;
     }
-    uint16_t* cnt = p.counts + static_cast<size_t>(seq) * counts_ld(vocab) + tok;
+    uint16_t* cnt = p.counts + static_cast<size_t>(seq) * counts_ld(p.full_vocab()) + tok;
     if (*cnt != 0xffffu) *cnt = static_cast<uint16_t>(*cnt + 1);
-    atomicOr(p.seen + static_cast<size_t>(seq) * mask_words(vocab) + (tok >> 5), 1u << (tok & 31));
+    atomicOr(p.seen + static_cast<size_t>(seq) * mask_words(p.full_vocab()) + (tok >> 5), 1u << (tok & 31));
     p.rng_step[seq] += 1;
   }
 }
@@ -842,6 +847,7 @@ size_t workspace_bytes(int vocab, int rows) {
   if (vocab < 1 || vocab > kMaxVocab || rows <= 0) return 0;
   K p{};
   p.vocab_ = vocab;
+  p.full_vocab_ = vocab;
   return static_cast<size_t>(rows) * p.row_ws();
 }
 #endif
@@ -859,12 +865,16 @@ Status sample(backend::Stream& stream, const SamplerArgs& a) {
   if (!a.ws || a.ws_bytes < need) return invalid_argument("sampler: workspace %zu < %zu bytes", a.ws_bytes, need);
   if (reinterpret_cast<uintptr_t>(a.ws) % kAlign != 0) return invalid_argument("sampler: workspace misaligned");
 #ifdef TS_SAMPLER_FIXED_V
+  if (a.vocab_limit > 0 && a.vocab_limit < a.vocab) {
+    return ts::blocks::sampler::sample(stream, a);
+  }
   if (a.vocab != TS_SAMPLER_FIXED_V || a.logits_ld != TS_SAMPLER_FIXED_LD)
     return invalid_argument("sampler: this build is for another shape");
 #endif
 #ifdef TS_SAMPLER_FIXED_BAN
   if (a.ban_ids[0] != TS_SAMPLER_FIXED_BAN) return invalid_argument("sampler: this build is for another ban id");
 #endif
+  const int v_eff = (a.vocab_limit > 0 && a.vocab_limit < a.vocab) ? a.vocab_limit : a.vocab;
   K p{};
   p.logits = a.logits;
   p.row_seq = a.row_seq;
@@ -884,10 +894,11 @@ Status sample(backend::Stream& stream, const SamplerArgs& a) {
   p.error = a.error;
   p.ws = static_cast<uint8_t*>(a.ws);
   p.max_seqs = a.max_seqs;
-  p.vocab_ = a.vocab;
+  p.vocab_ = v_eff;
+  p.full_vocab_ = a.vocab;
   p.logits_ld_ = a.logits_ld;
   for (int e = 0; e < kMaxBans; ++e)
-    p.ban_ids_[e] = a.ban_ids[e] >= 0 && a.ban_ids[e] < a.vocab ? a.ban_ids[e] : -1;
+    p.ban_ids_[e] = a.ban_ids[e] >= 0 && a.ban_ids[e] < v_eff ? a.ban_ids[e] : -1;
   TS_RETURN_IF_ERROR(TS_LAUNCH(chunk_kernel, dim3(p.chunks(), a.rows), dim3(kChunkThreads), 0, stream, p));
   return TS_LAUNCH(row_kernel, dim3(a.rows), dim3(kRowThreadsS), 0, stream, p);
 }

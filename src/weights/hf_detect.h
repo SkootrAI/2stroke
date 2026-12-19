@@ -149,6 +149,58 @@ struct MiniCpm5MoeConfig {
   bool has_dspark = false;
 };
 
+// NemoChonk MoE (Wide Residual + GDP + NoPE MQA/DSA + Shortcut Latent MXFP4 MoE + MTP + Pixtral Vision).
+struct NemoChonkConfig {
+  bool present = false;
+  std::string hybrid_layer_pattern;
+  int64_t num_residuals = 3;
+  double max_forget = 0.1;
+  bool wide_embedding = false;
+  bool unemb_logits_in_fp32 = true;
+  // MoE
+  int64_t num_experts = 512;
+  int64_t num_experts_per_tok = 10;
+  double routed_scale = 3.16;
+  int64_t expert_hidden_dim = 4096;
+  int64_t expert_latent_dim = 768;
+  bool expert_latent_rms_norm = true;
+  int64_t num_shared_experts = 1;
+  bool shortcut_moe_pos1 = true;
+  double squared_relu_tanh_clamp_scale = 16.0;
+  // GDP
+  int64_t gdp_n_qk_heads = 24;
+  int64_t gdp_n_v_heads = 24;
+  int64_t gdp_qk_head_dim = 128;
+  int64_t gdp_v_head_dim = 64;
+  int64_t gdp_conv_kernel_size = 4;
+  int64_t gdp_num_householder = 3;
+  // DSA
+  int64_t dsa_topk = 2048;
+  int64_t dsa_n_heads = 4;
+  int64_t dsa_head_dim = 128;
+  double dsa_norm_eps = 1e-6;
+  bool dsa_fp8_indexer = true;
+  // MTP
+  bool has_mtp = false;
+  int64_t mtp_n_layers = 1;
+  int64_t mtp_depth = 3;
+  bool mtp_is_moe = true;
+  bool mtp_shortcut_moe = true;
+  // Vision
+  bool has_vision = false;
+  int64_t vision_image_token_id = 10;
+  int64_t vision_image_break_token_id = 12;
+  int64_t vision_image_end_token_id = 13;
+  int64_t vision_hidden_size = 2048;
+  int64_t vision_intermediate_size = 6144;
+  int64_t vision_num_layers = 30;
+  int64_t vision_num_heads = 16;
+  int64_t vision_patch_size = 14;
+  int64_t vision_image_size = 1540;
+  int64_t vision_spatial_merge_size = 2;
+  double vision_rope_theta = 10000.0;
+};
+
 // Number formats that were measured on single devices only.
 struct HfTestedRun {
   uint32_t formats;   // format_bit()s: every matrix and vector is in one of these
@@ -179,13 +231,14 @@ struct DetectOptions {
 };
 
 struct HfModel {
-  std::string family;       // "qwen3", "qwen3_5", "qwen4_moe", "minicpm5_moe", "nanbeige", "gemma4", "sensenova_loop", or "inkling2"
+  std::string family;       // "qwen3", "qwen3_5", "qwen4_moe", "minicpm5_moe", "nemochonk_moe", "nanbeige", "gemma4", "sensenova_loop", or "inkling2"
   Qwen3Config config;
   Qwen35Hybrid hybrid;
   Gemma4Config gemma4;
   LoopMhcConfig loop;
   Qwen4MoeConfig qwen4_moe;
   MiniCpm5MoeConfig minicpm5_moe;
+  NemoChonkConfig nemochonk;
   HfGeneration generation;
   HfQuantConfig quant;
   const HfProfile* profile = nullptr;  // the known model with this config, or nullptr

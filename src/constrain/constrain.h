@@ -31,9 +31,11 @@
 //  - Tool call: <|message_model|> [thinking segment <|message_model|>] NAME <|content_invoke_tool_json|>
 //    {"name":"NAME","args":ARGS} <|end_message|> EOS, where ARGS matches NAME's parameters schema;
 //    with several tools allowed (tool_choice "required") the header name picks the schema.
-//  - kInlineThink (Qwen3), with the reply's start (Options::start): [<think> text </think>] then up to two LF, then JSON
-//    and an end id; or, for a tool call, <tool_call> LF {"name": "NAME", "arguments": ARGS} LF </tool_call> and an end
-//    id, the JSON spaced as the model writes it. Parallel calls are separated by one LF.
+//  - kInlineThink (Qwen3/Qwen4), with the reply's start (Options::start): [<think> text </think>] then up to two LF,
+//    then JSON and an end id; or, for a tool call, <tool_call> LF {"name": "NAME", "arguments": ARGS} LF </tool_call>
+//    and an end id, the JSON spaced as the model writes it. Parallel calls are separated by one LF.
+//    When tool_args >= 0 (Tekken v15 / NemoChonk, with tool_close < 0), a tool call is
+//    [TOOL_CALLS] NAME [ARGS] ARGS, ended by an end id or (when parallel_tool_calls is true) another [TOOL_CALLS].
 //  - Raw framing (tests, completions): JSON, then one of Options::end_ids.
 // The language is a subset of what the schema accepts: whitespace runs are bounded (none in
 // tool arguments), number lengths are capped, no escapes in object keys or pattern strings,
@@ -83,6 +85,7 @@ struct InlineThinkIds {
   TokenId think_close = -1;
   TokenId tool_open = -1;
   TokenId tool_close = -1;
+  TokenId tool_args = -1;  // Tekken v15: [TOOL_CALLS]name[ARGS]json (with tool_close == -1)
 };
 
 namespace detail {
@@ -241,6 +244,7 @@ class Matcher {
   void walk(int32_t top, uint32_t* out);
   bool thinking_allowed() const;
   bool inline_framing() const { return c_->options().framing == Options::Framing::kInlineThink; }
+  bool split_inline_tool() const { return inline_framing() && c_->options().inline_ids.tool_args >= 0; }
   bool is_lf(TokenId id, size_t max_len) const;  // an id that is one or two LF, at most max_len
   // kInlineThink: line feeds may still come before the body (after </think>).
   bool lf_allowed() const { return inline_framing() && after_think_ && lf_ < 2; }

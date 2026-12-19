@@ -24,12 +24,13 @@ inline RowErrors token_rows(const StepView& step, const SeqView& seqs) {
 
 // The decode kernel takes up to this many token rows and reads the weights once for all of them.
 constexpr int kDecodeMaxTokens = 16;
-// It is the automatic choice up to this many on gfx1201; above it the GEMM's 16-row tile is as fast or faster.
-// On gfx1151, the BF16 decode kernel uses an 8-way K-split for LPDDR5X read order and beats the 16-row WMMA tile
-// through 8 rows (avoiding the 50% wasted tile and slowdown at batch 8).
+// It is the automatic choice up to this many on default targets; above it the GEMM's 16-row tile is as fast or faster.
+// On gfx1151, gfx1201, and sm_12x, the decode kernel beats the padded 16-row tile through 8 rows.
 constexpr int kDecodeAutoTokens = 4;
 inline int decode_auto_tokens(const char* arch) {
-  if (arch && (std::strcmp(arch, "gfx1151") == 0 || std::strncmp(arch, "sm_12", 5) == 0)) return 8;
+  if (arch && (std::strcmp(arch, "gfx1151") == 0 || std::strcmp(arch, "gfx1201") == 0 ||
+               std::strncmp(arch, "sm_12", 5) == 0))
+    return 8;
   return kDecodeAutoTokens;
 }
 

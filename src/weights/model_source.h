@@ -18,7 +18,7 @@ struct HfLimits {
   size_t max_config_bytes = 1u << 20;       // each of the config files
   size_t max_index_bytes = 16u << 20;       // model.safetensors.index.json
   size_t max_header_bytes = 16u << 20;      // sum over all shards
-  size_t max_tensors = 65536;               // sum over all shards
+  size_t max_tensors = 131072;              // sum over all shards
   size_t max_shards = 1024;
   size_t max_dir_entries = 4096;
   size_t max_tensor_name = 256;

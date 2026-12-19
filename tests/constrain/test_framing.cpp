@@ -7,6 +7,12 @@
 #include "core/test.h"
 #include "engine/reply_format.h"
 #include "server/json.h"
+#ifdef TWOSTROKE_CONSTRAIN_REAL_VOCAB
+#include "text/nemochonk_chat.h"
+#include "text/pretokenizer.h"
+#include "text/template_json.h"
+#include "text/tokenizer.h"
+#endif
 
 using namespace ts;
 using namespace ts::constrain;
@@ -28,7 +34,7 @@ TEST(framing_from_the_inkling_format_is_the_default) {
 
 namespace {
 // 0..255 single bytes; then joined tokens; then the control ids.
-enum : TokenId { kLf2 = 256, kBraceLf, kQuoteColon, kSpaceBrace, kOpen, kClose, kTool, kToolEnd, kEnd, kEnd2, kCount };
+enum : TokenId { kLf2 = 256, kBraceLf, kQuoteColon, kSpaceBrace, kOpen, kClose, kTool, kToolEnd, kToolArgs, kEnd, kEnd2, kCount };
 
 std::shared_ptr<const Vocabulary> vocab() {
   std::vector<std::string> b(kCount);
@@ -53,6 +59,20 @@ Options inline_options() {
   f.think_close = kClose;
   f.tool_open = kTool;
   f.tool_close = kToolEnd;
+  Options o;
+  set_framing(f, &o);
+  return o;
+}
+
+Options tekken_options() {
+  engine::ReplyFormat f;
+  f.kind = engine::ReplyFormat::Kind::kInlineThink;
+  f.end_of_turn = {kEnd};
+  f.think_open = kOpen;
+  f.think_close = kClose;
+  f.tool_open = kTool;
+  f.tool_args = kToolArgs;
+  f.tool_close = -1;
   Options o;
   set_framing(f, &o);
   return o;
@@ -216,3 +236,289 @@ TEST(framing_inline_random_walks_parse) {
     CHECK(r.m.done());
   }
 }
+
+TEST(framing_from_nemochonk_format) {
+  Options o;
+  set_framing(engine::nemochonk_reply_format(), &o);
+  CHECK(o.framing == Options::Framing::kInlineThink);
+  CHECK_EQ(o.inline_ids.think_open, 34);
+  CHECK_EQ(o.inline_ids.think_close, 35);
+  CHECK_EQ(o.inline_ids.tool_open, 9);
+  CHECK_EQ(o.inline_ids.tool_args, 32);
+  CHECK_EQ(o.inline_ids.tool_close, -1);
+  CHECK(o.end_ids == (std::vector<TokenId>{2}));
+}
+
+TEST(framing_tekken_v15_tool_calls) {
+  // tool_choice="required" with prefix tool names ("f" and "fo").
+  Options o = tekken_options();
+  auto req = Constraint::tool_call(kTools, "", o);
+  REQUIRE_OK(req);
+  {
+    Run r(*req);
+    CHECK(r.allow() == (std::vector<TokenId>{kOpen, kTool}));
+    // Thinking block followed immediately by [TOOL_CALLS] (no LF required).
+    CHECK(r.ids({kOpen, 'o', 'k', kClose, kTool}));
+    CHECK(r.allow() == (std::vector<TokenId>{'f'}));
+    CHECK(r.text("f"));
+    // Both 'o' (continuing to "fo") and [ARGS] (selecting "f") are allowed.
+    CHECK(r.allow() == (std::vector<TokenId>{'o', kToolArgs}));
+    CHECK(r.ids({kToolArgs}));
+    // Tight JSON object: no leading space before '{'.
+    CHECK(r.allow() == (std::vector<TokenId>{'{'}));
+    CHECK(r.text("{\"a\": 42, \"b\": \"hi\""));
+    CHECK(r.can('}') && !r.can(kEnd) && !r.can(kTool));
+    CHECK(r.text("}"));
+    // No closing tag: ends directly on </s>; parallel calls are off so [TOOL_CALLS] is not allowed.
+    CHECK(r.allow() == (std::vector<TokenId>{kEnd}));
+    CHECK(r.ids({kEnd}));
+    CHECK(r.m.done());
+  }
+
+  // Selecting the longer prefix tool ("fo", empty parameters -> "{}").
+  {
+    Run r(*req);
+    CHECK(r.ids({kTool}));
+    CHECK(r.text("fo"));
+    CHECK(r.allow() == (std::vector<TokenId>{kToolArgs}));
+    CHECK(r.ids({kToolArgs}));
+    CHECK(r.text("{}"));
+    CHECK(r.allow() == (std::vector<TokenId>{kEnd}));
+    CHECK(r.ids({kEnd}));
+    CHECK(r.m.done());
+  }
+
+  // Forced function name with ReplyStart::kAnswer (reasoning off: prompt ended with [THINK][/THINK]).
+  {
+    Options fo = tekken_options();
+    fo.start = engine::ReplyStart::kAnswer;
+    auto forced = Constraint::tool_call(kTools, "fo", fo);
+    REQUIRE_OK(forced);
+    Run r(*forced);
+    CHECK(r.allow() == (std::vector<TokenId>{kTool}));
+    CHECK(r.ids({kTool}));
+    CHECK(r.text("f"));
+    CHECK(r.allow() == (std::vector<TokenId>{'o'}));
+    CHECK(r.text("o"));
+    CHECK(r.allow() == (std::vector<TokenId>{kToolArgs}));
+    CHECK(r.ids({kToolArgs}));
+    CHECK(r.text("{}"));
+    CHECK(r.ids({kEnd}));
+    CHECK(r.m.done());
+  }
+
+  // Parallel tool calls: [TOOL_CALLS]name1[ARGS]json1[TOOL_CALLS]name2[ARGS]json2</s>.
+  {
+    Options po = tekken_options();
+    po.parallel_tool_calls = true;
+    auto par = Constraint::tool_call(kTools, "", po);
+    REQUIRE_OK(par);
+    Run r(*par);
+    CHECK(r.ids({kTool}));
+    CHECK(r.text("f"));
+    CHECK(r.ids({kToolArgs}));
+    CHECK(r.text("{\"a\":1}"));
+    CHECK(r.allow() == (std::vector<TokenId>{kTool, kEnd}));
+    CHECK(r.ids({kTool}));
+    CHECK(r.text("fo"));
+    CHECK(r.ids({kToolArgs}));
+    CHECK(r.text("{}"));
+    CHECK(r.allow() == (std::vector<TokenId>{kTool, kEnd}));
+    CHECK(r.ids({kEnd}));
+    CHECK(r.m.done());
+  }
+
+  // Multiline JSON string argument (escaped newline and quotes, HTML & ampersand).
+  {
+    const std::vector<ToolSpec> write_tools = {
+        {"write_file",
+         R"({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]})"}};
+    Options wo = tekken_options();
+    wo.start = engine::ReplyStart::kAnswer;
+    auto c = Constraint::tool_call(write_tools, "", wo);
+    REQUIRE_OK(c);
+    Run r(*c);
+    CHECK(r.ids({kTool}));
+    CHECK(r.text("write_file"));
+    CHECK(r.ids({kToolArgs}));
+    const std::string args =
+        R"({"path": "index.html", "content": "<div class=\"hero\">\n  <h1>Hello & Welcome</h1>\n</div>"})";
+    CHECK(r.text(args));
+    CHECK(r.ids({kEnd}));
+    CHECK(r.m.done());
+    auto parsed = ts::json::parse(args);
+    REQUIRE_OK(parsed);
+    CHECK_EQ(parsed->find("path")->as_string(), "index.html");
+    CHECK_EQ(parsed->find("content")->as_string(), "<div class=\"hero\">\n  <h1>Hello & Welcome</h1>\n</div>");
+  }
+
+  // Missing tool ids are still rejected.
+  {
+    Options bad = tekken_options();
+    bad.inline_ids.tool_open = -1;
+    CHECK(!Constraint::tool_call(kTools, "", bad).is_ok());
+    bad = tekken_options();
+    bad.inline_ids.tool_args = -1;
+    CHECK(!Constraint::tool_call(kTools, "", bad).is_ok());
+  }
+}
+
+TEST(framing_tekken_v15_random_walks_parse) {
+  std::mt19937 rng(7);
+  Options o = tekken_options();
+  o.parallel_tool_calls = true;
+  const auto calls = Constraint::tool_call(kTools, "", o).value();
+  for (int iter = 0; iter < 300; ++iter) {
+    Run r(calls);
+    std::string cur_name, cur_args;
+    bool in_name = false, in_args = false;
+    int completed = 0;
+    for (int steps = 0; !r.m.done() && steps < 4000; ++steps) {
+      const auto a = r.allow();
+      REQUIRE(!a.empty());
+      TokenId id = a[rng() % a.size()];
+      if (steps > 60) {
+        std::vector<TokenId> best;
+        for (TokenId x : a)
+          if (x == kEnd || x == kClose || x == kToolArgs || x == '}' || x == '"') best.push_back(x);
+        if (!best.empty()) id = best.back() >= kClose ? best.back() : best[rng() % best.size()];
+      }
+      CHECK(r.ids({id}));
+      if (id == kTool) {
+        if (in_args) {
+          const auto v = ts::json::parse(cur_args);
+          CHECK(v.is_ok());
+          if (v.is_ok()) CHECK(v->is_object());
+          CHECK(cur_name == "f" || cur_name == "fo");
+          ++completed;
+        }
+        cur_name.clear();
+        cur_args.clear();
+        in_name = true;
+        in_args = false;
+      } else if (id == kToolArgs) {
+        CHECK(in_name);
+        in_name = false;
+        in_args = true;
+      } else if (id == kEnd) {
+        CHECK(in_args);
+        const auto v = ts::json::parse(cur_args);
+        CHECK(v.is_ok());
+        if (v.is_ok()) CHECK(v->is_object());
+        CHECK(cur_name == "f" || cur_name == "fo");
+        ++completed;
+      } else if (id < kOpen) {
+        const std::string s = id < 256 ? std::string(1, static_cast<char>(id))
+                                       : std::string(id == kLf2 ? "\n\n"
+                                                                : id == kBraceLf ? "}\n"
+                                                                                 : id == kQuoteColon ? "\":" : " {");
+        if (in_name) cur_name += s;
+        else if (in_args) cur_args += s;
+      }
+    }
+    CHECK(r.m.done());
+    CHECK(completed >= 1);
+  }
+}
+
+#ifdef TWOSTROKE_CONSTRAIN_REAL_VOCAB
+namespace {
+std::string b64_encode(std::string_view in) {
+  static constexpr char kTab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  for (size_t i = 0; i < in.size(); i += 3) {
+    const uint32_t b0 = static_cast<uint8_t>(in[i]);
+    const uint32_t b1 = (i + 1 < in.size()) ? static_cast<uint8_t>(in[i + 1]) : 0;
+    const uint32_t b2 = (i + 2 < in.size()) ? static_cast<uint8_t>(in[i + 2]) : 0;
+    const uint32_t v = (b0 << 16) | (b1 << 8) | b2;
+    out.push_back(kTab[(v >> 18) & 63]);
+    out.push_back(kTab[(v >> 12) & 63]);
+    out.push_back((i + 1 < in.size()) ? kTab[(v >> 6) & 63] : '=');
+    out.push_back((i + 2 < in.size()) ? kTab[v & 63] : '=');
+  }
+  return out;
+}
+
+std::unique_ptr<ts::text::Tokenizer> make_nemochonk_test_tokenizer() {
+  std::string j = "{\"config\":{\"pattern\":";
+  ts::text::tjson::write_string(ts::text::kTekkenSplitPattern, &j);
+  j += ",\"default_num_special_tokens\":100},\"special_tokens\":[";
+  struct Sp {
+    int rank;
+    const char* str;
+    bool is_control;
+  };
+  const Sp specials[] = {
+      {0, "<unk>", true},         {1, "<s>", true},           {2, "</s>", true},
+      {3, "[INST]", true},        {4, "[/INST]", true},       {5, "[AVAILABLE_TOOLS]", true},
+      {6, "[/AVAILABLE_TOOLS]", true}, {7, "[TOOL_RESULTS]", true}, {8, "[/TOOL_RESULTS]", true},
+      {9, "[TOOL_CALLS]", true},  {17, "[SYSTEM_PROMPT]", true}, {18, "[/SYSTEM_PROMPT]", true},
+      {32, "[ARGS]", true},       {34, "[THINK]", false},     {35, "[/THINK]", false},
+      {36, "[MODEL_SETTINGS]", true}, {37, "[/MODEL_SETTINGS]", true},
+  };
+  for (size_t i = 0; i < sizeof(specials) / sizeof(specials[0]); ++i) {
+    if (i) j += ",";
+    j += "{\"rank\":" + std::to_string(specials[i].rank) + ",\"token_str\":";
+    ts::text::tjson::write_string(specials[i].str, &j);
+    j += ",\"is_control\":";
+    j += specials[i].is_control ? "true}" : "false}";
+  }
+  j += "],\"vocab\":[";
+  for (int b = 0; b < 256; ++b) {
+    if (b) j += ",";
+    const char c = static_cast<char>(b);
+    j += "{\"rank\":" + std::to_string(b) + ",\"token_bytes\":\"" + b64_encode(std::string_view(&c, 1)) + "\"}";
+  }
+  j += "]}";
+  return ts::text::Tokenizer::load_json(j).value();
+}
+}  // namespace
+
+TEST(framing_nemochonk_parser_roundtrip) {
+  auto tok = make_nemochonk_test_tokenizer();
+  auto v = Vocabulary::from_tokenizer(*tok).value();
+  const std::vector<ToolSpec> tools = {
+      {"write_file",
+       R"({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]})"},
+      {"get_time", R"({"type":"object","properties":{"tz":{"type":"string"}},"required":["tz"]})"}};
+
+  Options o;
+  set_framing(engine::nemochonk_reply_format(), &o);
+  o.start = engine::ReplyStart::kAnswer;
+  o.parallel_tool_calls = true;
+  auto c = Constraint::tool_call(tools, "", o);
+  REQUIRE_OK(c);
+
+  Matcher m(*c, v);
+  const std::string reply =
+      "[TOOL_CALLS]write_file[ARGS]"
+      R"({"path": "index.html", "content": "<div class=\"hero\">\n  <h1>Hello & Welcome</h1>\n</div>"})"
+      "[TOOL_CALLS]get_time[ARGS]"
+      R"({"tz":"UTC"})"
+      "</s>";
+  const std::vector<TokenId> ids = tok->encode(reply);
+  ts::text::ParseOptions po;
+  po.start = engine::ReplyStart::kAnswer;
+  ts::text::NemoChonkReplyParser parser(*tok, po);
+  for (TokenId id : ids) {
+    CHECK(m.allowed(id));
+    REQUIRE_OK(m.advance(id));
+    parser.feed(id);
+  }
+  CHECK(m.done());
+  parser.finish();
+  const auto& res = parser.result();
+  CHECK(!res.malformed);
+  CHECK(res.warnings.empty());
+  REQUIRE(res.tool_calls.size() == size_t{2});
+  CHECK_EQ(res.tool_calls[0].name, "write_file");
+  auto a0 = ts::json::parse(res.tool_calls[0].arguments_json);
+  REQUIRE_OK(a0);
+  CHECK_EQ(a0->find("path")->as_string(), "index.html");
+  CHECK_EQ(a0->find("content")->as_string(), "<div class=\"hero\">\n  <h1>Hello & Welcome</h1>\n</div>");
+  CHECK_EQ(res.tool_calls[1].name, "get_time");
+  auto a1 = ts::json::parse(res.tool_calls[1].arguments_json);
+  REQUIRE_OK(a1);
+  CHECK_EQ(a1->find("tz")->as_string(), "UTC");
+}
+#endif

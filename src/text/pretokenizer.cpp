@@ -62,6 +62,16 @@ const char kMiniCpm5SplitPattern[] =
     "|\\s+(?!\\S)"
     "|\\s+";
 
+const char kTekkenSplitPattern[] =
+    "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+"
+    "|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*"
+    "|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))"
+    "|\\p{N}{1,2}"
+    "| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*"
+    "|\\s*[\\r\\n]+"
+    "|\\s+(?!\\S)"
+    "|\\s+";
+
 #define TS_LETTER "[\\p{L}&&" TS_AGE "]"
 #define TS_LETTER_M "[[\\p{L}\\p{M}]&&" TS_AGE "]"
 #define TS_LMN "[[\\p{L}\\p{M}\\p{N}]&&" TS_AGE "]"
@@ -97,6 +107,16 @@ const char kIcuMiniCpm5SplitPattern[] =
     "|" TS_WS "+(?!" TS_NOT_WS ")"
     "|" TS_WS "+";
 
+const char kIcuTekkenSplitPattern[] =
+    "[^\\r\\n" TS_LN "]?" TS_UPPERISH "*" TS_LOWERISH "+"
+    "|[^\\r\\n" TS_LN "]?" TS_UPPERISH "+" TS_LOWERISH "*"
+    "|" TS_NUM "{1,3}(?=(?:" TS_NUM "{3})*(?!" TS_NUM "))"
+    "|" TS_NUM "{1,2}"
+    "| ?[^" TS_WS TS_LN "]+[\\r\\n/]*"
+    "|" TS_WS "*[\\r\\n]+"
+    "|" TS_WS "+(?!" TS_NOT_WS ")"
+    "|" TS_WS "+";
+
 #undef TS_LMN
 #undef TS_LETTER_M
 #undef TS_LETTER
@@ -117,6 +137,7 @@ Result<std::unique_ptr<Pretokenizer>> Pretokenizer::create(SplitKind kind) {
   const char* pat = kind == SplitKind::kQwen3      ? kIcuQwen3SplitPattern
                     : kind == SplitKind::kQwen35   ? kIcuQwen35SplitPattern
                     : kind == SplitKind::kMiniCpm5 ? kIcuMiniCpm5SplitPattern
+                    : kind == SplitKind::kTekken   ? kIcuTekkenSplitPattern
                                                    : kIcuSplitPattern;
   p->prototype_ = uregex_openC(pat, 0, &perr, &status);
   if (U_FAILURE(status))

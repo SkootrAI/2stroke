@@ -1,8 +1,14 @@
 #include "weights/loader.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <memory>
+
+#if defined(__APPLE__) || defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include "core/thread_pool.h"
 #include "core/timer.h"
@@ -12,6 +18,29 @@ namespace ts {
 namespace weights {
 
 namespace {
+
+void release_mmap_pages(const void* ptr, size_t nbytes) {
+#if defined(__APPLE__) || defined(__linux__)
+  constexpr size_t kMinBytes = size_t{1} << 20;  // 1 MiB
+  if (!ptr || nbytes < kMinBytes) return;
+  static const size_t page_size = []() {
+    const long ps = ::sysconf(_SC_PAGESIZE);
+    return ps > 0 ? static_cast<size_t>(ps) : size_t{4096};
+  }();
+  const uintptr_t raw_start = reinterpret_cast<uintptr_t>(ptr);
+  const uintptr_t raw_end = raw_start + nbytes;
+  if (raw_end < raw_start) return;
+  const uintptr_t aligned_start = (raw_start + page_size - 1) & ~(page_size - 1);
+  const uintptr_t aligned_end = raw_end & ~(page_size - 1);
+  if (aligned_end > aligned_start) {
+    (void)::madvise(reinterpret_cast<void*>(aligned_start), static_cast<size_t>(aligned_end - aligned_start),
+                    MADV_DONTNEED);
+  }
+#else
+  (void)ptr;
+  (void)nbytes;
+#endif
+}
 
 // Copies [0, bytes) of the data section into dst through two alternating pinned staging buffers.
 // Waits for every queued copy before returning, also on error, so no copy outlives its staging
@@ -47,6 +76,7 @@ Status copy_pieces(backend::Device& device, const WeightFile& file, uint64_t byt
       if (b >= n) return;
       std::memcpy(stage + b, src + off + b, std::min(step, n - b));
     });
+    release_mmap_pages(src + off, n);
     status = device.copy_to_device_async(dst, off, stage, n, *stream);
     if (status.is_ok()) status = done[slot]->record(*stream);
     pending[slot] = true;

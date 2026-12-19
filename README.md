@@ -23,17 +23,26 @@ Then run `2stroke` for the interactive menu, or pull and serve a model directly:
 
 ## Supported hardware and models
 
-| | |
+| Category | Details |
 |---|---|
 | Backends & GPUs | **AMD ROCm** (HIP-capable Radeon GPUs; tested on Radeon AI PRO R9700 `gfx1201` and Strix Halo `gfx1151`), **Apple Silicon** (Metal; tested on M1 Ultra), **NVIDIA CUDA** (Blackwell `sm_120`/`sm_121` and CUDA 12/13+ GPUs; tested on DGX Spark GB10, RTX PRO 5000, and RTX PRO 6000) |
 | Software | Linux (ROCm HIP or CUDA 12/13+) or macOS (Apple Silicon / Xcode CLT); CMake, Ninja, ICU, libpng, libjpeg |
-| Skootr Premixes (`.2sw`) | [Qwen4-35B-A3B-premix](https://huggingface.co/SkootrAI/Qwen4-35B-A3B-premix), [Inkling-2-Mini-premix](https://huggingface.co/SkootrAI/Inkling-2-Mini-premix), [SenseNova-Loop-9B-premix](https://huggingface.co/SkootrAI/SenseNova-Loop-9B-premix), [MiniCPM5-15B-A2.5B-premix](https://huggingface.co/SkootrAI/MiniCPM5-15B-A2.5B-premix), [Nanbeige4.3-3B-premix](https://huggingface.co/SkootrAI/Nanbeige4.3-3B-premix) |
+| Skootr Premixes (`.2sw`) | [NemoChonk-Nano-95B-A7B-Preview-premix](https://huggingface.co/SkootrAI/NemoChonk-Nano-95B-A7B-Preview-premix), [Qwen4-35B-A3B-premix](https://huggingface.co/SkootrAI/Qwen4-35B-A3B-premix), [Inkling-2-Mini-premix](https://huggingface.co/SkootrAI/Inkling-2-Mini-premix), [SenseNova-Loop-9B-premix](https://huggingface.co/SkootrAI/SenseNova-Loop-9B-premix), [MiniCPM5-15B-A2.5B-premix](https://huggingface.co/SkootrAI/MiniCPM5-15B-A2.5B-premix), [Nanbeige4.3-3B-premix](https://huggingface.co/SkootrAI/Nanbeige4.3-3B-premix) |
 | Other supported models | Qwen3.8-27B, Qwen3 (8B, 0.6B), Gemma 4. See [docs/MODELS.md](docs/MODELS.md) |
 | KV cache codecs | `turbo4` (4-bit TurboQuant), `fp16`, `int4`, `nvfp4`, `fp16+int8`, `int8-pair`, `fp16+int4s`, `fp16+nvfp4s` |
 
 ## Performance
 
 Measured through `2stroke serve` (`/v1/chat/completions`, `temperature = 0`, `turbo4` 4-bit KV cache). Hardware rows are ordered alphabetically (AMD, Apple, NVIDIA). Full tables (including MiniCPM5-15B-A2.5B, Nanbeige4.3-3B, Qwen3-8B, and Qwen3-0.6B) live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+### [NemoChonk-Nano-95B-A7B-Preview-premix](https://huggingface.co/SkootrAI/NemoChonk-Nano-95B-A7B-Preview-premix) (Skootr Premix)
+
+| Hardware | `pp512` Prefill | `pp2048` Prefill | Plain Decode (MTP off) | Speculative Decode (`--spec`) |
+|---|---:|---:|---:|---:|
+| **AMD Strix Halo iGPU** (`gfx1151`, unified) | `1,164 tok/s` | `1,571 tok/s` | `44.9 tok/s` | `47.7-66.5 tok/s` |
+| **Apple M1 Ultra** (Metal, 64 GB unified) | `585 tok/s` | `661 tok/s` | `61.2 tok/s` | `55.3-77.0 tok/s` |
+| **NVIDIA DGX Spark** (`GB10`, `sm_121`, 128 GB unified) | `2,370 tok/s` | `3,820 tok/s` | `50.2 tok/s` | `57.5-79.5 tok/s` |
+| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 96 GB) | `11,853 tok/s` | `16,537 tok/s` | `198.9 tok/s` | `230.6-329.5 tok/s` |
 
 ### [Qwen4-35B-A3B-premix](https://huggingface.co/SkootrAI/Qwen4-35B-A3B-premix) (Skootr Premix)
 

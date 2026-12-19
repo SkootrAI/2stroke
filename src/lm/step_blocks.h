@@ -109,6 +109,8 @@ class ForwardModel {
   virtual Status head(backend::Stream&, const ForwardArgs&) { return unimplemented("this model has no separate head"); }
   // Native Multi-Token Prediction (MTP) drafter hooks.
   virtual bool has_mtp() const { return false; }
+  // Effective vocabulary size for MTP draft sampling (0 = full sample_rows).
+  virtual int draft_vocab() const { return 0; }
   // Block speculative drafter hooks (e.g. MiniCPM5 DSpark).
   virtual bool has_block_draft() const { return false; }
   virtual int max_draft() const { return has_mtp() ? 5 : 0; }
@@ -189,6 +191,7 @@ struct SampleArgs {
   float* out_logprob = nullptr;    // [rows]
   int32_t* top_ids = nullptr;      // [rows][kMaxTopLogprobs], best first, -1 past the vocabulary
   float* top_logprobs = nullptr;   // [rows][kMaxTopLogprobs]
+  int vocab_limit = 0;             // 0 = full vocab; > 0 caps logit scan to [0, vocab_limit)
 };
 
 class Sampler {

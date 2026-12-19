@@ -11,7 +11,7 @@ namespace blocks {
 Status AttnBlock::allocate(backend::Device& device, const AttnShape& shape, const AttnOptions& options, double rope_base,
                            const KvLayout& kv, int max_rows, int max_context) {
   TS_RETURN_IF_ERROR(attn_check_shape(shape, options));
-  if (!(rope_base > 1) || !std::isfinite(rope_base) || max_rows < 1 || max_context < 1)
+  if ((rope_base != 0.0 && !(rope_base > 1)) || !std::isfinite(rope_base) || max_rows < 1 || max_context < 1)
     return invalid_argument("attention: rope base %g, %d rows, context %d", rope_base, max_rows, max_context);
   if (kv.heads != shape.kv_heads || kv.head_dim != shape.head_dim || kv.block_tokens != kKvBlockTokens)
     return invalid_argument("attention: KV layout of %d x %d, %d tokens a block, shape of %d x %d", kv.heads, kv.head_dim,
@@ -20,7 +20,8 @@ Status AttnBlock::allocate(backend::Device& device, const AttnShape& shape, cons
   if (block == 0 || kv.block_bytes < block)
     return unimplemented("attention: KV format '%s' with blocks of %zu bytes is not built", kv.format.c_str(), kv.block_bytes);
   const int rot_dim = options.rot_dim ? options.rot_dim : shape.head_dim;
-  const std::vector<uint64_t> turns = rope_turns(rope_base, rot_dim);
+  const std::vector<uint64_t> turns =
+      rope_base == 0.0 ? std::vector<uint64_t>(static_cast<size_t>(rot_dim / 2), 0ULL) : rope_turns(rope_base, rot_dim);
   TS_ASSIGN_OR_RETURN(rope_, device.alloc(turns.size() * 8));
   TS_RETURN_IF_ERROR(device.copy_to_device(rope_, 0, turns.data(), turns.size() * 8));  // 1 KiB or less
   const size_t ws = attn_workspace_bytes(shape, options, max_rows, max_context);

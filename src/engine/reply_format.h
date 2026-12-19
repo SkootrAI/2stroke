@@ -54,15 +54,17 @@ struct ReplyFormat {
   std::vector<TokenId> content_types;    // every id that opens a body, think_open included
 
   // kInlineThink.
-  TokenId tool_open = -1;                // <tool_call>
-  TokenId tool_close = -1;               // </tool_call>
+  TokenId tool_open = -1;                // <tool_call> or [TOOL_CALLS]
+  TokenId tool_args = -1;                // [ARGS] (Tekken v15: tool_open name tool_args json, no tool_close)
+  TokenId tool_close = -1;               // </tool_call> (-1 when tool calls end at end_of_turn or next tool_open)
 
   bool is_control(TokenId id) const { return id >= first_control && id < control_end; }
   bool is_content_type(TokenId id) const { return has(content_types, id); }
   bool is_end_of_turn(TokenId id) const { return has(end_of_turn, id); }
   // The largest id the format names (the vocabulary must be larger).
   TokenId max_id() const {
-    TokenId m = std::max({think_open, think_close, message_model, content_text, invoke_tool_json, tool_open, tool_close});
+    TokenId m = std::max(
+        {think_open, think_close, message_model, content_text, invoke_tool_json, tool_open, tool_args, tool_close});
     for (const std::vector<TokenId>* v : {&end_of_turn, &forced_close, &content_types})
       for (TokenId id : *v) m = std::max(m, id);
     return m;
@@ -133,6 +135,22 @@ inline ReplyFormat gemma4_reply_format() {
   f.framing_tokens = 3;
   f.tool_open = 48;
   f.tool_close = 49;
+  return f;
+}
+
+// NemoChonk (Tekken v15): [THINK]...[/THINK] followed by text or [TOOL_CALLS]name[ARGS]json, ending on </s> (2).
+inline ReplyFormat nemochonk_reply_format() {
+  ReplyFormat f;
+  f.kind = ReplyFormat::Kind::kInlineThink;
+  f.end_of_turn = {2};
+  f.stop_on_all_ends = true;
+  f.think_open = 34;
+  f.think_close = 35;
+  f.forced_close = {35};
+  f.framing_tokens = 2;
+  f.tool_open = 9;
+  f.tool_args = 32;
+  f.tool_close = -1;
   return f;
 }
 

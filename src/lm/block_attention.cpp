@@ -26,7 +26,9 @@ Status BlockAttention::allocate(backend::Device& device, backend::Stream&, const
   layer_kv.head_dim = s.head_dim;
   TS_RETURN_IF_ERROR(block_.allocate(device, shape, o, s.rope_theta, layer_kv, limits.max_rows, limits.max_context));
   const int rot_dim = s.rope_dims ? s.rope_dims : s.head_dim;
-  std::vector<uint64_t> turns = blocks::rope_turns(s.rope_theta, s.rope_proportional ? s.head_dim : rot_dim);
+  std::vector<uint64_t> turns = s.rope_theta == 0.0
+                                    ? std::vector<uint64_t>(static_cast<size_t>(rot_dim / 2), 0ULL)
+                                    : blocks::rope_turns(s.rope_theta, s.rope_proportional ? s.head_dim : rot_dim);
   if (static_cast<int>(turns.size()) > rot_dim / 2) turns.resize(static_cast<size_t>(rot_dim / 2));
   TS_ASSIGN_OR_RETURN(rope_, device.alloc(turns.size() * 8));
   TS_RETURN_IF_ERROR(device.copy_to_device(rope_, 0, turns.data(), turns.size() * 8));

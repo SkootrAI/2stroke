@@ -1,8 +1,14 @@
 #include "lm/upload.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <vector>
+
+#if defined(__APPLE__) || defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace ts {
 namespace lm {
@@ -14,6 +20,29 @@ struct Slot {
   std::unique_ptr<backend::Event> done;
   bool used = false;
 };
+
+void release_mmap_pages(const void* ptr, size_t nbytes) {
+#if defined(__APPLE__) || defined(__linux__)
+  constexpr size_t kMinBytes = size_t{1} << 20;  // 1 MiB
+  if (!ptr || nbytes < kMinBytes) return;
+  static const size_t page_size = []() {
+    const long ps = ::sysconf(_SC_PAGESIZE);
+    return ps > 0 ? static_cast<size_t>(ps) : size_t{4096};
+  }();
+  const uintptr_t raw_start = reinterpret_cast<uintptr_t>(ptr);
+  const uintptr_t raw_end = raw_start + nbytes;
+  if (raw_end < raw_start) return;
+  const uintptr_t aligned_start = (raw_start + page_size - 1) & ~(page_size - 1);
+  const uintptr_t aligned_end = raw_end & ~(page_size - 1);
+  if (aligned_end > aligned_start) {
+    (void)::madvise(reinterpret_cast<void*>(aligned_start), static_cast<size_t>(aligned_end - aligned_start),
+                    MADV_DONTNEED);
+  }
+#else
+  (void)ptr;
+  (void)nbytes;
+#endif
+}
 
 Status copy_all(const weights::TensorPlan& plan, backend::Device& dev, backend::Stream& s, backend::Buffer* image,
                 std::vector<Slot>& pool, const UploadOptions& o, UploadStats* st) {
@@ -46,11 +75,17 @@ Status copy_all(const weights::TensorPlan& plan, backend::Device& dev, backend::
         }
       }
       const size_t n = static_cast<size_t>(k * i.row_bytes);
+      if (i.src && i.src->data) {
+        release_mmap_pages(i.src->data + r * i.row_bytes, n);
+      }
       TS_RETURN_IF_ERROR(dev.copy_to_device_async(*image, static_cast<size_t>(i.offset + r * i.row_bytes), slot.buf.data(), n, s));
       TS_RETURN_IF_ERROR(slot.done->record(s));
       slot.used = true;
       st->bytes += n;
       st->copies += 1;
+    }
+    if (i.src && i.src->data) {
+      release_mmap_pages(i.src->data, static_cast<size_t>(i.src->nbytes));
     }
   }
   return Status::ok();

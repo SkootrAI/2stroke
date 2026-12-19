@@ -23,6 +23,7 @@ struct PackOptions {
   std::string revision;  // "" = the download cache's revision if the folder is in one
   std::map<std::string, std::string> weight_sha256;  // what these weight files must hash to (DownloadRecord)
   std::string license;   // text, "" = the folder's LICENSE file if it has one
+  std::string quantization;  // "", "none" = lossless; "opt1" = NemoChonk Option 1 quantization
   size_t piece_bytes = 64u << 20;
   int threads = 0;
   // Called at each step, for tests: an error stops there as a failure of that step would.

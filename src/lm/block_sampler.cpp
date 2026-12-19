@@ -95,6 +95,7 @@ Status BlockSampler::sample(backend::Stream& stream, const SampleArgs& a) {
   if (a.seqs.max_seqs != limits_.max_seqs) return invalid_argument("sampler: %d slots, allocated for %d", a.seqs.max_seqs, limits_.max_seqs);
   bs::SamplerArgs k;
   k.vocab = vocab_;
+  k.vocab_limit = a.vocab_limit;
   k.logits_ld = logits_ld_;
   for (size_t i = 0; i < ban_ids_.size(); ++i) k.ban_ids[i] = ban_ids_[i];
   k.logits = a.logits;

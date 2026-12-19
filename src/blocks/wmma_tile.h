@@ -85,6 +85,26 @@ TS_DEVICE Operand load_b(const uint16_t* base, int stride, int lane) {
   o.u[3] = *reinterpret_cast<const uint32_t*>(base + (g + 8) * stride + 2 * t + 8);
   return o;
 }
+TS_DEVICE Operand load_a_smem(const uint16_t* base, int stride, int lane) {
+  const int row = lane & 15;
+  const int col = (lane >> 4) * 8;
+  const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(base + row * stride + col));
+  Operand o;
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(o.u[0]), "=r"(o.u[1]), "=r"(o.u[2]), "=r"(o.u[3])
+               : "r"(addr));
+  return o;
+}
+TS_DEVICE Operand load_b_smem(const uint16_t* base, int stride, int lane) {
+  const int row = ((lane & 16) >> 1) | (lane & 7);
+  const int col = lane & 8;
+  const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(base + row * stride + col));
+  Operand o;
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(o.u[0]), "=r"(o.u[1]), "=r"(o.u[2]), "=r"(o.u[3])
+               : "r"(addr));
+  return o;
+}
 TS_DEVICE float8 mul_add(Operand a, Operand b, float8 c) {
   asm volatile(
       "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
@@ -111,6 +131,11 @@ TS_DEVICE float8 mul_add(Operand, Operand, float8 c) { return c; }
 TS_DEVICE int result_row(int, int e) { return e; }
 TS_DEVICE int result_col(int lane, int) { return lane & 15; }
 
+#endif
+
+#if !defined(TS_TILE_CUDA_MMA)
+TS_DEVICE Operand load_a_smem(const uint16_t* base, int stride, int lane) { return load_a(base, stride, lane); }
+TS_DEVICE Operand load_b_smem(const uint16_t* base, int stride, int lane) { return load_b(base, stride, lane); }
 #endif
 
 // Nothing that uses `v` moves across this point.

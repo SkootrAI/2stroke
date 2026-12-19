@@ -49,6 +49,7 @@ struct Fp8Args {
   int ldy = 0;
   const void* residual = nullptr;  // [tokens][ld_residual] of y_type (not with glu)
   int ld_residual = 0;
+  float sq_relu_clamp = 0.0f;      // >0: fuse clamped squared-ReLU (max(0, c*tanh(v/c))^2) into epilogue
 #if defined(TWOSTROKE_HAVE_HIP)
   bool output_prefetched = false;  // Use cacheable loads for the prefetched prefix of the paired T1 projection.
   // Optional device workspace, disjoint from all operands and exclusively available on the launch stream.
@@ -74,6 +75,17 @@ constexpr bool fp8_router_down_tokens(int tokens, const char* = nullptr) {
 // gfx1151 T1, sm_120 T1/T3, or Metal T3 with per-row FP32 scales.
 Status fp8_shared_gate_router(backend::Stream& s, const Fp8Args& a, const uint16_t* router, uint16_t* logits,
                               int ld_logits);
+// Pre-allocate scratch for fp8_colmajor_sparse_gemv outside graph capture.
+Status fp8_colmajor_sparse_prealloc(backend::Stream& s, int max_tokens, int n);
+// Lossless ReLU^2 activation-sparse GEMV over column-major FP8 [K, N] + per-row FP32 scales[N] (B = 1..4).
+// On success with launched == false, run row-major fp8_gemv instead.
+Status try_fp8_colmajor_sparse_gemv(backend::Stream& s, const uint16_t* x, int ldx, const uint8_t* w_col,
+                                    const float* row_scales, uint16_t* y, int ldy, int tokens, int n, int k,
+                                    bool& launched);
+// Generic dual-format paired GEMV: FP8 linear `a` + BF16 linear `bf16` sharing input `a.x` (B = 1..8).
+// On success with launched == false, run both projections separately.
+Status try_fp8_bf16_paired_gemv(backend::Stream& s, const Fp8Args& a, const MatrixDesc& bf16, uint16_t* y_bf16,
+                                int ld_bf16, bool& launched);
 #endif
 #if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)
 // Per token: 256 BF16 router logits, eight IDs and weights, 2048 x 512 shared down projection.

@@ -106,6 +106,14 @@ TS_DEVICE dev::u32x4 expand_e4m3_8(uint32_t lo, uint32_t hi) {
   return o;
 }
 
+TS_DEVICE float apply_sq_relu_clamp(float val, float clamp) {
+  if (clamp > 0.0f) {
+    const float v = (val > 0.0f) ? (clamp * tanhf(val / clamp)) : 0.0f;
+    return v * v;
+  }
+  return val;
+}
+
 struct GemvParams {
   const uint8_t* w;
   const uint8_t* w_up;
@@ -125,6 +133,7 @@ struct GemvParams {
   const float* row_scale_up;
   int ks_shift;
   int glu;
+  float sq_relu_clamp;
 };
 
 constexpr int kThreads = 256;
@@ -237,6 +246,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) fp8_gemv_kernel(GemvParams p) {
       if (lane == 0) {
         float val = vsum * sc;
         if (p.residual) val += dev::load_elem(p.y_type, p.residual, static_cast<size_t>(b) * p.ld_residual + row);
+        val = apply_sq_relu_clamp(val, p.sq_relu_clamp);
         dev::store_elem(p.y_type, p.y, static_cast<size_t>(b) * p.ldy + row, val);
       }
     }
@@ -265,6 +275,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) fp8_gemv_kernel(GemvParams p) {
       val = dev::silu(val) * (u * su);
     }
     if (p.residual) val += dev::load_elem(p.y_type, p.residual, static_cast<size_t>(b) * p.ld_residual + row);
+    if (!p.glu) val = apply_sq_relu_clamp(val, p.sq_relu_clamp);
     dev::store_elem(p.y_type, p.y, static_cast<size_t>(b) * p.ldy + row, val);
   }
 }
@@ -408,6 +419,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(256) fp8_gemv_splitk_finish_kernel(GemvParams p,
   const float sc = 256.0f * (p.row_scale ? p.row_scale[row] : nvfp4_detail::segment_scale(p.seg, row));
   float val = vsum * sc;
   if (p.residual) val += dev::load_elem(p.y_type, p.residual, static_cast<size_t>(b) * p.ld_residual + row);
+  val = apply_sq_relu_clamp(val, p.sq_relu_clamp);
   dev::store_elem(p.y_type, p.y, static_cast<size_t>(b) * p.ldy + row, val);
 }
 
@@ -469,6 +481,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) fp8_gemv_tiny_n_hip_kernel(GemvParams 
     const float sc = 256.0f * (p.row_scale ? p.row_scale[row] : nvfp4_detail::segment_scale(p.seg, row));
     float val = vsum * sc;
     if (p.residual) val += dev::load_elem(p.y_type, p.residual, static_cast<size_t>(lane) * p.ld_residual + row);
+    val = apply_sq_relu_clamp(val, p.sq_relu_clamp);
     dev::store_elem(p.y_type, p.y, static_cast<size_t>(lane) * p.ldy + row, val);
   }
 }
@@ -525,6 +538,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) fp8_gemv_k256_hw_hip_kernel(GemvParams
       if (hlane == 0) {
         float val = vsum * sc;
         if (p.residual) val += dev::load_elem(p.y_type, p.residual, static_cast<size_t>(b) * p.ld_residual + rr);
+        val = apply_sq_relu_clamp(val, p.sq_relu_clamp);
         dev::store_elem(p.y_type, p.y, static_cast<size_t>(b) * p.ldy + rr, val);
       }
     }
@@ -753,6 +767,89 @@ TS_DEVICE void fp8_gemv_mr_hip(GemvParams p, int block) {
     }
     return (st << 5) + lane;
   };
+  auto compute_mr_step = [&](int v_idx, const dev::u32x4 w_vec[R], bool use_early,
+                             const dev::u32x4& e0, const dev::u32x4& e1) {
+    if constexpr (B <= 4) {
+      half2_t xh[B][8];
+#pragma unroll
+      for (int b = 0; b < B; ++b) {
+        const dev::u32x4 x0 = (EarlyX && use_early && b == 0) ? e0 : reinterpret_cast<const dev::u32x4*>(xrow[b])[2 * v_idx];
+        const dev::u32x4 x1 = (EarlyX && use_early && b == 0) ? e1 : reinterpret_cast<const dev::u32x4*>(xrow[b])[2 * v_idx + 1];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          xh[b][i] = bf16x2_to_h2(x0[i]);
+          xh[b][4 + i] = bf16x2_to_h2(x1[i]);
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < R; ++r) {
+        half2_t wh[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) e4m3x4_to_h2(w_vec[r][i], &wh[2 * i], &wh[2 * i + 1]);
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            acc0[r][b] = fp8_dot2(xh[b][i], wh[i], acc0[r][b]);
+            acc1[r][b] = fp8_dot2(xh[b][4 + i], wh[4 + i], acc1[r][b]);
+          }
+        }
+      }
+    } else {
+      // B=5..8: decode each row's weights once and process x in 4-token sub-batches
+      // so xh stays at 32 half2 registers (same as B=4) and avoids VGPR spills.
+      half2_t wh[R][8];
+#pragma unroll
+      for (int r = 0; r < R; ++r) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) e4m3x4_to_h2(w_vec[r][i], &wh[r][2 * i], &wh[r][2 * i + 1]);
+      }
+      half2_t xh[4][8];
+#pragma unroll
+      for (int bs = 0; bs < 4; ++bs) {
+        const dev::u32x4 x0 = reinterpret_cast<const dev::u32x4*>(xrow[bs])[2 * v_idx];
+        const dev::u32x4 x1 = reinterpret_cast<const dev::u32x4*>(xrow[bs])[2 * v_idx + 1];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          xh[bs][i] = bf16x2_to_h2(x0[i]);
+          xh[bs][4 + i] = bf16x2_to_h2(x1[i]);
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < R; ++r) {
+#pragma unroll
+        for (int bs = 0; bs < 4; ++bs) {
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            acc0[r][bs] = fp8_dot2(xh[bs][i], wh[r][i], acc0[r][bs]);
+            acc1[r][bs] = fp8_dot2(xh[bs][4 + i], wh[r][4 + i], acc1[r][bs]);
+          }
+        }
+      }
+      constexpr int rem = B - 4;
+#pragma unroll
+      for (int bs = 0; bs < rem; ++bs) {
+        const dev::u32x4 x0 = reinterpret_cast<const dev::u32x4*>(xrow[4 + bs])[2 * v_idx];
+        const dev::u32x4 x1 = reinterpret_cast<const dev::u32x4*>(xrow[4 + bs])[2 * v_idx + 1];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          xh[bs][i] = bf16x2_to_h2(x0[i]);
+          xh[bs][4 + i] = bf16x2_to_h2(x1[i]);
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < R; ++r) {
+#pragma unroll
+        for (int bs = 0; bs < rem; ++bs) {
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            acc0[r][4 + bs] = fp8_dot2(xh[bs][i], wh[r][i], acc0[r][4 + bs]);
+            acc1[r][4 + bs] = fp8_dot2(xh[bs][4 + i], wh[r][4 + i], acc1[r][4 + bs]);
+          }
+        }
+      }
+    }
+  };
   if constexpr (VerifyK != 0) {
     static_assert((B == 3 || B == 4) && R == 2 && (VerifyK == 2048 || VerifyK == 4096));
     // Issue two weight tiles together, then consume them in the original rotated K order.
@@ -806,7 +903,7 @@ TS_DEVICE void fp8_gemv_mr_hip(GemvParams p, int block) {
     for (int it = 0; it < nfull; ++it) {
       // On wide gfx1201 projections, issue the activation reads before the next weight tile.
       static_assert(!EarlyX || B == 1);
-      dev::u32x4 early0, early1;
+      dev::u32x4 early0 = {}, early1 = {};
       if constexpr (EarlyX) {
         const auto* x = reinterpret_cast<const dev::u32x4*>(xrow[0]) + 2 * v_cur;
         early0 = x[0];
@@ -823,31 +920,7 @@ TS_DEVICE void fp8_gemv_mr_hip(GemvParams p, int block) {
       }
 #pragma unroll
       for (int r = 0; r < R; ++r) fp8_issue_before(w_cur[r]);
-      half2_t xh[B][8];
-#pragma unroll
-      for (int b = 0; b < B; ++b) {
-        const dev::u32x4 x0 = EarlyX ? early0 : reinterpret_cast<const dev::u32x4*>(xrow[b])[2 * v_cur];
-        const dev::u32x4 x1 = EarlyX ? early1 : reinterpret_cast<const dev::u32x4*>(xrow[b])[2 * v_cur + 1];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          xh[b][i] = bf16x2_to_h2(x0[i]);
-          xh[b][4 + i] = bf16x2_to_h2(x1[i]);
-        }
-      }
-#pragma unroll
-      for (int r = 0; r < R; ++r) {
-        half2_t wh[8];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) e4m3x4_to_h2(w_cur[r][i], &wh[2 * i], &wh[2 * i + 1]);
-#pragma unroll
-        for (int b = 0; b < B; ++b) {
-#pragma unroll
-          for (int i = 0; i < 4; ++i) {
-            acc0[r][b] = fp8_dot2(xh[b][i], wh[i], acc0[r][b]);
-            acc1[r][b] = fp8_dot2(xh[b][4 + i], wh[4 + i], acc1[r][b]);
-          }
-        }
-      }
+      compute_mr_step(v_cur, w_cur, EarlyX, early0, early1);
       if (it + 1 == nfull) break;
       v_cur = v_nxt;
 #pragma unroll
@@ -858,31 +931,8 @@ TS_DEVICE void fp8_gemv_mr_hip(GemvParams p, int block) {
   if (v_tail < total_vec16) {
     dev::u32x4 w_cur[R];
     load_wr(v_tail, w_cur);
-    half2_t xh[B][8];
-#pragma unroll
-    for (int b = 0; b < B; ++b) {
-      const dev::u32x4 x0 = reinterpret_cast<const dev::u32x4*>(xrow[b])[2 * v_tail];
-      const dev::u32x4 x1 = reinterpret_cast<const dev::u32x4*>(xrow[b])[2 * v_tail + 1];
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        xh[b][i] = bf16x2_to_h2(x0[i]);
-        xh[b][4 + i] = bf16x2_to_h2(x1[i]);
-      }
-    }
-#pragma unroll
-    for (int r = 0; r < R; ++r) {
-      half2_t wh[8];
-#pragma unroll
-      for (int i = 0; i < 4; ++i) e4m3x4_to_h2(w_cur[r][i], &wh[2 * i], &wh[2 * i + 1]);
-#pragma unroll
-      for (int b = 0; b < B; ++b) {
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          acc0[r][b] = fp8_dot2(xh[b][i], wh[i], acc0[r][b]);
-          acc1[r][b] = fp8_dot2(xh[b][4 + i], wh[4 + i], acc1[r][b]);
-        }
-      }
-    }
+    const dev::u32x4 dummy = {};
+    compute_mr_step(v_tail, w_cur, false, dummy, dummy);
   }
 
 #pragma unroll
@@ -898,6 +948,7 @@ TS_DEVICE void fp8_gemv_mr_hip(GemvParams p, int block) {
       if (lane == 0) {
         float val = vsum * sc;
         if (p.residual) val += dev::load_elem(p.y_type, p.residual, static_cast<size_t>(b) * p.ld_residual + rr);
+        val = apply_sq_relu_clamp(val, p.sq_relu_clamp);
         dev::store_elem(p.y_type, p.y, static_cast<size_t>(b) * p.ldy + rr, val);
       }
     }
@@ -917,7 +968,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) TS_FP8_WAVES(6) fp8_verify_pair_kernel
 
 template <int B, int K>
 TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) TS_FP8_WAVES(6) fp8_verify_lds_kernel(GemvParams p) {
-  static_assert((B == 3 || B == 4) && (K == 2048 || K == 4096) && TS_WARP_SIZE == 32 &&
+  static_assert((B == 3 || B == 4) && (K == 2048 || K == 3072 || K == 4096) && TS_WARP_SIZE == 32 &&
                 kThreads == 256);
   constexpr int R = 2, steps = K / 512, vec = K / 16;
   const int lane = ts_lane(), row0 = (ts_block_x() * (kThreads / 32) + ts_warp()) * R;
@@ -946,7 +997,9 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) TS_FP8_WAVES(6) fp8_verify_lds_kernel(
     dev::u32x4 weights[2][R];
 #pragma unroll
     for (int tile = 0; tile < 2; ++tile) {
-      const int v = ((first + tile + turn) & (steps - 1)) * 32 + lane;
+      int st = first + tile + turn;
+      if (st >= steps) st -= steps;
+      const int v = st * 32 + lane;
 #pragma unroll
       for (int r = 0; r < R; ++r) weights[tile][r] = ts_nt_load(w + r * vec + v);
     }
@@ -955,7 +1008,9 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) TS_FP8_WAVES(6) fp8_verify_lds_kernel(
 #endif
 #pragma unroll
     for (int tile = 0; tile < 2; ++tile) {
-      const int v = ((first + tile + turn) & (steps - 1)) * 32 + lane;
+      int st = first + tile + turn;
+      if (st >= steps) st -= steps;
+      const int v = st * 32 + lane;
 #pragma unroll
       for (int r = 0; r < R; ++r) fp8_issue_before(weights[tile][r]);
       half2_t xh[B][8];
@@ -994,6 +1049,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) TS_FP8_WAVES(6) fp8_verify_lds_kernel(
       if (!lane) {
         float val = sum * sc;
         if (p.residual) val += dev::load_elem(p.y_type, p.residual, size_t(b) * p.ld_residual + rr);
+        val = apply_sq_relu_clamp(val, p.sq_relu_clamp);
         dev::store_elem(p.y_type, p.y, size_t(b) * p.ldy + rr, val);
       }
     }
@@ -1955,13 +2011,13 @@ template <int B>
 Status launch_fp8_gemv_hip(backend::Stream& s, GemvParams p, bool is_strix, bool prefetched = false) {
   if constexpr (B == 1) {
     if (p.n == 260 && p.k == 8192 && p.nb == 1 && p.row_scale && !p.glu && !p.residual &&
-        p.y_type == dev::DType::kBF16) {
+        p.sq_relu_clamp == 0.0f && p.y_type == dev::DType::kBF16) {
       if (is_strix)
         return TS_LAUNCH(fp8_hc_down_kernel<8>, dim3(260), dim3(kThreads), 0, s, p);
       if (std::strcmp(device_arch(s), "gfx1201") == 0)
         return TS_LAUNCH(fp8_hc_down_kernel<2>, dim3(260 / (kWarps / 2)), dim3(kThreads), 0, s, p);
     }
-    if (p.nb == 1 && p.n == 2048 && p.k == 4096 && !p.glu && !p.residual &&
+    if (p.nb == 1 && p.n == 2048 && p.k == 4096 && !p.glu && !p.residual && p.sq_relu_clamp == 0.0f &&
         p.row_scale && p.y_type == dev::DType::kBF16) {
       if (is_strix) {
         if (prefetched)
@@ -1971,7 +2027,7 @@ Status launch_fp8_gemv_hip(backend::Stream& s, GemvParams p, bool is_strix, bool
       if (std::strcmp(device_arch(s), "gfx1201") == 0)
         return TS_LAUNCH(fp8_out_pair_kernel<>, dim3(257), dim3(kThreads), 0, s, p);
     }
-    if (p.nb == 1 && !p.glu && !p.residual && p.row_scale && p.k == 2048) {
+    if (p.nb == 1 && !p.glu && !p.residual && p.sq_relu_clamp == 0.0f && p.row_scale && p.k == 2048) {
       if (p.n == 9216 && p.y_type == dev::DType::kBF16) {
         if (is_strix)
           return TS_LAUNCH((fp8_qkv_pair_kernel<2>), dim3(p.n / (2 * kWarps)), dim3(kThreads), 0, s, p);
@@ -2010,38 +2066,59 @@ Status launch_fp8_gemv_hip(backend::Stream& s, GemvParams p, bool is_strix, bool
       const unsigned blocks = static_cast<unsigned>(backend::div_up(p.n, kWarps * 2));
       return TS_LAUNCH((fp8_gemv_mr_hip_kernel<B, 2, true>), dim3(blocks), dim3(kThreads), 0, s, p);
     }
+    if constexpr (B == 4) {
+      if ((p.nb == 3 || p.nb == 4) && p.n >= 1024 && (p.k == 2048 || p.k == 3072 || p.k == 4096) &&
+          !(p.n % 16) && p.n <= 248080 && p.row_scale && !(p.ldx & 7) &&
+          !((reinterpret_cast<uintptr_t>(p.x) | reinterpret_cast<uintptr_t>(p.w)) & 15u) &&
+          p.y != p.x && p.y != p.residual) {
+        const unsigned blocks = static_cast<unsigned>(backend::div_up(p.n, kWarps * 2));
+        if (p.k == 2048) {
+          if (p.nb == 3)
+            return TS_LAUNCH((fp8_verify_lds_kernel<3, 2048>), dim3(blocks), dim3(kThreads), 0, s, p);
+          return TS_LAUNCH((fp8_verify_lds_kernel<4, 2048>), dim3(blocks), dim3(kThreads), 0, s, p);
+        }
+        if (p.k == 3072) {
+          if (p.nb == 3)
+            return TS_LAUNCH((fp8_verify_lds_kernel<3, 3072>), dim3(blocks), dim3(kThreads), 0, s, p);
+          return TS_LAUNCH((fp8_verify_lds_kernel<4, 3072>), dim3(blocks), dim3(kThreads), 0, s, p);
+        }
+        if (p.nb == 3)
+          return TS_LAUNCH((fp8_verify_lds_kernel<3, 4096>), dim3(blocks), dim3(kThreads), 0, s, p);
+        return TS_LAUNCH((fp8_verify_lds_kernel<4, 4096>), dim3(blocks), dim3(kThreads), 0, s, p);
+      }
+    }
     if (p.n >= 2048) {
       const unsigned blocks = static_cast<unsigned>(backend::div_up(p.n, kWarps * 2));
       if constexpr (B == 4) {
-        if (p.nb == 3 || p.nb == 4) {
-          if ((p.k == 2048 || p.k == 4096) && !(p.n % 16) && p.n <= 248080 && p.row_scale &&
-              !(p.ldx & 7) && !((reinterpret_cast<uintptr_t>(p.x) | reinterpret_cast<uintptr_t>(p.w)) & 15u) &&
-              p.y != p.x && p.y != p.residual) {
-            if (p.k == 2048) {
-              if (p.nb == 3)
-                return TS_LAUNCH((fp8_verify_lds_kernel<3, 2048>), dim3(blocks), dim3(kThreads), 0, s, p);
-              return TS_LAUNCH((fp8_verify_lds_kernel<4, 2048>), dim3(blocks), dim3(kThreads), 0, s, p);
-            }
-            if (p.nb == 3)
-              return TS_LAUNCH((fp8_verify_lds_kernel<3, 4096>), dim3(blocks), dim3(kThreads), 0, s, p);
-            return TS_LAUNCH((fp8_verify_lds_kernel<4, 4096>), dim3(blocks), dim3(kThreads), 0, s, p);
-          }
-          if (p.k == 2048 || p.k == 4096) return launch_verify_pair(s, p, blocks);
+        if ((p.nb == 3 || p.nb == 4) && (p.k == 2048 || p.k == 4096)) {
+          return launch_verify_pair(s, p, blocks);
         }
       }
       return TS_LAUNCH((fp8_gemv_mr_hip_kernel<B, 2, true>), dim3(blocks), dim3(kThreads), 0, s, p);
     }
+    if constexpr (B == 1) {
+      if (p.n >= 1024 && (p.n % 8) == 0 && (p.k % 16) == 0) {
+        const unsigned blocks = static_cast<unsigned>(backend::div_up(p.n, kWarps));
+        return TS_LAUNCH((fp8_gemv_mr_hip_kernel<1, 1, true>), dim3(blocks), dim3(kThreads), 0, s, p);
+      }
+    }
     if constexpr (B == 4) {
       if ((p.nb == 3 || p.nb == 4) && (p.n == 260 || p.n == 256) && p.k == 8192 && p.ldx == 8192 &&
           !((reinterpret_cast<uintptr_t>(p.x) | reinterpret_cast<uintptr_t>(p.w)) & 15u) &&
-          p.y_type == dev::DType::kBF16 && !p.residual && !p.glu && p.row_scale) {
+          p.y_type == dev::DType::kBF16 && !p.residual && !p.glu && p.sq_relu_clamp == 0.0f && p.row_scale) {
         if (p.nb == 3)
           return TS_LAUNCH((fp8_verify_hc_kernel<3>), dim3(p.n), dim3(kThreads), 0, s, p);
         return TS_LAUNCH((fp8_verify_hc_kernel<4>), dim3(p.n), dim3(kThreads), 0, s, p);
       }
     }
-    // K-splitting for smaller N on gfx1151 (e.g. hc.down_inject [260, 8192]).
-    p.ks_shift = (p.n <= 512 && p.k >= 4096) ? 3 : ((p.k >= 1024) ? 2 : 0);
+    // K-splitting for smaller N on gfx1151 (e.g. hc.down_inject [260, 8192], routed_down [768, 3072]).
+    if (p.n <= 512 && p.k >= 4096) {
+      p.ks_shift = 3;
+    } else if (p.k >= 1024) {
+      p.ks_shift = ((p.k % 1024) == 0 && (p.k % 2048) != 0) ? 1 : 2;
+    } else {
+      p.ks_shift = 0;
+    }
     const int outs = kWarps >> p.ks_shift;
     const unsigned blocks = static_cast<unsigned>(backend::div_up(p.n, outs));
     return TS_LAUNCH((fp8_gemv_kernel<B, true>), dim3(blocks), dim3(kThreads), 0, s, p);
@@ -2100,9 +2177,12 @@ Status launch_fp8_gemv_hip(backend::Stream& s, GemvParams p, bool is_strix, bool
     if constexpr (B == 1) {
       const unsigned blocks = fix_blocks(static_cast<unsigned>(backend::div_up(p.n, kWarps)));
       return TS_LAUNCH((fp8_gemv_mr_hip_kernel<B, 1, true>), dim3(blocks), dim3(kThreads), 0, s, p);
-    } else {
+    } else if constexpr (B <= 4) {
       const unsigned blocks = fix_blocks(static_cast<unsigned>(backend::div_up(p.n, kWarps * 4)));
       return TS_LAUNCH((fp8_gemv_mr_hip_kernel<B, 4, true>), dim3(blocks), dim3(kThreads), 0, s, p);
+    } else {
+      const unsigned blocks = fix_blocks(static_cast<unsigned>(backend::div_up(p.n, kWarps * 2)));
+      return TS_LAUNCH((fp8_gemv_mr_hip_kernel<B, 2, true>), dim3(blocks), dim3(kThreads), 0, s, p);
     }
   }
   // Small-N wide-K (e.g. hc.down [256, 8192], router [512, 2048]): split K across warps in a block.
@@ -2110,6 +2190,129 @@ Status launch_fp8_gemv_hip(backend::Stream& s, GemvParams p, bool is_strix, bool
   const int outs = kWarps >> p.ks_shift;
   const unsigned blocks = fix_blocks(static_cast<unsigned>(backend::div_up(p.n, outs)));
   return TS_LAUNCH((fp8_gemv_kernel<B, true>), dim3(blocks), dim3(kThreads), 0, s, p);
+}
+
+// Split-K FP8 rows helper parameterized by logical block index for paired dual-format GEMV on HIP.
+template <int B, int KS>
+TS_DEVICE void fp8_paired_ksplit_hip(GemvParams p, int block) {
+  static_assert(kWarps % KS == 0);
+  TS_SHARED float part[kWarps][B];
+  const int lane = static_cast<int>(ts_lane());
+  const int warp = static_cast<int>(ts_warp());
+  const int kslice = warp % KS;
+  const int unit = warp / KS;
+  constexpr int kUnits = kWarps / KS;
+  const int row = block * kUnits + unit;
+  const int live_row = row < p.n ? row : (p.n - 1);
+
+  const uint8_t* wrow = p.w + static_cast<size_t>(live_row) * p.k;
+  const int total_vec16 = p.k >> 4;
+  const int per_slice = (total_vec16 + KS - 1) / KS;
+  const int beg = kslice * per_slice;
+  const int end = min(total_vec16, beg + per_slice);
+
+  const uint16_t* xrow[B];
+#pragma unroll
+  for (int b = 0; b < B; ++b) xrow[b] = p.x + static_cast<size_t>(b < p.nb ? b : p.nb - 1) * p.ldx;
+
+  float acc0[B] = {}, acc1[B] = {};
+  for (int v = beg + lane; v < end; v += TS_WARP_SIZE) {
+    const dev::u32x4 w_cur = ts_nt_load(reinterpret_cast<const dev::u32x4*>(wrow) + v);
+    half2_t wh[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) e4m3x4_to_h2(w_cur[i], &wh[2 * i], &wh[2 * i + 1]);
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+      const dev::u32x4 x0 = reinterpret_cast<const dev::u32x4*>(xrow[b])[2 * v];
+      const dev::u32x4 x1 = reinterpret_cast<const dev::u32x4*>(xrow[b])[2 * v + 1];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        acc0[b] = fp8_dot2(bf16x2_to_h2(x0[i]), wh[i], acc0[b]);
+        acc1[b] = fp8_dot2(bf16x2_to_h2(x1[i]), wh[4 + i], acc1[b]);
+      }
+    }
+  }
+#pragma unroll
+  for (int b = 0; b < B; ++b) {
+    const float s = ts_warp_sum(acc0[b] + acc1[b]);
+    if (lane == 0) part[warp][b] = s;
+  }
+  ts_barrier();
+  if (kslice == 0 && lane == 0 && row < p.n) {
+    const float sc = 256.0f * (p.row_scale ? p.row_scale[row] : nvfp4_detail::segment_scale(p.seg, row));
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+      if (b >= p.nb) break;
+      float vsum = 0.0f;
+#pragma unroll
+      for (int j = 0; j < KS; ++j) vsum += part[warp + j][b];
+      dev::store_elem(dev::DType::kBF16, p.y, static_cast<size_t>(b) * p.ldy + row, vsum * sc);
+    }
+  }
+}
+
+template <int B, int BF16_KS, int WARPS>
+TS_DEVICE void bf16_paired_rows(const uint16_t* w_bf16, int n, int k, const uint16_t* x, int ldx,
+                                int nb, uint16_t* y_bf16, int ld_bf16, int block);
+
+template <int B, int BF16_KS, int FP8_KS, int FP8_ROWS>
+TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) TS_FP8_WAVES(B == 1 ? 8 : 6) fp8_bf16_paired_gemv_hip_kernel(
+    GemvParams p, const uint16_t* w_bf16, int n_bf16, uint16_t* y_bf16, int ld_bf16, int bf16_blocks,
+    int total_blocks) {
+  const int block = static_cast<int>(ts_block_x());
+  if (block >= total_blocks) return;
+  if (block < bf16_blocks) {
+    bf16_paired_rows<B, BF16_KS, kWarps>(w_bf16, n_bf16, p.k, p.x, p.ldx, p.nb, y_bf16, ld_bf16, block);
+    return;
+  }
+  if constexpr (FP8_KS == 1) {
+    fp8_gemv_mr_hip<B, FP8_ROWS, true>(p, block - bf16_blocks);
+  } else {
+    static_assert(FP8_ROWS == 1);
+    fp8_paired_ksplit_hip<B, FP8_KS>(p, block - bf16_blocks);
+  }
+}
+
+template <int B>
+Status dispatch_fp8_bf16_paired_hip_b(backend::Stream& s, const GemvParams& p, const uint16_t* w_bf16,
+                                      int n_bf16, uint16_t* y_bf16, int ld_bf16, bool is_gfx1201) {
+  auto launch_grid = [&](int total) -> unsigned {
+    if (is_gfx1201 && total >= 250 && total <= 256) return 257u;
+    return static_cast<unsigned>(total);
+  };
+  if (n_bf16 <= 256) {
+    const int bf16_blocks = backend::div_up(n_bf16, kWarps / 4);  // BF16_KS = 4 -> 2 rows/CTA
+    if (p.n <= 1024) {
+      const int fp8_blocks = backend::div_up(p.n, kWarps / 2);    // FP8_KS = 2 -> 4 rows/CTA
+      const int total = bf16_blocks + fp8_blocks;
+      return TS_LAUNCH((fp8_bf16_paired_gemv_hip_kernel<B, 4, 2, 1>), dim3(launch_grid(total)), dim3(kThreads), 0,
+                       s, p, w_bf16, n_bf16, y_bf16, ld_bf16, bf16_blocks, total);
+    }
+    const int fp8_blocks = backend::div_up(p.n, kWarps * 2);      // FP8_KS = 1, R = 2 -> 16 rows/CTA
+    const int total = bf16_blocks + fp8_blocks;
+    return TS_LAUNCH((fp8_bf16_paired_gemv_hip_kernel<B, 4, 1, 2>), dim3(launch_grid(total)), dim3(kThreads), 0, s,
+                     p, w_bf16, n_bf16, y_bf16, ld_bf16, bf16_blocks, total);
+  }
+  const int bf16_blocks = backend::div_up(n_bf16, kWarps / 2);    // BF16_KS = 2 -> 4 rows/CTA
+  if (p.n <= 1024) {
+    const int fp8_blocks = backend::div_up(p.n, kWarps / 2);      // FP8_KS = 2 -> 4 rows/CTA
+    const int total = bf16_blocks + fp8_blocks;
+    return TS_LAUNCH((fp8_bf16_paired_gemv_hip_kernel<B, 2, 2, 1>), dim3(launch_grid(total)), dim3(kThreads), 0, s,
+                     p, w_bf16, n_bf16, y_bf16, ld_bf16, bf16_blocks, total);
+  }
+  const int fp8_blocks = backend::div_up(p.n, kWarps * 2);        // FP8_KS = 1, R = 2 -> 16 rows/CTA
+  const int total = bf16_blocks + fp8_blocks;
+  return TS_LAUNCH((fp8_bf16_paired_gemv_hip_kernel<B, 2, 1, 2>), dim3(launch_grid(total)), dim3(kThreads), 0, s,
+                   p, w_bf16, n_bf16, y_bf16, ld_bf16, bf16_blocks, total);
+}
+
+inline Status launch_fp8_bf16_paired_hip(backend::Stream& s, const GemvParams& p, const uint16_t* w_bf16,
+                                         int n_bf16, uint16_t* y_bf16, int ld_bf16) {
+  const bool is_gfx1201 = std::strcmp(device_arch(s), "gfx1201") == 0;
+  if (p.nb == 1) return dispatch_fp8_bf16_paired_hip_b<1>(s, p, w_bf16, n_bf16, y_bf16, ld_bf16, is_gfx1201);
+  if (p.nb == 2) return dispatch_fp8_bf16_paired_hip_b<2>(s, p, w_bf16, n_bf16, y_bf16, ld_bf16, is_gfx1201);
+  if (p.nb <= 4) return dispatch_fp8_bf16_paired_hip_b<4>(s, p, w_bf16, n_bf16, y_bf16, ld_bf16, is_gfx1201);
+  return dispatch_fp8_bf16_paired_hip_b<8>(s, p, w_bf16, n_bf16, y_bf16, ld_bf16, is_gfx1201);
 }
 #endif
 
@@ -2133,6 +2336,7 @@ struct GemmParams {
   nvfp4_detail::Segments seg_up;
   const float* row_scale;
   const float* row_scale_up;
+  float sq_relu_clamp;
 };
 
 template <class T>
@@ -2165,7 +2369,9 @@ struct Fp8Source {
   }
   static TS_DEVICE float finish(const P& p, float sum, int n, bool up) {
     const float* rs = up ? p.row_scale_up : p.row_scale;
-    return sum * (256.0f * (rs ? rs[n] : nvfp4_detail::segment_scale(up ? p.seg_up : p.seg, n)));
+    float val = sum * (256.0f * (rs ? rs[n] : nvfp4_detail::segment_scale(up ? p.seg_up : p.seg, n)));
+    if (!up && !p.glu && p.sq_relu_clamp > 0.0f) val = apply_sq_relu_clamp(val, p.sq_relu_clamp);
+    return val;
   }
 };
 
@@ -2318,28 +2524,26 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(320) hc_down_inject_kernel(GemmParams p, uint16_
 #endif
 
 #if defined(TS_DEVICE_HIP)
-template <int N, int K>
-struct GroupedShape {
-  static TS_DEVICE void apply(GemmParams& p) {
-    p.m = 4096;
-    p.ldy = p.n = N;
-    p.ldx = p.k = K;
-    p.m_first = N > 8192;
-  }
-};
-
 // Match Fp8Source::put exactly, but expand once for the whole projection.
-// Layout [N/128, K/64, 128, 8 vectors] makes a weight tile contiguous.
-template <int K>
-TS_GLOBAL void pack_prefill_weights(const uint8_t* w, dev::u32x4* tiles) {
-  const unsigned i = ts_block_x() * 256 + ts_thread_x();
-  const auto v = reinterpret_cast<const ts_u32x2*>(w)[i];
-  const unsigned n = i / (K / 8), step = (i % (K / 8)) / 8;
-  const unsigned dst = ((n / 128 * (K / 64) + step) * 128 + n % 128) * 8 + i % 8;
-  tiles[dst] = expand_e4m3_8(v[0], v[1]);
+// Layout [padded_n/128, k/64, 128, 8 vectors] makes a weight tile contiguous.
+// Rows with n >= n_rows are zero-filled so runtime N does not need to be a multiple of 128.
+TS_GLOBAL void TS_LAUNCH_BOUNDS(256)
+pack_prefill_weights(const uint8_t* w, dev::u32x4* tiles, int n_rows, int k) {
+  const size_t i = static_cast<size_t>(ts_block_x()) * 256u + ts_thread_x();
+  const size_t k8 = static_cast<size_t>(k >> 3);
+  const size_t k_steps = static_cast<size_t>(k >> 6);
+  const size_t n = i / k8;
+  const size_t rem = i - n * k8;
+  const size_t step = rem >> 3;
+  const size_t dst = (((n >> 7) * k_steps + step) * 128u + (n & 127u)) * 8u + (rem & 7u);
+  if (n < static_cast<size_t>(n_rows)) {
+    const auto v = reinterpret_cast<const ts_u32x2*>(w)[i];
+    tiles[dst] = expand_e4m3_8(v[0], v[1]);
+  } else {
+    tiles[dst] = dev::u32x4{0u, 0u, 0u, 0u};
+  }
 }
 
-template <int K>
 struct PackedPrefillSource {
   using P = GemmParams;
   int wr, wc;
@@ -2350,11 +2554,12 @@ struct PackedPrefillSource {
     static_assert(!GLU);
     wr = t / 2;
     wc = (t & 1) * 32;
-    row = reinterpret_cast<const dev::u32x4*>(p.w) + n0 * (K / 8) + wr * 8 + wc / 8;
+    row = reinterpret_cast<const dev::u32x4*>(p.w) + static_cast<size_t>(n0) * static_cast<size_t>(p.k >> 3) +
+          wr * 8 + (wc >> 3);
   }
   TS_DEVICE void fetch(int kt) {
 #pragma unroll
-    for (int i = 0; i < 4; ++i) data[i] = row[kt * 1024 + i];
+    for (int i = 0; i < 4; ++i) data[i] = row[static_cast<size_t>(kt) * 1024u + i];
   }
   TS_DEVICE void put(dev::u32x4* dst) const {
 #pragma unroll
@@ -2365,27 +2570,33 @@ struct PackedPrefillSource {
   }
 };
 
-template <int N, int K>
-Status grouped_prefill(backend::Stream& s, const GemmParams& p, backend::Buffer* scratch) {
+bool try_grouped_prefill(backend::Stream& s, const GemmParams& p, backend::Buffer* scratch, Status* out_status) {
   using T = gemm_detail::Tile<4, 2, 2, 4, 64, 1>;
-  constexpr int group = 8;
-  static_assert(4096 % (group * T::kBM) == 0 && N % T::kBN == 0 && K % 512 == 0);
-  constexpr int gn = N / T::kBN, gm = 4096 / T::kBM;
   static_assert(T::kBM == 128 && T::kBN == 128 && T::kKB == 64);
-  if (scratch && scratch->valid() && scratch->kind() == backend::MemoryKind::kDevice &&
-      scratch->size() >= size_t(N) * K * sizeof(uint16_t) &&
-      !((reinterpret_cast<uintptr_t>(p.w) | reinterpret_cast<uintptr_t>(scratch->data())) & 15u)) {
-    TS_RETURN_IF_ERROR(TS_LAUNCH(pack_prefill_weights<K>, dim3(N * K / 2048), dim3(256), 0, s, p.w,
-                                 scratch->as<dev::u32x4>()));
-    GemmParams q = p;
-    q.w = scratch->as<uint8_t>();
-    const dim3 packed_grid(4, gn, gm / 4);
-    return TS_LAUNCH((gemm_detail::gemm_kernel<T, PackedPrefillSource<K>, gemm_detail::Epi::kNone, false,
-                                               GroupedShape<N, K>, true>), packed_grid, dim3(256), 0, s, q);
+  if (!scratch || !scratch->valid() || scratch->kind() != backend::MemoryKind::kDevice) return false;
+  const int padded_n = (p.n + 127) & ~127;
+  const size_t need_bytes = static_cast<size_t>(padded_n) * static_cast<size_t>(p.k) * sizeof(uint16_t);
+  if (scratch->size() < need_bytes) return false;
+  if ((reinterpret_cast<uintptr_t>(p.w) | reinterpret_cast<uintptr_t>(scratch->data())) & 15u) return false;
+
+  const unsigned pack_blocks =
+      static_cast<unsigned>((static_cast<size_t>(padded_n) * static_cast<size_t>(p.k)) / 2048u);
+  Status st = TS_LAUNCH(pack_prefill_weights, dim3(pack_blocks), dim3(256), 0, s, p.w,
+                        scratch->as<dev::u32x4>(), p.n, p.k);
+  if (!st.is_ok()) {
+    *out_status = st;
+    return true;
   }
-  const dim3 grid(group, gn, gm / group);
-  return TS_LAUNCH((gemm_detail::gemm_kernel<T, Fp8Source<T>, gemm_detail::Epi::kNone, false,
-                                             GroupedShape<N, K>, true>), grid, dim3(256), 0, s, p);
+  GemmParams q = p;
+  q.w = scratch->as<uint8_t>();
+  const unsigned gn = static_cast<unsigned>(padded_n / T::kBN);
+  const unsigned gm = static_cast<unsigned>(backend::div_up(p.m, T::kBM));
+  const unsigned group = (gm % 4u == 0u) ? 4u : ((gm % 2u == 0u) ? 2u : 1u);
+  const dim3 packed_grid(group, gn, gm / group);
+  *out_status = TS_LAUNCH((gemm_detail::gemm_kernel<T, PackedPrefillSource, gemm_detail::Epi::kNone, false,
+                                                    dev::RuntimeShape, true>),
+                          packed_grid, dim3(256), 0, s, q);
+  return true;
 }
 
 #endif
@@ -2400,6 +2611,7 @@ Status check_call(const Fp8Args& a) {
       return invalid_argument("fp8: gate and up must have the same shape and format");
     if (a.residual) return invalid_argument("fp8: no residual with SwiGLU");
   }
+  if (a.residual && a.sq_relu_clamp > 0.0f) return invalid_argument("fp8: no residual with sq_relu_clamp");
   if (!a.x || !a.y || a.tokens <= 0 || reinterpret_cast<uintptr_t>(a.x) % 16 != 0 || a.ldx < a.w.k || a.ldx % 8 != 0 || a.ldy < a.w.n)
     return invalid_argument("fp8: bad arguments");
   if (a.y_type != DType::kBF16 && a.y_type != DType::kF32) return invalid_argument("fp8: output must be bf16 or f32");
@@ -2643,6 +2855,7 @@ fp8_mma_small_kernel(GemmParams p, const dev::u32x4* x_fp8, const float* x_sc) {
         out_v += __uint_as_float(static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(p.residual)[roff]) << 16);
       }
     }
+    out_v = apply_sq_relu_clamp(out_v, p.sq_relu_clamp);
     const size_t yoff = static_cast<size_t>(row) * p.ldy + col;
     if constexpr (YF32) {
       reinterpret_cast<float*>(p.y)[yoff] = out_v;
@@ -2673,7 +2886,7 @@ fp8_mma_small_kernel(GemmParams p, const dev::u32x4* x_fp8, const float* x_sc) {
         v3 += red[w][r1][c + 1];
       }
       if constexpr (YF32 && !RES) {
-        if (col + 1 < p.n && (p.ldy & 1) == 0) {
+        if (col + 1 < p.n && (p.ldy & 1) == 0 && p.sq_relu_clamp == 0.0f) {
           if (m0 + r0 < p.m) {
             *reinterpret_cast<float2*>(reinterpret_cast<float*>(p.y) + static_cast<size_t>(m0 + r0) * p.ldy + col) =
                 make_float2(v0 * sg0, v1 * sg1);
@@ -2968,6 +3181,7 @@ fp8_mma_gemm_kernel(GemmParams p, const dev::u32x4* x_fp8, const float* x_sc, in
         out_v += __uint_as_float(static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(p.residual)[roff]) << 16);
       }
     }
+    out_v = apply_sq_relu_clamp(out_v, p.sq_relu_clamp);
     const size_t yoff = static_cast<size_t>(row) * p.ldy + col;
     if constexpr (YF32) {
       reinterpret_cast<float*>(p.y)[yoff] = out_v;
@@ -3010,7 +3224,7 @@ template <bool RES, int ROWS_PER_THREAD>
 TS_GLOBAL void TS_LAUNCH_BOUNDS(256)
 fp8_lt_epilogue_bf16_kernel(const uint16_t* raw, uint16_t* y, const uint16_t* residual, const float* x_sc,
                             const float* row_scale, nvfp4_detail::Segments seg, int m, int n, int ld_raw, int ldy,
-                            int ld_res) {
+                            int ld_res, float sq_relu_clamp) {
   const int r0 = static_cast<int>(ts_block_y() * ts_block_dim_y() + ts_thread_y()) * ROWS_PER_THREAD;
   const int c8 = static_cast<int>(ts_block_x() * ts_block_dim_x() + ts_thread_x());
   const int n8 = n >> 3;
@@ -3061,6 +3275,10 @@ fp8_lt_epilogue_bf16_kernel(const uint16_t* raw, uint16_t* y, const uint16_t* re
         v0 += __uint_as_float(rv[i] << 16);
         v1 += __uint_as_float(rv[i] & 0xffff0000u);
       }
+      if (sq_relu_clamp > 0.0f) {
+        v0 = apply_sq_relu_clamp(v0, sq_relu_clamp);
+        v1 = apply_sq_relu_clamp(v1, sq_relu_clamp);
+      }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
       ov[i] = ts_bit_cast<uint32_t>(__floats2bfloat162_rn(v0, v1));
 #else
@@ -3074,35 +3292,33 @@ fp8_lt_epilogue_bf16_kernel(const uint16_t* raw, uint16_t* y, const uint16_t* re
 }
 
 struct Fp8LtKey {
-  int m, n, k, ldd;
-  bool operator==(const Fp8LtKey& o) const { return m == o.m && n == o.n && k == o.k && ldd == o.ldd; }
+  int m, n, k, ldc, ldd, ld_raw;
+  bool res;
+  bool allow_outer_vec;
+  bool operator==(const Fp8LtKey& o) const {
+    return m == o.m && n == o.n && k == o.k && ldc == o.ldc && ldd == o.ldd && ld_raw == o.ld_raw && res == o.res &&
+           allow_outer_vec == o.allow_outer_vec;
+  }
 };
 struct Fp8LtKeyHash {
   size_t operator()(const Fp8LtKey& k) const {
-    return ((static_cast<size_t>(k.m) * 1000003u ^ static_cast<size_t>(k.n)) * 1000003u ^ static_cast<size_t>(k.k)) *
-               1000003u ^
-           static_cast<size_t>(k.ldd);
+    size_t h = static_cast<size_t>(k.m);
+    h = h * 1000003u ^ static_cast<size_t>(k.n);
+    h = h * 1000003u ^ static_cast<size_t>(k.k);
+    h = h * 1000003u ^ static_cast<size_t>(k.ldc);
+    h = h * 1000003u ^ static_cast<size_t>(k.ldd);
+    h = h * 1000003u ^ static_cast<size_t>(k.ld_raw);
+    h = h * 1000003u ^ (static_cast<size_t>(k.res) | (static_cast<size_t>(k.allow_outer_vec) << 1));
+    return h;
   }
 };
 
 struct Fp8LtPlan {
-  cublasLtMatmulDesc_t desc = nullptr;
-  cublasLtMatrixLayout_t layA = nullptr;
-  cublasLtMatrixLayout_t layB = nullptr;
-  cublasLtMatrixLayout_t layD = nullptr;
   cublasLtMatmulAlgo_t algo{};
+  bool outer_vec = false;
+  bool fast_accum = false;
   bool valid = false;
 };
-
-inline void destroy_fp8_lt_plan(Fp8LtPlan& pl) {
-  if (pl.layD) cublasLtMatrixLayoutDestroy(pl.layD);
-  if (pl.layB) cublasLtMatrixLayoutDestroy(pl.layB);
-  if (pl.layA) cublasLtMatrixLayoutDestroy(pl.layA);
-  if (pl.desc) cublasLtMatmulDescDestroy(pl.desc);
-  pl.layD = pl.layB = pl.layA = nullptr;
-  pl.desc = nullptr;
-  pl.valid = false;
-}
 
 struct CublasLtFp8Ctx {
   static constexpr size_t kWsBytes = 32u * 1024u * 1024u;
@@ -3113,11 +3329,6 @@ struct CublasLtFp8Ctx {
   bool init_failed = false;
   std::mutex algo_mu;
   std::unordered_map<Fp8LtKey, Fp8LtPlan, Fp8LtKeyHash> plans;
-
-  ~CublasLtFp8Ctx() {
-    for (auto& kv : plans) destroy_fp8_lt_plan(kv.second);
-    plans.clear();
-  }
 };
 
 CublasLtFp8Ctx* get_cublaslt_fp8_ctx() {
@@ -3179,12 +3390,85 @@ bool try_launch_fp8_cublaslt(backend::Stream& s, const GemmParams& p, const dev:
   if (!ctx) return false;
 
   const bool alias_res = RES && (p.residual == p.y);
-  if (alias_res && static_cast<size_t>(p.m) * static_cast<size_t>(p.n) * 2u > CublasLtFp8Ctx::kTmpYBytes) return false;
-  uint16_t* d_raw = alias_res ? ctx->tmp_y : static_cast<uint16_t*>(p.y);
   const int ld_raw = alias_res ? p.n : p.ldy;
+  const int ldc_ov = RES ? p.ld_residual : p.ldy;
   if ((ld_raw & 7) != 0 || (p.ldy & 7) != 0 || (RES && (p.ld_residual & 7) != 0)) return false;
 
-  const Fp8LtKey key{p.m, p.n, p.k, ld_raw};
+#if defined(TS_HAVE_CUBLASLT) && defined(CUBLAS_VER_MAJOR) && \
+    (CUBLAS_VER_MAJOR > 12 || (CUBLAS_VER_MAJOR == 12 && CUBLAS_VER_MINOR >= 9))
+  const bool allow_outer_vec =
+      p.row_scale != nullptr && p.sq_relu_clamp == 0.0f &&
+      ((reinterpret_cast<uintptr_t>(p.row_scale) | reinterpret_cast<uintptr_t>(d_sc)) & 15u) == 0u &&
+      (!alias_res || p.ld_residual == p.ldy);
+#else
+  const bool allow_outer_vec = false;
+#endif
+
+  cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layD = nullptr, layC = nullptr, layD_raw = nullptr;
+  cublasLtMatmulDesc_t run_desc = nullptr;
+  struct LtCleanup {
+    cublasLtMatrixLayout_t *layA, *layB, *layD, *layC, *layD_raw;
+    cublasLtMatmulDesc_t* desc;
+    ~LtCleanup() {
+      if (*desc) cublasLtMatmulDescDestroy(*desc);
+      if (*layD_raw) cublasLtMatrixLayoutDestroy(*layD_raw);
+      if (*layC) cublasLtMatrixLayoutDestroy(*layC);
+      if (*layD) cublasLtMatrixLayoutDestroy(*layD);
+      if (*layB) cublasLtMatrixLayoutDestroy(*layB);
+      if (*layA) cublasLtMatrixLayoutDestroy(*layA);
+    }
+  } cleanup{&layA, &layB, &layD, &layC, &layD_raw, &run_desc};
+
+  if (cublasLtMatrixLayoutCreate(&layA, CUDA_R_8F_E4M3, p.k, p.n, p.k) != CUBLAS_STATUS_SUCCESS) return false;
+  if (cublasLtMatrixLayoutCreate(&layB, CUDA_R_8F_E4M3, p.k, p.m, p.k) != CUBLAS_STATUS_SUCCESS) return false;
+  if (cublasLtMatrixLayoutCreate(&layD, CUDA_R_16BF, p.n, p.m, p.ldy) != CUBLAS_STATUS_SUCCESS) return false;
+
+  cublasLtMatrixLayout_t layC_ov = layD;
+  if (RES && allow_outer_vec && p.ld_residual != p.ldy) {
+    if (cublasLtMatrixLayoutCreate(&layC, CUDA_R_16BF, p.n, p.m, p.ld_residual) != CUBLAS_STATUS_SUCCESS) return false;
+    layC_ov = layC;
+  }
+  cublasLtMatrixLayout_t layD_fb = layD;
+  if (ld_raw != p.ldy) {
+    if (cublasLtMatrixLayoutCreate(&layD_raw, CUDA_R_16BF, p.n, p.m, ld_raw) != CUBLAS_STATUS_SUCCESS) return false;
+    layD_fb = layD_raw;
+  }
+
+  auto make_desc = [&](bool outer_vec, bool fast_accum) -> cublasLtMatmulDesc_t {
+    cublasLtMatmulDesc_t d = nullptr;
+    if (cublasLtMatmulDescCreate(&d, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return nullptr;
+    const cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+    const int8_t fa = fast_accum ? 1 : 0;
+    bool ok =
+        cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fa, sizeof(fa)) == CUBLAS_STATUS_SUCCESS;
+#if defined(TS_HAVE_CUBLASLT) && defined(CUBLAS_VER_MAJOR) && \
+    (CUBLAS_VER_MAJOR > 12 || (CUBLAS_VER_MAJOR == 12 && CUBLAS_VER_MINOR >= 9))
+    if (ok && outer_vec) {
+      const cublasLtMatmulMatrixScale_t sc_mode = CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F;
+      const void* a_sc_ptr = p.row_scale;
+      const void* b_sc_ptr = d_sc;
+      ok = cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sc_mode, sizeof(sc_mode)) ==
+               CUBLAS_STATUS_SUCCESS &&
+           cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sc_mode, sizeof(sc_mode)) ==
+               CUBLAS_STATUS_SUCCESS &&
+           cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sc_ptr, sizeof(a_sc_ptr)) ==
+               CUBLAS_STATUS_SUCCESS &&
+           cublasLtMatmulDescSetAttribute(d, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sc_ptr, sizeof(b_sc_ptr)) ==
+               CUBLAS_STATUS_SUCCESS;
+    }
+#else
+    (void)outer_vec;
+#endif
+    if (!ok) {
+      cublasLtMatmulDescDestroy(d);
+      return nullptr;
+    }
+    return d;
+  };
+
+  const Fp8LtKey key{p.m, p.n, p.k, ldc_ov, p.ldy, ld_raw, RES, allow_outer_vec};
   Fp8LtPlan plan{};
   bool cached = false;
   {
@@ -3198,16 +3482,6 @@ bool try_launch_fp8_cublaslt(backend::Stream& s, const GemmParams& p, const dev:
   if (!cached) {
     Fp8LtPlan built{};
     do {
-      if (cublasLtMatmulDescCreate(&built.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) break;
-      cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
-      if (cublasLtMatmulDescSetAttribute(built.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)) != CUBLAS_STATUS_SUCCESS)
-        break;
-      if (cublasLtMatmulDescSetAttribute(built.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)) != CUBLAS_STATUS_SUCCESS)
-        break;
-      if (cublasLtMatrixLayoutCreate(&built.layA, CUDA_R_8F_E4M3, p.k, p.n, p.k) != CUBLAS_STATUS_SUCCESS) break;
-      if (cublasLtMatrixLayoutCreate(&built.layB, CUDA_R_8F_E4M3, p.k, p.m, p.k) != CUBLAS_STATUS_SUCCESS) break;
-      if (cublasLtMatrixLayoutCreate(&built.layD, CUDA_R_16BF, p.n, p.m, ld_raw) != CUBLAS_STATUS_SUCCESS) break;
-
       cublasLtMatmulPreference_t pref = nullptr;
       if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) break;
       size_t ws_sz = CublasLtFp8Ctx::kWsBytes;
@@ -3227,26 +3501,30 @@ bool try_launch_fp8_cublaslt(backend::Stream& s, const GemmParams& p, const dev:
       cublasLtMatmulHeuristicResult_t results[kReqAlgos]{};
       int found = 0;
 
-      // Enable FP8 fast accumulation first so Ada/Hopper/Blackwell Tensor Cores can select high-throughput tiles.
-      auto try_heuristic = [&](int8_t fast_accum) -> bool {
-        if (cublasLtMatmulDescSetAttribute(built.desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum,
-                                           sizeof(fast_accum)) != CUBLAS_STATUS_SUCCESS) {
-          return false;
-        }
+      // 4-tier probe: (outer_vec=1, fast_accum=1) -> (1, 0) -> (0, 1) -> (0, 0).
+      auto try_heuristic = [&](bool outer_vec, bool fast_accum) -> bool {
+        cublasLtMatmulDesc_t probe_desc = make_desc(outer_vec, fast_accum);
+        if (!probe_desc) return false;
+        cublasLtMatrixLayout_t c_lay = outer_vec ? layC_ov : layD_fb;
+        cublasLtMatrixLayout_t d_lay = outer_vec ? layD : layD_fb;
         found = 0;
-        const cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(ctx->handle, built.desc, built.layA, built.layB,
-                                                                 built.layD, built.layD, pref, kReqAlgos, results, &found);
+        const cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(ctx->handle, probe_desc, layA, layB, c_lay, d_lay,
+                                                                 pref, kReqAlgos, results, &found);
+        cublasLtMatmulDescDestroy(probe_desc);
         if (st != CUBLAS_STATUS_SUCCESS || found <= 0) return false;
         for (int i = 0; i < found; ++i) {
           if (results[i].state == CUBLAS_STATUS_SUCCESS && results[i].workspaceSize <= CublasLtFp8Ctx::kWsBytes) {
             built.algo = results[i].algo;
+            built.outer_vec = outer_vec;
+            built.fast_accum = fast_accum;
             return true;
           }
         }
         return false;
       };
 
-      if (try_heuristic(1) || try_heuristic(0)) {
+      if ((allow_outer_vec && (try_heuristic(true, true) || try_heuristic(true, false))) ||
+          try_heuristic(false, true) || try_heuristic(false, false)) {
         built.valid = true;
       }
       const cublasStatus_t d_err = cublasLtMatmulPreferenceDestroy(pref);
@@ -3255,21 +3533,36 @@ bool try_launch_fp8_cublaslt(backend::Stream& s, const GemmParams& p, const dev:
       }
     } while (false);
 
-    if (!built.valid) destroy_fp8_lt_plan(built);
     std::lock_guard<std::mutex> lock(ctx->algo_mu);
     auto [it, inserted] = ctx->plans.emplace(key, built);
-    if (!inserted) {
-      destroy_fp8_lt_plan(built);
-    }
+    (void)inserted;
     plan = it->second;
   }
 
   if (!plan.valid) return false;
 
-  float one = 1.0f, zero = 0.0f;
   cudaStream_t cu_stream = static_cast<cudaStream_t>(s.native_handle());
-  if (cublasLtMatmul(ctx->handle, plan.desc, &one, p.w, plan.layA, d_fp8, plan.layB, &zero, d_raw, plan.layD, d_raw,
-                     plan.layD, &plan.algo, ctx->ws, CublasLtFp8Ctx::kWsBytes, cu_stream) != CUBLAS_STATUS_SUCCESS) {
+  run_desc = make_desc(plan.outer_vec, plan.fast_accum);
+  if (!run_desc) return false;
+
+  if (plan.outer_vec) {
+    const float one = 1.0f;
+    const float beta = RES ? 1.0f : 0.0f;
+    const void* c_ptr = RES ? static_cast<const void*>(p.residual) : static_cast<const void*>(p.y);
+    if (cublasLtMatmul(ctx->handle, run_desc, &one, p.w, layA, d_fp8, layB, &beta, c_ptr, layC_ov, p.y, layD,
+                       &plan.algo, ctx->ws, CublasLtFp8Ctx::kWsBytes, cu_stream) != CUBLAS_STATUS_SUCCESS) {
+      return false;
+    }
+    *out_status = Status::ok();
+    return true;
+  }
+
+  if (alias_res && static_cast<size_t>(p.m) * static_cast<size_t>(p.n) * 2u > CublasLtFp8Ctx::kTmpYBytes) return false;
+  uint16_t* d_raw = alias_res ? ctx->tmp_y : static_cast<uint16_t*>(p.y);
+
+  const float one = 1.0f, zero = 0.0f;
+  if (cublasLtMatmul(ctx->handle, run_desc, &one, p.w, layA, d_fp8, layB, &zero, d_raw, layD_fb, d_raw, layD_fb,
+                     &plan.algo, ctx->ws, CublasLtFp8Ctx::kWsBytes, cu_stream) != CUBLAS_STATUS_SUCCESS) {
     return false;
   }
 
@@ -3280,7 +3573,7 @@ bool try_launch_fp8_cublaslt(backend::Stream& s, const GemmParams& p, const dev:
     const dim3 grid(1u, static_cast<uint32_t>(backend::div_up(p.m, 4)));
     *out_status = TS_LAUNCH((fp8_lt_epilogue_bf16_kernel<RES, 1>), grid, block, 0, s, d_raw,
                             static_cast<uint16_t*>(p.y), static_cast<const uint16_t*>(p.residual), d_sc, p.row_scale,
-                            p.seg, p.m, p.n, ld_raw, p.ldy, p.ld_residual);
+                            p.seg, p.m, p.n, ld_raw, p.ldy, p.ld_residual, p.sq_relu_clamp);
   } else {
     // 4 rows/thread -> 4x row_scale reuse and 4x fewer CTAs across wide N (e.g. in_proj N=12288, o_proj N=2048).
     const uint32_t bx = n8 <= 64 ? 64u : (n8 <= 128 ? 128u : 256u);
@@ -3288,7 +3581,7 @@ bool try_launch_fp8_cublaslt(backend::Stream& s, const GemmParams& p, const dev:
                     static_cast<uint32_t>(backend::div_up(p.m, 4)));
     *out_status = TS_LAUNCH((fp8_lt_epilogue_bf16_kernel<RES, 4>), grid, dim3(bx), 0, s, d_raw,
                             static_cast<uint16_t*>(p.y), static_cast<const uint16_t*>(p.residual), d_sc, p.row_scale,
-                            p.seg, p.m, p.n, ld_raw, p.ldy, p.ld_residual);
+                            p.seg, p.m, p.n, ld_raw, p.ldy, p.ld_residual, p.sq_relu_clamp);
   }
   return true;
 }
@@ -3588,6 +3881,7 @@ fp8_wmma_gemm_gfx12_kernel(GemmParams p, const uint8_t* x_fp8, const float* x_sc
           if (m < p.m) {
             float v = acc[i][j][e] * x_sc[m] * wsc;
             if constexpr (kRes) v += dev::load_elem(kY, p.residual, static_cast<size_t>(m) * p.ld_residual + n);
+            v = apply_sq_relu_clamp(v, p.sq_relu_clamp);
             dev::store_elem(kY, p.y, static_cast<size_t>(m) * p.ldy + n, v);
           }
         }
@@ -3668,6 +3962,79 @@ bool try_launch_fp8_wmma_gfx12(backend::Stream& s, const GemmParams& p, Status* 
 }
 #endif
 
+// Portable BF16 GEMV partition shared by CUDA and HIP dual-format paired GEMV kernels.
+// Streams BF16 weights with non-temporal loads while reading shared activations from L2.
+template <int B, int BF16_KS, int WARPS>
+TS_DEVICE void bf16_paired_rows(const uint16_t* w_bf16, int n, int k, const uint16_t* x, int ldx,
+                                int nb, uint16_t* y_bf16, int ld_bf16, int block) {
+  static_assert(WARPS % BF16_KS == 0 && TS_WARP_SIZE == 32);
+  const int lane = static_cast<int>(ts_lane());
+  const int warp = static_cast<int>(ts_warp());
+  const int kslice = warp % BF16_KS;
+  const int unit = warp / BF16_KS;
+  constexpr int kUnits = WARPS / BF16_KS;
+  const int row = block * kUnits + unit;
+  const int live_row = row < n ? row : (n - 1);
+
+  const int total_vec8 = k >> 3;  // k % 64 == 0
+  const int per_slice = (total_vec8 + BF16_KS - 1) / BF16_KS;
+  const int beg = kslice * per_slice;
+  const int end = min(total_vec8, beg + per_slice);
+
+  const dev::u32x4* wrow = reinterpret_cast<const dev::u32x4*>(w_bf16 + static_cast<size_t>(live_row) * k);
+  const uint16_t* xrow[B];
+#pragma unroll
+  for (int b = 0; b < B; ++b) xrow[b] = x + static_cast<size_t>(b < nb ? b : nb - 1) * ldx;
+
+  float acc[B] = {};
+  for (int v = beg + lane; v < end; v += TS_WARP_SIZE) {
+    const dev::u32x4 wv = ts_nt_load(wrow + v);
+    float wf[8];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      wf[2 * j] = dev::from_bf16(wv[j]);
+      wf[2 * j + 1] = dev::from_bf16(wv[j] >> 16);
+    }
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+      const dev::u32x4 xv = reinterpret_cast<const dev::u32x4*>(xrow[b])[v];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        acc[b] = fmaf(wf[2 * j], dev::from_bf16(xv[j]), acc[b]);
+        acc[b] = fmaf(wf[2 * j + 1], dev::from_bf16(xv[j] >> 16), acc[b]);
+      }
+    }
+  }
+  if constexpr (BF16_KS == 1) {
+    if (row >= n) return;
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+      if (b >= nb) break;
+      const float sum = ts_warp_sum(acc[b]);
+      if (lane == 0) y_bf16[static_cast<size_t>(b) * ld_bf16 + row] = static_cast<uint16_t>(dev::to_bf16(sum));
+    }
+    return;
+  } else {
+    TS_SHARED float part[WARPS][B];
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+      const float sum = ts_warp_sum(acc[b]);
+      if (lane == 0) part[warp][b] = sum;
+    }
+    ts_barrier();
+    if (kslice == 0 && lane == 0 && row < n) {
+#pragma unroll
+      for (int b = 0; b < B; ++b) {
+        if (b >= nb) break;
+        float total = 0.0f;
+#pragma unroll
+        for (int j = 0; j < BF16_KS; ++j) total += part[warp + j][b];
+        y_bf16[static_cast<size_t>(b) * ld_bf16 + row] = static_cast<uint16_t>(dev::to_bf16(total));
+      }
+    }
+  }
+}
+
 }  // namespace fp8_detail
 
 #if defined(TS_DEVICE_CUDA)
@@ -3678,6 +4045,198 @@ bool is_blackwell_cuda_arch(const char* arch) {
                   std::strncmp(arch, "sm_12", 5) == 0);
 }
 }  // namespace
+#endif
+
+#if defined(TS_DEVICE_HIP) || defined(TS_DEVICE_CUDA)
+namespace fp8_col_sparse_detail {
+
+// CUDA e4m3x4_to_h2x2 produces unscaled E4M3FN values (scale 1.0f).
+// HIP fp8_detail::e4m3x4_to_h2 produces values scaled by 2^-8 (caller multiplies by 256.0f).
+#if defined(TS_DEVICE_CUDA)
+constexpr float kColSparseWScale = 1.0f;
+#else
+constexpr float kColSparseWScale = 256.0f;
+#endif
+
+struct Scratch {
+  float* acc = nullptr;          // [max_tokens, max_n] zero-initialized
+  uint32_t* done_cnt = nullptr;  // [max_n / 512] zero-initialized
+  int max_tokens = 0;
+  int max_n = 0;
+};
+
+static std::mutex g_mu;
+static std::unordered_map<int, Scratch> g_per_dev;
+
+inline bool stream_is_capturing(backend::Stream& s) {
+#if defined(TS_DEVICE_CUDA)
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  return cudaStreamIsCapturing(static_cast<cudaStream_t>(s.native_handle()), &cap) != cudaSuccess ||
+         cap != cudaStreamCaptureStatusNone;
+#else
+  hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
+  return hipStreamIsCapturing(static_cast<hipStream_t>(s.native_handle()), &cap) != hipSuccess ||
+         cap != hipStreamCaptureStatusNone;
+#endif
+}
+
+inline int current_device_id() {
+  int dev = -1;
+#if defined(TS_DEVICE_CUDA)
+  if (cudaGetDevice(&dev) != cudaSuccess) return -1;
+#else
+  if (hipGetDevice(&dev) != hipSuccess) return -1;
+#endif
+  return dev;
+}
+
+inline void free_dev_ptr(void* p) {
+  if (!p) return;
+#if defined(TS_DEVICE_CUDA)
+  (void)cudaFree(p);
+#else
+  (void)hipFree(p);
+#endif
+}
+
+TS_DEVICE uint32_t ld_col_u32(const uint32_t* ptr) {
+#if defined(TS_DEVICE_CUDA)
+  return __ldcs(ptr);
+#else
+  return ts_nt_load(ptr);
+#endif
+}
+
+// Lossless ReLU^2 activation-sparse GEMV over column-major FP8 [K, N] + per-row FP32 scales[N].
+// 128 threads/CTA (4 warps), 4 contiguous output columns per thread (512 B coalesced burst per active k).
+// Double-buffered SMEM compaction avoids a trailing barrier between 128-element chunks.
+// Self-resetting last-CTA epilogue makes the kernel safe for graph capture replay with no memset launch.
+template <int B>
+TS_GLOBAL void TS_LAUNCH_BOUNDS(128) colmajor_sparse_gemv_kernel(
+    const uint16_t* TS_RESTRICT x, int ldx, const uint8_t* TS_RESTRICT w_col,
+    const float* TS_RESTRICT row_scales, uint16_t* TS_RESTRICT y, int ldy,
+    float* TS_RESTRICT scratch, uint32_t* TS_RESTRICT done_cnt, int n, int k, int k_splits) {
+  static_assert(B >= 1 && B <= 4 && TS_WARP_SIZE == 32);
+  TS_SHARED uint32_t s_warp_cnt[2][4];
+  TS_SHARED uint16_t s_k[2][128];
+  TS_SHARED float s_x[2][B][128];
+  TS_SHARED uint32_t s_is_last;
+
+  const int tid = static_cast<int>(ts_thread_x());
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const uint32_t lane_mask = (1u << lane) - 1u;
+
+  const uint32_t n_tile = ts_block_x();
+  const int k_split = static_cast<int>(ts_block_y());
+  const uint32_t col4 = n_tile * 512u + static_cast<uint32_t>(tid) * 4u;
+
+  const int n_chunks = k >> 7;
+  const size_t n_u32 = static_cast<size_t>(n >> 2);
+  const uint32_t* w_col_u32 = reinterpret_cast<const uint32_t*>(w_col) + static_cast<size_t>(col4 >> 2);
+
+  float acc[B][4] = {};
+  int step = 0;
+  for (int c_idx = k_split; c_idx < n_chunks; c_idx += k_splits, ++step) {
+    const int buf = step & 1;
+    const int k0 = c_idx << 7;
+    uint16_t bits_b[B];
+    bool nz = false;
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+      bits_b[b] = x[static_cast<size_t>(b) * ldx + k0 + tid];
+      if ((bits_b[b] & 0x7fffu) != 0u) nz = true;
+    }
+
+    const uint32_t mask = ts_ballot(nz ? 1 : 0);
+    const uint32_t w_cnt = static_cast<uint32_t>(__popc(mask));
+    const uint32_t w_rank = static_cast<uint32_t>(__popc(mask & lane_mask));
+    if (lane == 0) s_warp_cnt[buf][warp] = w_cnt;
+    ts_barrier();
+
+    uint32_t w_base = 0u;
+    if (warp > 0) w_base += s_warp_cnt[buf][0];
+    if (warp > 1) w_base += s_warp_cnt[buf][1];
+    if (warp > 2) w_base += s_warp_cnt[buf][2];
+    const uint32_t nz_cnt =
+        s_warp_cnt[buf][0] + s_warp_cnt[buf][1] + s_warp_cnt[buf][2] + s_warp_cnt[buf][3];
+    if (nz_cnt == 0u) continue;
+
+    if (nz) {
+      const uint32_t pos = w_base + w_rank;
+      s_k[buf][pos] = static_cast<uint16_t>(tid);
+#pragma unroll
+      for (int b = 0; b < B; ++b) s_x[buf][b][pos] = dev::from_bf16(bits_b[b]);
+    }
+    ts_barrier();
+
+    const uint32_t* w_base_ptr = w_col_u32 + static_cast<size_t>(k0) * n_u32;
+    for (uint32_t i = 0; i < nz_cnt; ++i) {
+      const uint32_t kl = s_k[buf][i];
+      const uint32_t w32 = ld_col_u32(w_base_ptr + static_cast<size_t>(kl) * n_u32);
+      float wf[4];
+#if defined(TS_DEVICE_CUDA)
+      __half2 h0, h1;
+      fp8_cuda_detail::e4m3x4_to_h2x2(w32, h0, h1);
+      const float2 f0 = __half22float2(h0);
+      const float2 f1 = __half22float2(h1);
+      wf[0] = f0.x;
+      wf[1] = f0.y;
+      wf[2] = f1.x;
+      wf[3] = f1.y;
+#else
+      fp8_detail::half2_t h0, h1;
+      fp8_detail::e4m3x4_to_h2(w32, &h0, &h1);
+      wf[0] = static_cast<float>(h0[0]);
+      wf[1] = static_cast<float>(h0[1]);
+      wf[2] = static_cast<float>(h1[0]);
+      wf[3] = static_cast<float>(h1[1]);
+#endif
+#pragma unroll
+      for (int b = 0; b < B; ++b) {
+        const float xv = s_x[buf][b][i];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) acc[b][c] = fmaf(wf[c], xv, acc[b][c]);
+      }
+    }
+  }
+
+#pragma unroll
+  for (int b = 0; b < B; ++b) {
+    float* dst = scratch + static_cast<size_t>(b) * n + col4;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      if (acc[b][c] != 0.0f) atomicAdd(dst + c, acc[b][c]);
+    }
+  }
+  ts_barrier();
+
+  if (tid == 0) {
+    ts_fence_device();
+    const uint32_t ticket = ts_atomic_fetch_add_acq_rel(&done_cnt[n_tile], 1u);
+    s_is_last = (ticket == static_cast<uint32_t>(k_splits - 1)) ? 1u : 0u;
+  }
+  ts_barrier();
+
+  if (s_is_last) {
+    if (tid == 0) ts_atomic_store_release(&done_cnt[n_tile], 0u);
+    float rs[4];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) rs[c] = row_scales[col4 + c] * kColSparseWScale;
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+      float* src = scratch + static_cast<size_t>(b) * n + col4;
+      uint16_t* out = y + static_cast<size_t>(b) * ldy + col4;
+#pragma unroll
+      for (int c = 0; c < 4; ++c) {
+        const uint32_t bits = static_cast<uint32_t>(atomicExch(reinterpret_cast<unsigned int*>(src + c), 0u));
+        out[c] = static_cast<uint16_t>(dev::to_bf16(__uint_as_float(bits) * rs[c]));
+      }
+    }
+  }
+}
+
+}  // namespace fp8_col_sparse_detail
 #endif
 
 #if defined(TS_DEVICE_HIP)
@@ -3773,6 +4332,7 @@ static fp8_detail::GemvParams make_gemv_params(const Fp8Args& a) {
   p.residual = a.residual;
   p.ld_residual = a.ld_residual;
   p.glu = a.glu ? 1 : 0;
+  p.sq_relu_clamp = a.sq_relu_clamp;
   return p;
 }
 
@@ -4037,14 +4597,169 @@ Status try_fp8_hc_packed_mix(backend::Stream& s, const Fp8Args& down, const Matr
 }
 #endif
 
+#if defined(TS_DEVICE_HIP) || defined(TS_DEVICE_CUDA)
+Status fp8_colmajor_sparse_prealloc(backend::Stream& s, int max_tokens, int n) {
+  if (max_tokens < 1 || n <= 0 || (n % 512) != 0)
+    return invalid_argument("fp8_colmajor_sparse_prealloc: need max_tokens >= 1 and n %% 512 == 0");
+  TS_RETURN_IF_ERROR(s.make_current());
+  if (fp8_col_sparse_detail::stream_is_capturing(s))
+    return invalid_argument("fp8_colmajor_sparse_prealloc: cannot allocate during graph capture");
+  const int dev = fp8_col_sparse_detail::current_device_id();
+  if (dev < 0) return device_error("fp8_colmajor_sparse_prealloc: failed to query active device");
+
+  std::lock_guard<std::mutex> lk(fp8_col_sparse_detail::g_mu);
+  auto& sc = fp8_col_sparse_detail::g_per_dev[dev];
+  if (sc.acc && sc.done_cnt && sc.max_tokens >= max_tokens && sc.max_n >= n) return Status::ok();
+
+  const int new_max_tokens = sc.max_tokens > max_tokens ? sc.max_tokens : max_tokens;
+  const int new_max_n = sc.max_n > n ? sc.max_n : n;
+  const size_t acc_bytes = static_cast<size_t>(new_max_tokens) * static_cast<size_t>(new_max_n) * sizeof(float);
+  const size_t done_bytes = static_cast<size_t>(new_max_n / 512) * sizeof(uint32_t);
+
+  void* new_acc = nullptr;
+  void* new_done = nullptr;
+#if defined(TS_DEVICE_CUDA)
+  const cudaStream_t native_s = static_cast<cudaStream_t>(s.native_handle());
+  cudaError_t err = cudaMalloc(&new_acc, acc_bytes);
+  if (err != cudaSuccess) return device_error("fp8_colmajor_sparse_prealloc: cudaMalloc(acc) failed: %s", cudaGetErrorString(err));
+  err = cudaMalloc(&new_done, done_bytes);
+  if (err != cudaSuccess) {
+    (void)cudaFree(new_acc);
+    return device_error("fp8_colmajor_sparse_prealloc: cudaMalloc(done_cnt) failed: %s", cudaGetErrorString(err));
+  }
+  err = cudaMemsetAsync(new_acc, 0, acc_bytes, native_s);
+  if (err == cudaSuccess) err = cudaMemsetAsync(new_done, 0, done_bytes, native_s);
+  if (err != cudaSuccess) {
+    (void)cudaFree(new_acc);
+    (void)cudaFree(new_done);
+    return device_error("fp8_colmajor_sparse_prealloc: cudaMemsetAsync failed: %s", cudaGetErrorString(err));
+  }
+  if (sc.acc || sc.done_cnt) (void)cudaStreamSynchronize(native_s);
+#else
+  const hipStream_t native_s = static_cast<hipStream_t>(s.native_handle());
+  hipError_t err = hipMalloc(&new_acc, acc_bytes);
+  if (err != hipSuccess) return device_error("fp8_colmajor_sparse_prealloc: hipMalloc(acc) failed: %s", hipGetErrorString(err));
+  err = hipMalloc(&new_done, done_bytes);
+  if (err != hipSuccess) {
+    (void)hipFree(new_acc);
+    return device_error("fp8_colmajor_sparse_prealloc: hipMalloc(done_cnt) failed: %s", hipGetErrorString(err));
+  }
+  err = hipMemsetAsync(new_acc, 0, acc_bytes, native_s);
+  if (err == hipSuccess) err = hipMemsetAsync(new_done, 0, done_bytes, native_s);
+  if (err != hipSuccess) {
+    (void)hipFree(new_acc);
+    (void)hipFree(new_done);
+    return device_error("fp8_colmajor_sparse_prealloc: hipMemsetAsync failed: %s", hipGetErrorString(err));
+  }
+  if (sc.acc || sc.done_cnt) (void)hipStreamSynchronize(native_s);
+#endif
+  fp8_col_sparse_detail::free_dev_ptr(sc.acc);
+  fp8_col_sparse_detail::free_dev_ptr(sc.done_cnt);
+  sc.acc = static_cast<float*>(new_acc);
+  sc.done_cnt = static_cast<uint32_t*>(new_done);
+  sc.max_tokens = new_max_tokens;
+  sc.max_n = new_max_n;
+  return Status::ok();
+}
+
+Status try_fp8_colmajor_sparse_gemv(backend::Stream& s, const uint16_t* x, int ldx, const uint8_t* w_col,
+                                    const float* row_scales, uint16_t* y, int ldy, int tokens, int n, int k,
+                                    bool& launched) {
+  launched = false;
+  if (tokens < 1 || tokens > 4 || n <= 0 || k <= 0 || (n % 512) != 0 || (k % 128) != 0 ||
+      !w_col || !row_scales || !x || !y || ldx < k || ldy < n ||
+      static_cast<const void*>(x) == static_cast<const void*>(y) ||
+      ((reinterpret_cast<uintptr_t>(w_col) | reinterpret_cast<uintptr_t>(row_scales)) & 3u) != 0)
+    return Status::ok();
+
+  TS_RETURN_IF_ERROR(s.make_current());
+  const int dev = fp8_col_sparse_detail::current_device_id();
+  if (dev < 0) return Status::ok();
+
+  float* scratch = nullptr;
+  uint32_t* done_cnt = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(fp8_col_sparse_detail::g_mu);
+    auto it = fp8_col_sparse_detail::g_per_dev.find(dev);
+    if (it != fp8_col_sparse_detail::g_per_dev.end() && it->second.acc && it->second.done_cnt &&
+        it->second.max_tokens >= tokens && it->second.max_n >= n) {
+      scratch = it->second.acc;
+      done_cnt = it->second.done_cnt;
+    }
+  }
+  if (!scratch || !done_cnt) {
+    if (fp8_col_sparse_detail::stream_is_capturing(s)) return Status::ok();
+    const Status alloc_st = fp8_colmajor_sparse_prealloc(s, 4, n);
+    if (!alloc_st.is_ok()) {
+      TS_LOG_WARN("try_fp8_colmajor_sparse_gemv: scratch alloc failed: %s", alloc_st.message().c_str());
+      return Status::ok();
+    }
+    std::lock_guard<std::mutex> lk(fp8_col_sparse_detail::g_mu);
+    auto it = fp8_col_sparse_detail::g_per_dev.find(dev);
+    if (it == fp8_col_sparse_detail::g_per_dev.end() || !it->second.acc || !it->second.done_cnt ||
+        it->second.max_tokens < tokens || it->second.max_n < n)
+      return Status::ok();
+    scratch = it->second.acc;
+    done_cnt = it->second.done_cnt;
+  }
+
+  const unsigned n_tiles = static_cast<unsigned>(n / 512);
+  const int k_splits = (k >= 8192) ? 32 : 16;
+  const dim3 grid(n_tiles, static_cast<unsigned>(k_splits));
+  const dim3 block(128);
+  Status st;
+  if (tokens == 1)
+    st = TS_LAUNCH((fp8_col_sparse_detail::colmajor_sparse_gemv_kernel<1>), grid, block, 0, s,
+                   x, ldx, w_col, row_scales, y, ldy, scratch, done_cnt, n, k, k_splits);
+  else if (tokens == 2)
+    st = TS_LAUNCH((fp8_col_sparse_detail::colmajor_sparse_gemv_kernel<2>), grid, block, 0, s,
+                   x, ldx, w_col, row_scales, y, ldy, scratch, done_cnt, n, k, k_splits);
+  else if (tokens == 3)
+    st = TS_LAUNCH((fp8_col_sparse_detail::colmajor_sparse_gemv_kernel<3>), grid, block, 0, s,
+                   x, ldx, w_col, row_scales, y, ldy, scratch, done_cnt, n, k, k_splits);
+  else
+    st = TS_LAUNCH((fp8_col_sparse_detail::colmajor_sparse_gemv_kernel<4>), grid, block, 0, s,
+                   x, ldx, w_col, row_scales, y, ldy, scratch, done_cnt, n, k, k_splits);
+  TS_RETURN_IF_ERROR(st);
+  launched = true;
+  return Status::ok();
+}
+
+Status try_fp8_bf16_paired_gemv(backend::Stream& s, const Fp8Args& a, const MatrixDesc& bf16, uint16_t* y_bf16,
+                                int ld_bf16, bool& launched) {
+  launched = false;
+  if (a.tokens < 1 || a.tokens > 8 || a.glu || a.residual || a.sq_relu_clamp != 0.0f ||
+      a.y_type != kernels::dense::DType::kBF16 ||
+      a.w.format != MatrixFormat::kFP8 || !a.w.scales ||
+      bf16.format != MatrixFormat::kBF16 || (bf16.ld != 0 && bf16.ld != bf16.k) ||
+      a.w.k != bf16.k || a.w.k <= 0 || (a.w.k % 64) != 0 ||
+      a.w.n <= 0 || bf16.n <= 0 || !a.w.data || !bf16.data || !a.x || !a.y || !y_bf16 ||
+      static_cast<const void*>(a.y) == static_cast<const void*>(y_bf16) ||
+      static_cast<const void*>(a.y) == static_cast<const void*>(a.x) ||
+      static_cast<const void*>(y_bf16) == static_cast<const void*>(a.x) ||
+      a.ldx < a.w.k || (a.ldx % 8) != 0 || a.ldy < a.w.n || ld_bf16 < bf16.n ||
+      ((reinterpret_cast<uintptr_t>(a.x) | reinterpret_cast<uintptr_t>(a.w.data) |
+        reinterpret_cast<uintptr_t>(bf16.data)) & 15u) != 0)
+    return Status::ok();
+
+  TS_RETURN_IF_ERROR(fp8_detail::check_call(a));
+  TS_RETURN_IF_ERROR(check_matrix(bf16, "paired bf16"));
+  const auto p = make_gemv_params(a);
+  const auto* w_bf16 = static_cast<const uint16_t*>(bf16.data);
+#if defined(TS_DEVICE_CUDA)
+  if (!is_blackwell_cuda_arch(device_arch(s))) return Status::ok();
+  TS_RETURN_IF_ERROR(fp8_cuda_detail::launch_fp8_bf16_paired_cuda(s, p, w_bf16, bf16.n, y_bf16, ld_bf16));
+#else
+  TS_RETURN_IF_ERROR(fp8_detail::launch_fp8_bf16_paired_hip(s, p, w_bf16, bf16.n, y_bf16, ld_bf16));
+#endif
+  launched = true;
+  return Status::ok();
+}
+#endif
+
 Status fp8_gemv(backend::Stream& s, const Fp8Args& a) {
   TS_RETURN_IF_ERROR(fp8_detail::check_call(a));
   if (a.tokens > kFp8GemvMax) return invalid_argument("fp8: %d rows on decode kernel (max %d)", a.tokens, kFp8GemvMax);
-#if defined(TS_DEVICE_CUDA)
-  if (!a.glu && a.tokens >= 4 && (a.w.k % 64 == 0) && is_blackwell_cuda_arch(device_arch(s))) {
-    return fp8_gemm(s, a);
-  }
-#endif
   auto p = make_gemv_params(a);
 #if !defined(TS_DEVICE_CUDA)
   const bool is_strix = std::strcmp(device_arch(s), "gfx1151") == 0;
@@ -4104,6 +4819,7 @@ Status fp8_gemm(backend::Stream& s, const Fp8Args& a) {
   p.m_first = static_cast<int64_t>(p.m) * 2 < static_cast<int64_t>(p.n) * (p.glu ? 2 : 1);
   p.seg = nvfp4_detail::segments_of(a.w);
   p.row_scale = static_cast<const float*>(a.w.scales);
+  p.sq_relu_clamp = a.sq_relu_clamp;
   if (a.glu) {
     p.seg_up = nvfp4_detail::segments_of(a.w_up);
     p.row_scale_up = static_cast<const float*>(a.w_up.scales);
@@ -4123,13 +4839,6 @@ Status fp8_gemm(backend::Stream& s, const Fp8Args& a) {
   }
 #endif
 #if defined(TS_DEVICE_HIP)
-  if (p.m == 4096 && p.ldx == p.k && p.ldy == p.n && !p.glu && !p.residual && p.row_scale &&
-      p.y_type == dev::DType::kBF16 && std::strcmp(device_arch(s), "gfx1151") == 0) {
-    if (p.k == 2048 && p.n == 12288) return fp8_detail::grouped_prefill<12288, 2048>(s, p, a.fp8_prefill_scratch);
-    if (p.k == 2048 && p.n == 9216) return fp8_detail::grouped_prefill<9216, 2048>(s, p, a.fp8_prefill_scratch);
-    if (p.k == 4096 && p.n == 2048) return fp8_detail::grouped_prefill<2048, 4096>(s, p, a.fp8_prefill_scratch);
-    if (p.k == 512 && p.n == 2048) return fp8_detail::grouped_prefill<2048, 512>(s, p, a.fp8_prefill_scratch);
-  }
   if (p.m == 4096 && p.n == 256 && p.k == 8192 && p.ldx == 8192 && p.ldy == 256 &&
       !p.glu && !p.residual && p.row_scale && !p.m_first && p.y_type == dev::DType::kBF16 &&
       std::strcmp(device_arch(s), "gfx1151") == 0) {
@@ -4144,6 +4853,12 @@ Status fp8_gemm(backend::Stream& s, const Fp8Args& a) {
     return gemm_detail::launch_one<T, fp8_detail::Fp8Source<T>, gemm_detail::Epi::kNone, false,
                                    dev::RuntimeShape>(s, p);
   }
+  if (a.fp8_prefill_scratch && p.m >= 512 && (p.k % 64) == 0 &&
+      p.y_type == dev::DType::kBF16 && !p.glu && !p.residual &&
+      std::strcmp(device_arch(s), "gfx1151") == 0) {
+    Status grouped_st;
+    if (fp8_detail::try_grouped_prefill(s, p, a.fp8_prefill_scratch, &grouped_st)) return grouped_st;
+  }
 #endif
   if (p.m <= gemm_detail::SmallTile::kBM && p.k % gemm_detail::SmallTile::kKB == 0)
     return gemm_detail::launch<gemm_detail::SmallTile, dev::RuntimeShape, fp8_detail::Fp8Source<gemm_detail::SmallTile>>(s, p);
@@ -4153,45 +4868,89 @@ Status fp8_gemm(backend::Stream& s, const Fp8Args& a) {
 void fp8_warm_cublaslt() {
 #if defined(TS_DEVICE_CUDA) && defined(TS_HAVE_CUBLASLT)
   if (auto* ctx = fp8_detail::get_cublaslt_fp8_ctx()) {
-    // Trigger one tiny E4M3 cuBLASLt matmul so handle/workspace/FP8 module load finishes during model load.
-    cublasLtMatmulDesc_t desc = nullptr;
+    // Trigger tiny E4M3 cuBLASLt matmuls (OUTER_VEC_32F and fallback) so FP8 cubin init finishes during model load.
     cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layD = nullptr;
     cublasLtMatmulPreference_t pref = nullptr;
-    if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS) {
+    const size_t ws_sz = fp8_detail::CublasLtFp8Ctx::kWsBytes;
+    if (cublasLtMatrixLayoutCreate(&layA, CUDA_R_8F_E4M3, 256, 256, 256) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&layB, CUDA_R_8F_E4M3, 256, 256, 256) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&layD, CUDA_R_16BF, 256, 256, 256) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_sz, sizeof(ws_sz)) ==
+            CUBLAS_STATUS_SUCCESS) {
       const cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
       const int8_t fast_accum = 1;
-      const bool attrs_ok =
-          cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)) == CUBLAS_STATUS_SUCCESS &&
-          cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)) == CUBLAS_STATUS_SUCCESS &&
-          cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum, sizeof(fast_accum)) ==
-              CUBLAS_STATUS_SUCCESS;
-      const size_t ws_sz = fp8_detail::CublasLtFp8Ctx::kWsBytes;
-      if (attrs_ok &&
-          cublasLtMatrixLayoutCreate(&layA, CUDA_R_8F_E4M3, 256, 256, 256) == CUBLAS_STATUS_SUCCESS &&
-          cublasLtMatrixLayoutCreate(&layB, CUDA_R_8F_E4M3, 256, 256, 256) == CUBLAS_STATUS_SUCCESS &&
-          cublasLtMatrixLayoutCreate(&layD, CUDA_R_16BF, 256, 256, 256) == CUBLAS_STATUS_SUCCESS &&
-          cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS &&
-          cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_sz, sizeof(ws_sz)) ==
-              CUBLAS_STATUS_SUCCESS) {
-        cublasLtMatmulHeuristicResult_t res{};
-        int returned = 0;
-        if (cublasLtMatmulAlgoGetHeuristic(ctx->handle, desc, layA, layB, layD, layD, pref, 1, &res, &returned) ==
+      const float alpha = 1.0f, beta = 0.0f;
+      uint8_t* base_ptr = reinterpret_cast<uint8_t*>(ctx->tmp_y);
+      const uint8_t* a_ptr = base_ptr;
+      const uint8_t* b_ptr = base_ptr + 65536;
+      uint16_t* d_ptr = ctx->tmp_y + 65536;
+      bool launched = false;
+
+      auto run_warm = [&](bool outer_vec) {
+        cublasLtMatmulDesc_t desc = nullptr;
+        if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return;
+        bool attrs_ok =
+            cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)) ==
                 CUBLAS_STATUS_SUCCESS &&
-            returned > 0) {
-          const float alpha = 1.0f, beta = 0.0f;
-          const uint8_t* a_ptr = reinterpret_cast<const uint8_t*>(ctx->tmp_y);
-          const uint8_t* b_ptr = a_ptr + 65536;
-          uint16_t* d_ptr = ctx->tmp_y + 65536;
-          const cublasStatus_t mm_err =
-              cublasLtMatmul(ctx->handle, desc, &alpha, a_ptr, layA, b_ptr, layB, &beta, d_ptr, layD, d_ptr, layD,
-                             &res.algo, ctx->ws, ws_sz, nullptr);
-          if (mm_err != CUBLAS_STATUS_SUCCESS) {
-            TS_LOG_WARN("fp8_warm_cublaslt: cublasLtMatmul failed (%d)", static_cast<int>(mm_err));
+            cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)) ==
+                CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum, sizeof(fast_accum)) ==
+                CUBLAS_STATUS_SUCCESS;
+#if defined(TS_HAVE_CUBLASLT) && defined(CUBLAS_VER_MAJOR) && \
+    (CUBLAS_VER_MAJOR > 12 || (CUBLAS_VER_MAJOR == 12 && CUBLAS_VER_MINOR >= 9))
+        if (attrs_ok && outer_vec) {
+          uint8_t* sc_base = base_ptr + 262144;
+          const void* a_sc_ptr = sc_base;
+          const void* b_sc_ptr = sc_base + 1024;
+          const cudaError_t z_err = cudaMemsetAsync(sc_base, 0, 2048, nullptr);
+          if (z_err != cudaSuccess) {
+            TS_LOG_WARN("fp8_warm_cublaslt: cudaMemsetAsync failed: %s", cudaGetErrorString(z_err));
           }
-          const cudaError_t sync_err = cudaStreamSynchronize(nullptr);
-          if (sync_err != cudaSuccess) {
-            TS_LOG_WARN("fp8_warm_cublaslt: cudaStreamSynchronize failed: %s", cudaGetErrorString(sync_err));
+          const cublasLtMatmulMatrixScale_t sc_mode = CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F;
+          attrs_ok =
+              cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sc_mode, sizeof(sc_mode)) ==
+                  CUBLAS_STATUS_SUCCESS &&
+              cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sc_mode, sizeof(sc_mode)) ==
+                  CUBLAS_STATUS_SUCCESS &&
+              cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sc_ptr, sizeof(a_sc_ptr)) ==
+                  CUBLAS_STATUS_SUCCESS &&
+              cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sc_ptr, sizeof(b_sc_ptr)) ==
+                  CUBLAS_STATUS_SUCCESS;
+        }
+#else
+        (void)outer_vec;
+#endif
+        if (attrs_ok) {
+          cublasLtMatmulHeuristicResult_t res{};
+          int returned = 0;
+          if (cublasLtMatmulAlgoGetHeuristic(ctx->handle, desc, layA, layB, layD, layD, pref, 1, &res, &returned) ==
+                  CUBLAS_STATUS_SUCCESS &&
+              returned > 0 && res.state == CUBLAS_STATUS_SUCCESS && res.workspaceSize <= ws_sz) {
+            const cublasStatus_t mm_err =
+                cublasLtMatmul(ctx->handle, desc, &alpha, a_ptr, layA, b_ptr, layB, &beta, d_ptr, layD, d_ptr, layD,
+                               &res.algo, ctx->ws, ws_sz, nullptr);
+            if (mm_err != CUBLAS_STATUS_SUCCESS) {
+              TS_LOG_WARN("fp8_warm_cublaslt: cublasLtMatmul(outer_vec=%d) failed (%d)", outer_vec ? 1 : 0,
+                          static_cast<int>(mm_err));
+            } else {
+              launched = true;
+            }
           }
+        }
+        cublasLtMatmulDescDestroy(desc);
+      };
+
+#if defined(TS_HAVE_CUBLASLT) && defined(CUBLAS_VER_MAJOR) && \
+    (CUBLAS_VER_MAJOR > 12 || (CUBLAS_VER_MAJOR == 12 && CUBLAS_VER_MINOR >= 9))
+      run_warm(true);
+#endif
+      run_warm(false);
+
+      if (launched) {
+        const cudaError_t sync_err = cudaStreamSynchronize(nullptr);
+        if (sync_err != cudaSuccess) {
+          TS_LOG_WARN("fp8_warm_cublaslt: cudaStreamSynchronize failed: %s", cudaGetErrorString(sync_err));
         }
       }
     }
@@ -4199,7 +4958,6 @@ void fp8_warm_cublaslt() {
     if (layD) cublasLtMatrixLayoutDestroy(layD);
     if (layB) cublasLtMatrixLayoutDestroy(layB);
     if (layA) cublasLtMatrixLayoutDestroy(layA);
-    if (desc) cublasLtMatmulDescDestroy(desc);
   }
 #endif
 }

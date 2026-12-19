@@ -6,7 +6,7 @@ target_link_libraries(twostroke_family PUBLIC twostroke_lm twostroke_weights)
 add_library(twostroke_family_blocks STATIC qwen3_blocks.cpp)
 target_link_libraries(twostroke_family_blocks PUBLIC twostroke_family twostroke_lm_adapters)
 if(TWOSTROKE_ENABLE_GPU OR TWOSTROKE_ENABLE_METAL)
-  add_library(twostroke_family_builtin STATIC builtin.cpp qwen3_blocks.cpp qwen3_5.cpp qwen4_moe.cpp minicpm5_moe.cpp nanbeige.cpp gemma4.cpp sensenova_loop.cpp inkling2.cpp)  # as twostroke_lm_blocks: not twostroke_family_blocks
+  add_library(twostroke_family_builtin STATIC builtin.cpp qwen3_blocks.cpp qwen3_5.cpp qwen4_moe.cpp minicpm5_moe.cpp nemochonk_moe.cpp nanbeige.cpp gemma4.cpp sensenova_loop.cpp inkling2.cpp)  # as twostroke_lm_blocks: not twostroke_family_blocks
   target_link_libraries(twostroke_family_builtin PUBLIC twostroke_family twostroke_lm_blocks twostroke_model twostroke_vision twostroke_constrain twostroke_spec)
 endif()
 

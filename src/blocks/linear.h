@@ -33,6 +33,7 @@ struct LinearArgs {
   int ldy = 0;                  // >= n
   const void* residual = nullptr;  // [tokens][ld_residual] of y_type, added before the rounding; may be y
   int ld_residual = 0;
+  float sq_relu_clamp = 0.0f;      // >0: fuse clamped squared-ReLU (max(0, c*tanh(v/c))^2) into FP8 epilogue
   LinearPath path = LinearPath::kAuto;
 #if defined(TWOSTROKE_HAVE_HIP)
   // Optional device workspace, disjoint from all operands and exclusively available on the launch stream.

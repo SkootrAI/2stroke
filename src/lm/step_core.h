@@ -202,6 +202,7 @@ class StepCore {
                              std::vector<std::vector<int32_t>>* out_ids, std::vector<uint32_t>* out_errs);
   Status enqueue_speculate(int k, int kv_len, bool greedy);
   Result<backend::Graph*> spec_graph(int k, int kv_len, bool greedy);
+  Result<backend::Graph*> mtp_sync_graph(int mt, int kv_len);
   Status enqueue_spec_draft(int k, int kv_len, bool greedy);
   Status enqueue_spec_verify(int k, int kv_len, bool greedy);
   Result<backend::Graph*> spec_draft_graph(int k, int kv_len, bool greedy);
@@ -254,6 +255,7 @@ class StepCore {
   std::unique_ptr<backend::Stream> stream_;
   std::map<std::pair<int, int>, std::unique_ptr<backend::Graph>> graphs_;
   std::map<std::tuple<int, int, int>, std::unique_ptr<backend::Graph>> spec_graphs_;
+  std::map<std::pair<int, int>, std::unique_ptr<backend::Graph>> mtp_sync_graphs_;
   std::map<std::tuple<int, int, int, int>, std::unique_ptr<backend::Graph>> verify_graphs_;
   std::map<std::tuple<int, int, int>, std::unique_ptr<backend::Graph>> spec_draft_graphs_;
   std::map<std::tuple<int, int, int>, std::unique_ptr<backend::Graph>> spec_verify_graphs_;

@@ -8,9 +8,11 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <random>
 #include <set>
 
@@ -363,6 +365,680 @@ bool same_format(const MatrixFormat& a, const MatrixFormat& b) {
          name(a.input_scale) == name(b.input_scale);
 }
 
+bool is_opt1_quant(const std::string& q) {
+  return q == "opt1" || q == "nemochonk-opt1";
+}
+
+bool ends_with(std::string_view s, std::string_view suf) {
+  return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+}
+
+bool starts_with(std::string_view s, std::string_view pre) {
+  return s.size() >= pre.size() && s.compare(0, pre.size(), pre) == 0;
+}
+
+inline float load_bf16_or_f32(const uint8_t* data, StDType dt, size_t idx) {
+  if (dt == StDType::kBF16) {
+    uint16_t b = 0;
+    std::memcpy(&b, data + idx * 2, 2);
+    const uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+  }
+  float f = 0.0f;
+  std::memcpy(&f, data + idx * 4, 4);
+  return f;
+}
+
+inline uint16_t f32_to_f16_bits(float f) {
+  uint32_t u = 0;
+  std::memcpy(&u, &f, 4);
+  const uint32_t sign = (u >> 16) & 0x8000u;
+  const uint32_t exp = (u >> 23) & 0xffu;
+  const uint32_t mant = u & 0x7fffffu;
+  if (exp == 0xffu) return static_cast<uint16_t>(sign | 0x7c00u | (mant ? 0x0200u : 0u));
+  int e = static_cast<int>(exp) - 127 + 15;
+  if (e >= 31) return static_cast<uint16_t>(sign | 0x7bffu);
+  if (e <= 0) {
+    if (e < -10) return static_cast<uint16_t>(sign);
+    const uint32_t m = mant | 0x800000u;
+    const int shift = 14 - e;
+    const uint32_t half = (m + (1u << (shift - 1)) - 1u + ((m >> shift) & 1u)) >> shift;
+    return static_cast<uint16_t>(sign | half);
+  }
+  const uint32_t r = mant + 0x0fffu + ((mant >> 13) & 1u);
+  if (r & 0x800000u) {
+    ++e;
+    if (e >= 31) return static_cast<uint16_t>(sign | 0x7bffu);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(e) << 10));
+  }
+  return static_cast<uint16_t>(sign | (static_cast<uint32_t>(e) << 10) | (r >> 13));
+}
+
+inline float e4m3fn_mag_to_f32(uint32_t code7) {
+  const uint32_t e = (code7 >> 3) & 0xfu;
+  const uint32_t m = code7 & 0x7u;
+  if (e == 0) return std::ldexp(static_cast<float>(m), -9);
+  return std::ldexp(1.0f + static_cast<float>(m) * 0.125f, static_cast<int>(e) - 7);
+}
+
+inline uint8_t f32_to_e4m3fn(float v, const float e4m3_vals[127]) {
+  const uint8_t sign = (v < 0.0f) ? 0x80u : 0x00u;
+  const float av = std::fabs(v);
+  const float* it = std::lower_bound(e4m3_vals, e4m3_vals + 127, av);
+  int idx = static_cast<int>(it - e4m3_vals);
+  if (idx >= 127) idx = 126;
+  else if (idx > 0 && (av - e4m3_vals[idx - 1]) < (e4m3_vals[idx] - av)) --idx;
+  return static_cast<uint8_t>(sign | static_cast<uint8_t>(idx));
+}
+
+bool is_nemochonk_opt1_fp8_linear(const std::string& name) {
+  if (!ends_with(name, ".weight")) return false;
+  if (starts_with(name, "vision_encoder.") || starts_with(name, "patch_merger.") ||
+      starts_with(name, "vision_language_adapter.") || starts_with(name, "pre_mm_projector_norm.")) {
+    return false;
+  }
+  if (name == "mtp_linear.weight") return true;
+  if (ends_with(name, ".attention.wq.weight") || ends_with(name, ".attention.wk.weight") ||
+      ends_with(name, ".attention.wv.weight") || ends_with(name, ".attention.wo_gate.weight") ||
+      ends_with(name, ".attention.wo.weight")) {
+    return true;
+  }
+  if (ends_with(name, ".ffn.ffn.w1.weight") || ends_with(name, ".ffn.ffn.w2.weight")) return true;
+  if (ends_with(name, ".shared_experts.w1.weight") || ends_with(name, ".shared_experts.w2.weight")) return true;
+  if (ends_with(name, ".routed_expert_down_proj.weight") || ends_with(name, ".routed_expert_up_proj.weight")) {
+    return true;
+  }
+  return false;
+}
+
+bool is_nemochonk_opt1_q8_0_vision(const std::string& name) {
+  if (starts_with(name, "vision_encoder.transformer.layers.")) {
+    return ends_with(name, ".attention.wq.weight") || ends_with(name, ".attention.wk.weight") ||
+           ends_with(name, ".attention.wv.weight") || ends_with(name, ".attention.wo.weight") ||
+           ends_with(name, ".feed_forward.w1.weight") || ends_with(name, ".feed_forward.w2.weight") ||
+           ends_with(name, ".feed_forward.w3.weight");
+  }
+  return name == "patch_merger.merging_layer.weight" || name == "vision_language_adapter.w_in.weight" ||
+         name == "vision_language_adapter.w_out.weight";
+}
+
+enum class Opt1Op : uint8_t {
+  kCopy = 0,
+  kQ8_0,
+  kFp8Codes,
+  kFp8Scales,
+  kNvfp4Codes,
+  kNvfp4Scales,
+  kNvfp4Scale2,
+  kStackExperts,
+};
+
+struct Opt1Item {
+  std::string name;
+  StDType dtype = StDType::kU8;
+  std::vector<int64_t> shape;
+  uint64_t offset = 0;
+  uint64_t nbytes = 0;
+  Opt1Op op = Opt1Op::kCopy;
+  const StTensor* src = nullptr;
+  std::vector<const StTensor*> stack_srcs;
+};
+
+struct Opt1Layout {
+  PackLayout base;
+  std::vector<Opt1Item> items;
+};
+
+Result<Opt1Layout> make_nemochonk_opt1_layout(const HfFolder& folder, const HfModel& model, const PackOptions& o) {
+  if (model.family != "nemochonk_moe") {
+    return invalid_argument("quantization '%s' is only supported for nemochonk_moe (found '%s')",
+                            o.quantization.c_str(), model.family.c_str());
+  }
+  Opt1Layout ol;
+  PackLayout& l = ol.base;
+  TS_RETURN_IF_ERROR(add_texts(folder, o, &l));
+
+  l.manifest.packer = std::string("2stroke v") + kVersion;
+  l.manifest.family = model.family;
+  l.manifest.name = o.name;
+  l.manifest.repo = o.repo;
+  l.manifest.revision = o.revision.empty() ? folder.cache_revision() : o.revision;
+  l.manifest.quantization =
+      "nemochonk-opt1 (mxfp4-experts, nvfp4-middle-linear, fp8-sensitive, q8_0-embed-head, q8_0-vision)";
+  for (const HfShard& s : folder.shard_files()) l.manifest.files.push_back({s.name, s.bytes, std::string(64, '0')});
+  auto parsed = sw2_parse_manifest(sw2_manifest_json(l.manifest));
+  if (!parsed.is_ok()) return parsed.status().with_context("manifest");
+
+  const TensorList& tl = folder.tensors();
+  std::set<const StTensor*> consumed;
+
+  auto push_item = [&](Opt1Item it) { ol.items.push_back(std::move(it)); };
+
+  // 1. Plan items first: tok_embeddings (Q8_0), norm.weight (BF16/F32), output (Q8_0 if untied).
+  auto add_q8_0_plan = [&](const StTensor* src) -> Status {
+    if (!src) return internal_error("opt1: missing plan tensor");
+    consumed.insert(src);
+    if (src->dtype == StDType::kU8 && src->shape.size() == 3 && src->shape[2] == 34) {
+      Opt1Item it;
+      it.name = src->name;
+      it.dtype = src->dtype;
+      it.shape = src->shape;
+      it.nbytes = src->nbytes;
+      it.op = Opt1Op::kCopy;
+      it.src = src;
+      push_item(std::move(it));
+      return Status::ok();
+    }
+    if ((src->dtype != StDType::kBF16 && src->dtype != StDType::kF32) || src->shape.size() != 2 ||
+        (src->shape[1] % 32) != 0) {
+      return invalid_argument("opt1: cannot Q8_0 quantize '%s' %s", src->name.c_str(), src->describe().c_str());
+    }
+    Opt1Item it;
+    it.name = src->name;
+    it.dtype = StDType::kU8;
+    it.shape = {src->shape[0], src->shape[1] / 32, 34};
+    it.nbytes = static_cast<uint64_t>(src->shape[0]) * static_cast<uint64_t>(src->shape[1] / 32) * 34u;
+    it.op = Opt1Op::kQ8_0;
+    it.src = src;
+    push_item(std::move(it));
+    return Status::ok();
+  };
+
+  const PlanItem* emb_pi = model.plan.find(TensorRole::kEmbedding, -1, TensorPart::kValues);
+  const PlanItem* norm_pi = model.plan.find(TensorRole::kFinalNorm, -1, TensorPart::kValues);
+  const PlanItem* head_pi = model.plan.find(TensorRole::kHead, -1, TensorPart::kValues);
+  if (!emb_pi || !emb_pi->src || !norm_pi || !norm_pi->src)
+    return internal_error("opt1: plan missing tok_embeddings or norm.weight");
+  TS_RETURN_IF_ERROR(add_q8_0_plan(emb_pi->src));
+  {
+    consumed.insert(norm_pi->src);
+    Opt1Item it;
+    it.name = norm_pi->src->name;
+    it.dtype = norm_pi->src->dtype;
+    it.shape = norm_pi->src->shape;
+    it.nbytes = norm_pi->src->nbytes;
+    it.op = Opt1Op::kCopy;
+    it.src = norm_pi->src;
+    push_item(std::move(it));
+  }
+  if (!model.tied_head) {
+    if (!head_pi || !head_pi->src) return internal_error("opt1: plan missing output.weight");
+    TS_RETURN_IF_ERROR(add_q8_0_plan(head_pi->src));
+  }
+
+  // 2. Remaining tensors: stack per-expert MXFP4 into 3D [E, out, in/2], quantize eligible linears to FP8,
+  //    drop optional .qscale_weight, keep all other tensors verbatim.
+  std::vector<Opt1Item> rest;
+  const NemoChonkConfig& nc = model.nemochonk;
+  const int64_t E = nc.num_experts;
+
+  // Detect prefixes that have per-expert MXFP4 tensors "<prefix>experts.0.w1.weight".
+  std::vector<std::string> moe_prefixes;
+  for (const StTensor& t : tl.all()) {
+    const std::string tag = "experts.0.w1.weight";
+    if (ends_with(t.name, tag)) {
+      moe_prefixes.push_back(t.name.substr(0, t.name.size() - tag.size()));
+    }
+  }
+  for (const std::string& pfx : moe_prefixes) {
+    const char* suffixes[4] = {"w1.weight", "w1.weight_scale", "w2.weight", "w2.weight_scale"};
+    for (const char* suf : suffixes) {
+      std::vector<const StTensor*> parts;
+      parts.reserve(static_cast<size_t>(E));
+      uint64_t total_b = 0;
+      for (int64_t e = 0; e < E; ++e) {
+        const std::string nm = pfx + "experts." + std::to_string(e) + "." + suf;
+        const StTensor* st = tl.find(nm);
+        if (!st || st->shape.size() != 2 || st->dtype != StDType::kU8)
+          return invalid_argument("opt1: missing or invalid expert tensor '%s'", nm.c_str());
+        consumed.insert(st);
+        parts.push_back(st);
+        total_b += st->nbytes;
+      }
+      Opt1Item it;
+      it.name = pfx + "experts." + suf;
+      it.dtype = StDType::kU8;
+      it.shape = {E, parts[0]->shape[0], parts[0]->shape[1]};
+      it.nbytes = total_b;
+      it.op = Opt1Op::kStackExperts;
+      it.stack_srcs = std::move(parts);
+      rest.push_back(std::move(it));
+    }
+  }
+
+  // Build physical layer metadata from hybrid_layer_pattern so opt1 can identify
+  // edge layers (first 2 and last 2 physical layers, i.e. 0, 1, 42, 43 on 44-layer NemoChonk) and MQA layers.
+  struct PhysLayerMeta {
+    int phys_idx = -1;
+    bool is_mqa = false;
+  };
+  std::map<int, PhysLayerMeta> pat_to_phys;
+  int total_phys_layers = 0;
+  {
+    const std::string& pat = nc.hybrid_layer_pattern;
+    for (size_t pi = 0; pi < pat.size();) {
+      const char ch = pat[pi];
+      PhysLayerMeta meta;
+      meta.phys_idx = total_phys_layers++;
+      meta.is_mqa = (ch == '*');
+      pat_to_phys[static_cast<int>(pi)] = meta;
+      if ((ch == 'M' || ch == '*') && pi + 1 < pat.size() && pat[pi + 1] == 'E') {
+        pi += 2;
+      } else {
+        pi += 1;
+      }
+    }
+  }
+
+  auto should_quant_nvfp4 = [&](const StTensor& t) -> bool {
+    if ((t.shape[0] % 16) != 0 || (t.shape[1] % 64) != 0) return false;
+    // opt1: keep layers 0, 1, last-2, last-1 (0, 1, 42, 43), all routed_down/routed_up,
+    // all MQA wq/wk/wv/wo, and MTP linears in FP8; convert GDP qkvg/wo, shared_w1/w2, dense_w1/w2 on middle layers.
+    if (t.name == "mtp_linear.weight" || starts_with(t.name, "mtp_layers.")) return false;
+    if (ends_with(t.name, ".routed_expert_down_proj.weight") || ends_with(t.name, ".routed_expert_up_proj.weight")) {
+      return false;
+    }
+    if (!starts_with(t.name, "layers.")) return false;
+    const size_t dot = t.name.find('.', 7);
+    if (dot == std::string::npos) return false;
+    const int pat_idx = std::atoi(t.name.substr(7, dot - 7).c_str());
+    const auto it_meta = pat_to_phys.find(pat_idx);
+    if (it_meta == pat_to_phys.end()) return false;
+    const PhysLayerMeta& meta = it_meta->second;
+    if (meta.phys_idx < 2 || meta.phys_idx >= total_phys_layers - 2) return false;
+    if (meta.is_mqa && (ends_with(t.name, ".attention.wq.weight") || ends_with(t.name, ".attention.wk.weight") ||
+                        ends_with(t.name, ".attention.wv.weight") || ends_with(t.name, ".attention.wo.weight"))) {
+      return false;
+    }
+    return true;
+  };
+
+  for (const StTensor& t : tl.all()) {
+    if (consumed.count(&t)) continue;
+    // Drop optional .qscale_weight companions from raw HF safetensors.
+    if (ends_with(t.name, ".qscale_weight")) {
+      consumed.insert(&t);
+      continue;
+    }
+    if (is_nemochonk_opt1_fp8_linear(t.name) && (t.dtype == StDType::kBF16 || t.dtype == StDType::kF32) &&
+        t.shape.size() == 2 && (t.shape[1] % 64) == 0) {
+      const std::string base = t.name.substr(0, t.name.size() - 7);
+      const int64_t rows = t.shape[0];
+      const int64_t cols = t.shape[1];
+      consumed.insert(&t);
+      if (should_quant_nvfp4(t)) {
+        Opt1Item w_it;
+        w_it.name = t.name;
+        w_it.dtype = StDType::kU8;
+        w_it.shape = {rows, cols / 2};
+        w_it.nbytes = static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols / 2);
+        w_it.op = Opt1Op::kNvfp4Codes;
+        w_it.src = &t;
+        rest.push_back(std::move(w_it));
+
+        Opt1Item sc_it;
+        sc_it.name = base + ".weight_scale";
+        sc_it.dtype = StDType::kF8E4M3;
+        sc_it.shape = {rows, cols / 16};
+        sc_it.nbytes = static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols / 16);
+        sc_it.op = Opt1Op::kNvfp4Scales;
+        sc_it.src = &t;
+        rest.push_back(std::move(sc_it));
+
+        Opt1Item gs_it;
+        gs_it.name = base + ".weight_scale_2";
+        gs_it.dtype = StDType::kF32;
+        gs_it.shape = {1};
+        gs_it.nbytes = sizeof(float);
+        gs_it.op = Opt1Op::kNvfp4Scale2;
+        gs_it.src = &t;
+        rest.push_back(std::move(gs_it));
+        continue;
+      }
+      Opt1Item w_it;
+      w_it.name = t.name;
+      w_it.dtype = StDType::kF8E4M3;
+      w_it.shape = {rows, cols};
+      w_it.nbytes = static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols);
+      w_it.op = Opt1Op::kFp8Codes;
+      w_it.src = &t;
+      rest.push_back(std::move(w_it));
+
+      Opt1Item sc_it;
+      sc_it.name = base + ".weight_scale";
+      sc_it.dtype = StDType::kF32;
+      sc_it.shape = {rows};
+      sc_it.nbytes = static_cast<uint64_t>(rows) * sizeof(float);
+      sc_it.op = Opt1Op::kFp8Scales;
+      sc_it.src = &t;
+      rest.push_back(std::move(sc_it));
+      continue;
+    }
+    if (is_nemochonk_opt1_q8_0_vision(t.name) && (t.dtype == StDType::kBF16 || t.dtype == StDType::kF32) &&
+        t.shape.size() == 2 && (t.shape[1] % 32) == 0) {
+      consumed.insert(&t);
+      Opt1Item it;
+      it.name = t.name;
+      it.dtype = StDType::kU8;
+      it.shape = {t.shape[0], t.shape[1] / 32, 34};
+      it.nbytes = static_cast<uint64_t>(t.shape[0]) * static_cast<uint64_t>(t.shape[1] / 32) * 34u;
+      it.op = Opt1Op::kQ8_0;
+      it.src = &t;
+      rest.push_back(std::move(it));
+      continue;
+    }
+    consumed.insert(&t);
+    Opt1Item it;
+    it.name = t.name;
+    it.dtype = t.dtype;
+    it.shape = t.shape;
+    it.nbytes = t.nbytes;
+    it.op = Opt1Op::kCopy;
+    it.src = &t;
+    rest.push_back(std::move(it));
+  }
+
+  std::sort(rest.begin(), rest.end(), [](const Opt1Item& a, const Opt1Item& b) { return a.name < b.name; });
+  for (Opt1Item& it : rest) push_item(std::move(it));
+
+  uint64_t cursor = 0;
+  for (Opt1Item& it : ol.items) {
+    Sw2Tensor r;
+    std::memset(&r, 0, sizeof r);
+    r.name_bytes = static_cast<uint32_t>(it.name.size());
+    r.dtype = sw2_dtype_code(it.dtype);
+    if (r.dtype == 0 || it.shape.size() > kSw2MaxDims || it.nbytes == 0)
+      return unimplemented("opt1: tensor '%s' cannot be packed", shown(it.name).c_str());
+    r.ndim = static_cast<uint8_t>(it.shape.size());
+    for (size_t d = 0; d < it.shape.size(); ++d) r.shape[d] = it.shape[d];
+    r.offset = align_up(cursor, kTensorAlign);
+    r.nbytes = it.nbytes;
+    it.offset = r.offset;
+    cursor = r.offset + r.nbytes;
+    l.tensor_bytes += r.nbytes;
+    l.names += it.name;
+    l.records.push_back(r);
+  }
+  place_sections(&l, cursor, {});
+  return ol;
+}
+
+Result<PackResult> pack_nemochonk_opt1(const HfFolder& folder, const HfModel& model, const std::string& out,
+                                       const PackOptions& options) {
+  auto step = [&](const char* name) { return options.at_step ? options.at_step(name) : Status::ok(); };
+  std::string dir, name;
+  TS_RETURN_IF_ERROR(split_path(out, &dir, &name));
+  std::string target;
+  TS_RETURN_IF_ERROR(check_target(folder, dir, name, &target));
+  TS_ASSIGN_OR_RETURN(Opt1Layout ol, make_nemochonk_opt1_layout(folder, model, options));
+  PackLayout& l = ol.base;
+  TS_RETURN_IF_ERROR(check_space(dir, l.file_bytes));
+
+  ThreadPool pool(options.threads > 0 ? static_cast<size_t>(options.threads) : 0);
+  if (options.on_progress) options.on_progress("hashing", 0, l.tensor_bytes);
+  {
+    const std::vector<HfShard>& shards = folder.shard_files();
+    pool.parallel_for(0, shards.size(), [&](size_t i) {
+      l.manifest.files[i].sha256 = Sha256::hex(Sha256::of(shards[i].data, static_cast<size_t>(shards[i].bytes)));
+    });
+  }
+  if (options.on_progress) options.on_progress("hashing", l.tensor_bytes, l.tensor_bytes);
+  for (const Sw2SourceFile& f : l.manifest.files) {
+    const auto want = options.weight_sha256.find(f.name);
+    if (want != options.weight_sha256.end() && want->second != f.sha256)
+      return invalid_argument("%s is not the file that %s lists (another SHA-256)", f.name.c_str(), kDownloadRecord);
+  }
+  TS_RETURN_IF_ERROR(step("start"));
+  TempFile tmp;
+  TS_RETURN_IF_ERROR(tmp.create(dir, name));
+  TS_RETURN_IF_ERROR(step("created"));
+  if (::ftruncate(tmp.fd(), static_cast<off_t>(l.file_bytes)) != 0)
+    return io_error("%s: resize: %s", shown(tmp.path(), 400).c_str(), std::strerror(errno));
+
+  float e4m3_vals[127];
+  for (int c = 0; c < 127; ++c) e4m3_vals[c] = e4m3fn_mag_to_f32(static_cast<uint32_t>(c));
+
+  // Maps from source pointer to index of paired scale items so we quantize each FP8/NVFP4 matrix only once.
+  std::map<const StTensor*, size_t> fp8_scale_idx;
+  std::map<const StTensor*, size_t> nvfp4_scale_idx;
+  std::map<const StTensor*, size_t> nvfp4_scale2_idx;
+  for (size_t i = 0; i < ol.items.size(); ++i) {
+    if (ol.items[i].op == Opt1Op::kFp8Scales) fp8_scale_idx[ol.items[i].src] = i;
+    else if (ol.items[i].op == Opt1Op::kNvfp4Scales) nvfp4_scale_idx[ol.items[i].src] = i;
+    else if (ol.items[i].op == Opt1Op::kNvfp4Scale2) nvfp4_scale2_idx[ol.items[i].src] = i;
+  }
+  std::vector<bool> item_written(ol.items.size(), false);
+  uint64_t written = 0;
+  std::vector<uint8_t> buf, scale_buf;
+
+  for (size_t i = 0; i < ol.items.size(); ++i) {
+    if (item_written[i]) continue;
+    const Opt1Item& it = ol.items[i];
+    if (it.op == Opt1Op::kCopy) {
+      put_hash(l.records[i].sha256, it.src->data, static_cast<size_t>(it.nbytes));
+      TS_RETURN_IF_ERROR(pwrite_all(tmp.fd(), it.src->data, static_cast<size_t>(it.nbytes), l.data_offset + it.offset));
+      item_written[i] = true;
+      written += it.nbytes;
+    } else if (it.op == Opt1Op::kStackExperts) {
+      Sha256 h;
+      uint64_t off = l.data_offset + it.offset;
+      for (const StTensor* part : it.stack_srcs) {
+        h.update(part->data, static_cast<size_t>(part->nbytes));
+        TS_RETURN_IF_ERROR(pwrite_all(tmp.fd(), part->data, static_cast<size_t>(part->nbytes), off));
+        off += part->nbytes;
+      }
+      const Sha256::Digest d = h.finish();
+      std::memcpy(l.records[i].sha256, d.data(), d.size());
+      item_written[i] = true;
+      written += it.nbytes;
+    } else if (it.op == Opt1Op::kQ8_0) {
+      const int64_t rows = it.src->shape[0];
+      const int64_t cols = it.src->shape[1];
+      const int64_t nblk = cols / 32;
+      const uint64_t row_bytes = static_cast<uint64_t>(nblk) * 34u;
+      const int64_t chunk_rows = std::max<int64_t>(1, static_cast<int64_t>(std::max<size_t>(options.piece_bytes, row_bytes) / row_bytes));
+      Sha256 h;
+      uint64_t file_off = l.data_offset + it.offset;
+      for (int64_t r0 = 0; r0 < rows; r0 += chunk_rows) {
+        const int64_t rcnt = std::min(chunk_rows, rows - r0);
+        buf.resize(static_cast<size_t>(rcnt) * static_cast<size_t>(row_bytes));
+        pool.parallel_for(0, static_cast<size_t>(rcnt), [&](size_t dr) {
+          const int64_t r = r0 + static_cast<int64_t>(dr);
+          const size_t src_row_off = static_cast<size_t>(r) * static_cast<size_t>(cols);
+          uint8_t* dst_row = buf.data() + dr * static_cast<size_t>(row_bytes);
+          for (int64_t b = 0; b < nblk; ++b) {
+            float amax = 0.0f;
+            for (int c = 0; c < 32; ++c) {
+              const float a = std::fabs(load_bf16_or_f32(it.src->data, it.src->dtype, src_row_off + static_cast<size_t>(b * 32 + c)));
+              if (a > amax) amax = a;
+            }
+            const float scale = amax / 127.0f;
+            const float inv = scale > 0.0f ? (1.0f / scale) : 0.0f;
+            const uint16_t d16 = f32_to_f16_bits(scale);
+            uint8_t* blk = dst_row + static_cast<size_t>(b) * 34u;
+            std::memcpy(blk, &d16, 2);
+            int8_t* qs = reinterpret_cast<int8_t*>(blk + 2);
+            for (int c = 0; c < 32; ++c) {
+              const float v = load_bf16_or_f32(it.src->data, it.src->dtype, src_row_off + static_cast<size_t>(b * 32 + c)) * inv;
+              qs[c] = static_cast<int8_t>(std::max(-127, std::min(127, static_cast<int>(std::lrintf(v)))));
+            }
+          }
+        });
+        h.update(buf.data(), buf.size());
+        TS_RETURN_IF_ERROR(pwrite_all(tmp.fd(), buf.data(), buf.size(), file_off));
+        file_off += buf.size();
+        written += buf.size();
+        if (options.on_progress) options.on_progress("packing", written, l.tensor_bytes);
+      }
+      const Sha256::Digest d = h.finish();
+      std::memcpy(l.records[i].sha256, d.data(), d.size());
+      item_written[i] = true;
+    } else if (it.op == Opt1Op::kFp8Codes) {
+      const int64_t rows = it.src->shape[0];
+      const int64_t cols = it.src->shape[1];
+      buf.resize(static_cast<size_t>(rows) * static_cast<size_t>(cols));
+      scale_buf.resize(static_cast<size_t>(rows) * sizeof(float));
+      float* sdst = reinterpret_cast<float*>(scale_buf.data());
+      uint8_t* qdst = buf.data();
+      pool.parallel_for(0, static_cast<size_t>(rows), [&](size_t r) {
+        const size_t off = r * static_cast<size_t>(cols);
+        float amax = 0.0f;
+        for (int64_t c = 0; c < cols; ++c) {
+          const float a = std::fabs(load_bf16_or_f32(it.src->data, it.src->dtype, off + static_cast<size_t>(c)));
+          if (a > amax) amax = a;
+        }
+        const float scale = amax > 0.0f ? (amax / 448.0f) : 1.0f;
+        const float inv = 1.0f / scale;
+        sdst[r] = scale;
+        for (int64_t c = 0; c < cols; ++c) {
+          const float v = load_bf16_or_f32(it.src->data, it.src->dtype, off + static_cast<size_t>(c)) * inv;
+          qdst[off + static_cast<size_t>(c)] = f32_to_e4m3fn(v, e4m3_vals);
+        }
+      });
+      put_hash(l.records[i].sha256, buf.data(), buf.size());
+      TS_RETURN_IF_ERROR(pwrite_all(tmp.fd(), buf.data(), buf.size(), l.data_offset + it.offset));
+      item_written[i] = true;
+      written += buf.size();
+
+      const auto sit = fp8_scale_idx.find(it.src);
+      if (sit == fp8_scale_idx.end()) return internal_error("opt1: missing paired FP8 scale item");
+      const size_t si = sit->second;
+      put_hash(l.records[si].sha256, scale_buf.data(), scale_buf.size());
+      TS_RETURN_IF_ERROR(pwrite_all(tmp.fd(), scale_buf.data(), scale_buf.size(), l.data_offset + ol.items[si].offset));
+      item_written[si] = true;
+      written += scale_buf.size();
+    } else if (it.op == Opt1Op::kNvfp4Codes) {
+      const int64_t rows = it.src->shape[0];
+      const int64_t cols = it.src->shape[1];
+      const int64_t blocks_per_row = cols / 16;
+
+      // Pass 1: find matrix amax across rows in parallel.
+      std::vector<float> row_amax(static_cast<size_t>(rows), 0.0f);
+      pool.parallel_for(0, static_cast<size_t>(rows), [&](size_t r) {
+        float mx = 0.0f;
+        const size_t off = r * static_cast<size_t>(cols);
+        for (int64_t c = 0; c < cols; ++c) {
+          const float a = std::fabs(load_bf16_or_f32(it.src->data, it.src->dtype, off + static_cast<size_t>(c)));
+          if (a > mx) mx = a;
+        }
+        row_amax[r] = mx;
+      });
+      float amax = 0.0f;
+      for (float v : row_amax) {
+        if (v > amax) amax = v;
+      }
+      const float weight_scale_2 = std::max(amax / (448.0f * 6.0f), 1e-12f);
+
+      buf.assign(static_cast<size_t>(rows) * static_cast<size_t>(cols / 2), 0);
+      scale_buf.assign(static_cast<size_t>(rows) * static_cast<size_t>(blocks_per_row), 0);
+      uint8_t* codes_dst = buf.data();
+      uint8_t* scales_dst = scale_buf.data();
+
+      // Pass 2: per-16-element UE4M3 block scale + E2M1 nearest-even nibble packing.
+      pool.parallel_for(0, static_cast<size_t>(rows), [&](size_t r) {
+        const size_t off = r * static_cast<size_t>(cols);
+        uint8_t* codes_row = codes_dst + r * static_cast<size_t>(cols / 2);
+        uint8_t* scales_row = scales_dst + r * static_cast<size_t>(blocks_per_row);
+        float w[16];
+        uint8_t q[16];
+        for (int64_t b = 0; b < blocks_per_row; ++b) {
+          float bmax = 0.0f;
+          for (int j = 0; j < 16; ++j) {
+            const float v = load_bf16_or_f32(it.src->data, it.src->dtype, off + static_cast<size_t>(b * 16 + j));
+            w[j] = v;
+            const float a = std::fabs(v);
+            if (a > bmax) bmax = a;
+          }
+          if (bmax == 0.0f) {
+            scales_row[b] = 0;
+            std::memset(codes_row + b * 8, 0, 8);
+            continue;
+          }
+          const float s_blk = std::min(448.0f, std::max(0.0f, bmax / (6.0f * weight_scale_2)));
+          const float* it_e = std::lower_bound(e4m3_vals + 1, e4m3_vals + 127, s_blk);
+          int c = static_cast<int>(it_e - e4m3_vals);
+          if (c >= 127) c = 126;
+          else if (c > 1 && (s_blk - e4m3_vals[c - 1]) < (e4m3_vals[c] - s_blk)) --c;
+          scales_row[b] = static_cast<uint8_t>(c);
+
+          const float inv_step = 1.0f / (e4m3_vals[c] * weight_scale_2);
+          for (int j = 0; j < 16; ++j) {
+            const float x = std::fabs(w[j]) * inv_step;
+            const uint32_t m = static_cast<uint32_t>(x > 0.25f) + static_cast<uint32_t>(x >= 0.75f) +
+                               static_cast<uint32_t>(x > 1.25f) + static_cast<uint32_t>(x >= 1.75f) +
+                               static_cast<uint32_t>(x > 2.5f) + static_cast<uint32_t>(x >= 3.5f) +
+                               static_cast<uint32_t>(x > 5.0f);
+            q[j] = static_cast<uint8_t>((w[j] < 0.0f && m != 0) ? (m | 8u) : m);
+          }
+          for (int j = 0; j < 8; ++j) {
+            codes_row[b * 8 + j] = static_cast<uint8_t>((q[2 * j] & 0x0fu) | ((q[2 * j + 1] & 0x0fu) << 4));
+          }
+        }
+      });
+
+      put_hash(l.records[i].sha256, buf.data(), buf.size());
+      TS_RETURN_IF_ERROR(pwrite_all(tmp.fd(), buf.data(), buf.size(), l.data_offset + it.offset));
+      item_written[i] = true;
+      written += buf.size();
+
+      const auto sit = nvfp4_scale_idx.find(it.src);
+      const auto gsit = nvfp4_scale2_idx.find(it.src);
+      if (sit == nvfp4_scale_idx.end() || gsit == nvfp4_scale2_idx.end()) {
+        return internal_error("opt1: missing paired NVFP4 scale item");
+      }
+      const size_t si = sit->second;
+      put_hash(l.records[si].sha256, scale_buf.data(), scale_buf.size());
+      TS_RETURN_IF_ERROR(pwrite_all(tmp.fd(), scale_buf.data(), scale_buf.size(), l.data_offset + ol.items[si].offset));
+      item_written[si] = true;
+      written += scale_buf.size();
+
+      const size_t gsi = gsit->second;
+      put_hash(l.records[gsi].sha256, &weight_scale_2, sizeof(float));
+      TS_RETURN_IF_ERROR(pwrite_all(tmp.fd(), &weight_scale_2, sizeof(float), l.data_offset + ol.items[gsi].offset));
+      item_written[gsi] = true;
+      written += sizeof(float);
+    } else {
+      return internal_error("opt1: scale item visited before codes item");
+    }
+    if (options.on_progress) options.on_progress("packing", written, l.tensor_bytes);
+  }
+  if (options.on_progress) options.on_progress("packing", l.tensor_bytes, l.tensor_bytes);
+  TS_RETURN_IF_ERROR(step("data"));
+  TS_RETURN_IF_ERROR(write_head(tmp, &l, kSw2LayoutAsStored, {}, options));
+  TS_RETURN_IF_ERROR(tmp.close_file());
+  TS_RETURN_IF_ERROR(step("synced"));
+
+  if (options.on_progress) options.on_progress("verifying", 0, l.tensor_bytes);
+  {
+    Sw2File f;
+    TS_RETURN_IF_ERROR(f.open(tmp.path()).with_context("read back"));
+    TS_RETURN_IF_ERROR(f.verify(options.threads).with_context("read back"));
+    DetectOptions d;
+    d.allow_untested = true;
+    auto again = detect_hf_model(f, d);
+    if (!again.is_ok()) return again.status().with_context("read back");
+    if (again->family != model.family || again->nemochonk.has_mtp != model.nemochonk.has_mtp ||
+        again->nemochonk.has_vision != model.nemochonk.has_vision) {
+      return internal_error("read back: detected quantized model differs from source structure");
+    }
+  }
+  if (options.on_progress) options.on_progress("verifying", l.tensor_bytes, l.tensor_bytes);
+  TS_RETURN_IF_ERROR(step("checked"));
+  TS_RETURN_IF_ERROR(tmp.give_name(target));
+  TS_RETURN_IF_ERROR(step("named"));
+  TS_RETURN_IF_ERROR(sync_dir(dir));
+  PackResult r;
+  r.path = target;
+  r.file_bytes = l.file_bytes;
+  r.tensors = ol.items.size();
+  r.tensor_bytes = l.tensor_bytes;
+  r.revision = l.manifest.revision;
+  for (const Text& t : l.texts) r.license = r.license || t.kind == static_cast<uint32_t>(Sw2Kind::kLicense);
+  return r;
+}
+
 }  // namespace
 
 Status same_model(const HfModel& a, const HfModel& b) {
@@ -408,11 +1084,24 @@ Status same_model(const HfModel& a, const HfModel& b) {
 }
 
 Result<uint64_t> packed_bytes(const HfFolder& folder, const HfModel& model, const PackOptions& options) {
+  if (!options.quantization.empty() && options.quantization != "none") {
+    if (!is_opt1_quant(options.quantization)) {
+      return invalid_argument("unknown quantization '%s'; supported: none, opt1", options.quantization.c_str());
+    }
+    TS_ASSIGN_OR_RETURN(Opt1Layout ol, make_nemochonk_opt1_layout(folder, model, options));
+    return ol.base.file_bytes;
+  }
   TS_ASSIGN_OR_RETURN(PackLayout l, make_layout(folder, model, options));
   return l.file_bytes;
 }
 
 Result<PackResult> pack_model(const HfFolder& folder, const HfModel& model, const std::string& out, const PackOptions& options) {
+  if (!options.quantization.empty() && options.quantization != "none") {
+    if (!is_opt1_quant(options.quantization)) {
+      return invalid_argument("unknown quantization '%s'; supported: none, opt1", options.quantization.c_str());
+    }
+    return pack_nemochonk_opt1(folder, model, out, options);
+  }
   auto step = [&](const char* name) { return options.at_step ? options.at_step(name) : Status::ok(); };
   std::string dir, name;
   TS_RETURN_IF_ERROR(split_path(out, &dir, &name));

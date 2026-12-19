@@ -132,7 +132,7 @@ Result<std::string> read_license(const std::string& path) {
 
 int cmd_pack(const std::vector<std::string>& in, Terminal& t) {
   Args a;
-  Status s = parse_args(in, {"out", "models-dir", "name", "source", "revision", "license-file"},
+  Status s = parse_args(in, {"out", "models-dir", "name", "source", "revision", "license-file", "quant"},
                         {"allow-untested-model", "yes", "keep-original", "remove-original"}, &a);
   if (!s.is_ok()) return usage(t, s.message());
   if (a.words.size() != 1) return usage(t, "pack needs one model folder");
@@ -146,6 +146,7 @@ int cmd_pack(const std::vector<std::string>& in, Terminal& t) {
 
   PackOptions o;
   o.name = a.get("name");
+  o.quantization = a.get("quant");
   DetectOptions d;
   d.allow_untested = a.flags.count("allow-untested-model") != 0;
   auto model = detect_hf_model(folder, d);
@@ -211,7 +212,9 @@ int cmd_pack(const std::vector<std::string>& in, Terminal& t) {
   auto r = pack_model(folder, *model, out, o);
   if (!last_phase.empty()) std::fprintf(stderr, "\n");
   if (!r.is_ok()) return failed(t, r.status());
-  t.print("packed " + what + " to " + shown(r->path, 400) + " (" + gb(r->file_bytes) + "); read back and equal to the source");
+  const bool quantized = !o.quantization.empty() && o.quantization != "none";
+  t.print("packed " + what + " to " + shown(r->path, 400) + " (" + gb(r->file_bytes) + "); " +
+          (quantized ? ("quantized (" + o.quantization + ") and verified") : "read back and equal to the source"));
   if (!r->license) t.print("note: the folder has no LICENSE file; --license-file adds one");
   if (r->revision.empty()) t.print("note: the source revision is unknown; --source and --revision record it");
 

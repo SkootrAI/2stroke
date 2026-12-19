@@ -85,6 +85,7 @@ constexpr int chunk_count(int vocab) { return (vocab + kChunk - 1) / kChunk; }
 
 struct SamplerArgs {
   int vocab = 0;                         // V, 1..kMaxVocab
+  int vocab_limit = 0;                   // 0 = full V; > 0 caps logit scan to [0, vocab_limit)
   int logits_ld = 0;                     // row stride of logits, >= V
   int32_t ban_ids[kMaxBans] = {-1, -1, -1, -1, -1, -1, -1, -1};  // entries outside [0, V) are ignored
   const float* logits = nullptr;         // f32 [rows][logits_ld]

@@ -6,6 +6,7 @@
 
 | Model | Weight Format | Inputs | Speculative Decoding | Notes |
 |---|---|---|---|---|
+| **[NemoChonk-Nano-95B-A7B-Preview-premix](https://huggingface.co/SkootrAI/NemoChonk-Nano-95B-A7B-Preview-premix)** | MXFP4 MoE, middle-layer NVFP4, edge/MQA FP8, Q8_0 embed/head/vision (`55.51 GB`) | Text, images | Native 1-layer MTP (`--spec`) | Hybrid GDP + MQA (DSA >2K); fits 64 GB Apple Silicon unified memory |
 | **[Qwen4-35B-A3B-premix](https://huggingface.co/SkootrAI/Qwen4-35B-A3B-premix)** | NVFP4 MoE, per-row FP8 non-MoE, Q8_0 embed, INT4 PLE (`34.53 GB`) | Text, images, video | Native 1-layer MTP (`--spec`) | Automatic GPU/RAM/disk placement for 10.13 GiB PLE n-gram table |
 | **[MiniCPM5-15B-A2.5B-premix](https://huggingface.co/SkootrAI/MiniCPM5-15B-A2.5B-premix)** | NF4_g64 routed MoE, group-128 Q8G dense/head, Q4_g32 host-mmap embed (`8.70 GB`) | Text | Bundled 5-layer DSpark block drafter (`--spec`) | Automatic GPU-resident vs NVMe LRU expert cache + LES 2.0 prefetch for 8 GB unified memory |
 | **[Nanbeige4.3-3B-premix](https://huggingface.co/SkootrAI/Nanbeige4.3-3B-premix)** | Q6_g128 looped dense layers, Q8G head, BF16 host-mmap embed (`4.67 GB`) | Text | Bundled 5-layer DFlash2 block drafter (`--spec`) | 22 physical layers looped 2x (44 effective layers); fits fully GPU-resident on 8 GB devices |

@@ -445,11 +445,12 @@ Status sample(backend::Stream& s, const SamplerArgs& a) {
   if (!a.logits || !a.row_seq || !a.row_logit || !a.params || !a.counts || !a.seen || !a.rng_step || !a.out_token ||
       a.rows < 1 || a.vocab < 1)
     return invalid_argument("metal sampler: bad args");
+  const int v_eff = (a.vocab_limit > 0 && a.vocab_limit < a.vocab) ? a.vocab_limit : a.vocab;
   struct {
     int32_t vocab, logits_ld, rows, max_seqs, counts_ld, mask_words, has_mask, has_next, has_err, num_blocks;
     int32_t ban_ids[8];
   } p{};
-  p.vocab = a.vocab;
+  p.vocab = v_eff;
   p.logits_ld = a.logits_ld;
   p.rows = a.rows;
   p.max_seqs = a.max_seqs;
@@ -461,7 +462,7 @@ Status sample(backend::Stream& s, const SamplerArgs& a) {
   for (int i = 0; i < 8; ++i) p.ban_ids[i] = a.ban_ids[i];
 
   const void* dummy = a.out_token;
-  const int kBlocks = (a.vocab >= 4096) ? 64 : 0;
+  const int kBlocks = (v_eff >= 4096) ? ((v_eff < a.vocab) ? chunk_count(v_eff) : 64) : 0;
   void* partials_ptr = nullptr;
   if (kBlocks > 0) {
     const size_t part_bytes = static_cast<size_t>(std::max(a.rows, 16)) * static_cast<size_t>(kBlocks) * 8u;

@@ -13,6 +13,7 @@ constexpr const char* kFamilies =
     "qwen3 (Qwen3ForCausalLM, model_type \"qwen3\"), qwen3_5 (Qwen3_5ForConditionalGeneration, model_type \"qwen3_5\"), "
     "qwen4_moe (Qwen4MoeForConditionalGeneration, model_type \"qwen4_moe\"), "
     "minicpm5_moe (MiniCPM5MoEForCausalLM, model_type \"minicpm5_moe\"), "
+    "nemochonk_moe (params.json hybrid_layer_pattern + gdp + wide_residual + mxfp4), "
     "nanbeige (NanbeigeForCausalLM, model_type \"nanbeige\"), "
     "gemma4 (Gemma4ForConditionalGeneration, model_type \"gemma4\"), "
     "sensenova_loop (SenseNovaLoopForConditionalGeneration, model_type \"sensenova_loop\"), "
@@ -162,6 +163,16 @@ Result<std::string> detect_family(const json::Value& cfg) {
   const bool nb_arch = arch && arch->is_array() && arch->size() == 1 && arch->as_array()[0].is_string() &&
                        arch->as_array()[0].as_string() == "NanbeigeForCausalLM";
   if (nb_type && nb_arch) return std::string("nanbeige");
+  const json::Value* hlp = cfg.find("hybrid_layer_pattern");
+  const json::Value* gdp = cfg.find("gdp");
+  const json::Value* res = cfg.find("residual");
+  const json::Value* wide_res = (res && res->is_object()) ? res->find("wide_residual") : nullptr;
+  const json::Value* moe = cfg.find("moe");
+  const json::Value* efq = (moe && moe->is_object()) ? moe->find("experts_fake_quant") : nullptr;
+  if (hlp && hlp->is_string() && !hlp->as_string().empty() && gdp && gdp->is_object() && wide_res &&
+      wide_res->is_object() && efq && efq->is_string() && efq->as_string() == "mxfp4") {
+    return std::string("nemochonk_moe");
+  }
   if ((q3_type != q3_arch) || (q35_type != q35_arch) || (q4m_type != q4m_arch) || (g4_type != g4_arch) ||
       (sn_type != sn_arch) || (ink_type != ink_arch) || (mc5_type != mc5_arch) || (nb_type != nb_arch))
     return unimplemented("config.json: model_type (%s) and architectures (%s) do not name the same supported family: %s",
@@ -1400,6 +1411,546 @@ Status parse_inkling2_config(const json::Value& root, Qwen3Config* out) {
   return Status::ok();
 }
 
+Status parse_nemochonk_config(const json::Value& root, Qwen3Config* out, NemoChonkConfig* nc) {
+  const std::string where = "params.json";
+  Qwen3Config c;
+  struct {
+    const char* key;
+    int64_t* to;
+    int64_t hi;
+  } const sizes[] = {{"dim", &c.hidden_size, 1 << 18},
+                     {"n_layers", &c.num_hidden_layers, 1024},
+                     {"n_heads", &c.num_attention_heads, 4096},
+                     {"n_kv_heads", &c.num_key_value_heads, 4096},
+                     {"head_dim", &c.head_dim, 1 << 14},
+                     {"hidden_dim", &c.intermediate_size, 1 << 20},
+                     {"vocab_size", &c.vocab_size, 1 << 24},
+                     {"max_position_embeddings", &c.max_position_embeddings, 1 << 24}};
+  for (const auto& s : sizes) {
+    *s.to = int_or(root, s.key, 0);
+    TS_RETURN_IF_ERROR(in_range(s.key, *s.to, 1, s.hi));
+  }
+  if (c.num_attention_heads % c.num_key_value_heads != 0)
+    return invalid_argument("%s: n_heads not a multiple of n_kv_heads", where.c_str());
+
+  const json::Value* eps = root.find("norm_eps");
+  if (!eps || !eps->is_number()) return invalid_argument("%s: missing norm_eps", where.c_str());
+  c.rms_norm_eps = eps->as_double();
+  if (!(c.rms_norm_eps > 0 && c.rms_norm_eps <= 0.01))
+    return out_of_range("%s: norm_eps is %g", where.c_str(), c.rms_norm_eps);
+
+  const json::Value* theta = root.find("rope_theta");
+  c.rope_theta = (theta && theta->is_number()) ? theta->as_double() : 10000.0;
+  if (!(c.rope_theta > 1 && c.rope_theta <= 1e9))
+    return out_of_range("%s: rope_theta is %g", where.c_str(), c.rope_theta);
+
+  if (const json::Value* tie = root.find("tied_embeddings"); tie && tie->is_bool())
+    c.tie_word_embeddings = tie->as_bool();
+  c.bos_token_id = 1;
+  c.eos_token_id = 2;
+
+  NemoChonkConfig n;
+  n.present = true;
+
+  const json::Value* hlp = root.find("hybrid_layer_pattern");
+  if (!hlp || !hlp->is_string())
+    return invalid_argument("%s: missing string 'hybrid_layer_pattern'", where.c_str());
+  n.hybrid_layer_pattern = hlp->as_string();
+  if (static_cast<int64_t>(n.hybrid_layer_pattern.size()) != c.num_hidden_layers)
+    return invalid_argument("%s: hybrid_layer_pattern length %zu != n_layers %lld", where.c_str(),
+                            n.hybrid_layer_pattern.size(), static_cast<long long>(c.num_hidden_layers));
+  bool has_star = false;
+  for (size_t i = 0; i < n.hybrid_layer_pattern.size();) {
+    const char ch = n.hybrid_layer_pattern[i];
+    if (ch == 'M' || ch == '*') {
+      if (ch == '*') has_star = true;
+      if (i + 1 < n.hybrid_layer_pattern.size() && n.hybrid_layer_pattern[i + 1] == 'E') i += 2;
+      else i += 1;
+    } else if (ch == '-') {
+      i += 1;
+    } else {
+      return invalid_argument("%s: invalid hybrid_layer_pattern character '%c' at index %zu", where.c_str(), ch, i);
+    }
+  }
+
+  if (const json::Value* uf = root.find("unemb_logits_in_fp32"); uf && uf->is_bool())
+    n.unemb_logits_in_fp32 = uf->as_bool();
+  if (const json::Value* cs = root.find("squared_relu_tanh_clamp_scale"); cs && cs->is_number()) {
+    n.squared_relu_tanh_clamp_scale = cs->as_double();
+    if (!(n.squared_relu_tanh_clamp_scale > 0))
+      return out_of_range("%s: squared_relu_tanh_clamp_scale must be > 0", where.c_str());
+  }
+
+  // Wide residual
+  const json::Value* res = root.find("residual");
+  if (!res || !res->is_object()) return invalid_argument("%s: missing 'residual' object", where.c_str());
+  const json::Value* wr = res->find("wide_residual");
+  if (!wr || !wr->is_object()) return invalid_argument("%s: missing 'residual.wide_residual' object", where.c_str());
+  n.num_residuals = int_or(*wr, "num_residuals", 3);
+  TS_RETURN_IF_ERROR(in_range("residual.wide_residual.num_residuals", n.num_residuals, 1, 16));
+  if (const json::Value* we = wr->find("wide_embedding"); we && we->is_bool()) n.wide_embedding = we->as_bool();
+  if (n.wide_embedding)
+    return unimplemented("%s: residual.wide_residual.wide_embedding=true is not supported", where.c_str());
+  if (const json::Value* ret = wr->find("retention"); ret && ret->is_object()) {
+    if (const json::Value* mf = ret->find("max_forget"); mf && mf->is_number()) n.max_forget = mf->as_double();
+  }
+  if (!(n.max_forget > 0.0 && n.max_forget <= 1.0))
+    return out_of_range("%s: residual.wide_residual.retention.max_forget is %g", where.c_str(), n.max_forget);
+
+  // MoE
+  const json::Value* moe = root.find("moe");
+  if (!moe || !moe->is_object()) return invalid_argument("%s: missing 'moe' object", where.c_str());
+  const json::Value* efq = moe->find("experts_fake_quant");
+  if (!efq || !efq->is_string() || efq->as_string() != "mxfp4")
+    return unimplemented("%s: moe.experts_fake_quant must be \"mxfp4\"", where.c_str());
+  n.num_experts = int_or(*moe, "num_experts", 512);
+  n.num_experts_per_tok = int_or(*moe, "num_experts_per_tok", 10);
+  n.expert_hidden_dim = int_or(*moe, "expert_hidden_dim", 4096);
+  n.expert_latent_dim = int_or(*moe, "expert_latent_dim", 768);
+  n.num_shared_experts = int_or(*moe, "num_shared_experts", 1);
+  TS_RETURN_IF_ERROR(in_range("moe.num_experts", n.num_experts, 1, 2048));
+  TS_RETURN_IF_ERROR(
+      in_range("moe.num_experts_per_tok", n.num_experts_per_tok, 1, std::min<int64_t>(64, n.num_experts)));
+  TS_RETURN_IF_ERROR(in_range("moe.expert_hidden_dim", n.expert_hidden_dim, 32, 65536));
+  TS_RETURN_IF_ERROR(in_range("moe.expert_latent_dim", n.expert_latent_dim, 32, 65536));
+  TS_RETURN_IF_ERROR(in_range("moe.num_shared_experts", n.num_shared_experts, 0, 16));
+  if (n.expert_hidden_dim % 32 != 0 || n.expert_latent_dim % 32 != 0)
+    return invalid_argument("%s: moe expert_hidden_dim and expert_latent_dim must be multiples of 32", where.c_str());
+  if (const json::Value* rs = moe->find("routed_scale"); rs && rs->is_number()) n.routed_scale = rs->as_double();
+  if (!(n.routed_scale > 0.0)) return out_of_range("%s: moe.routed_scale must be > 0", where.c_str());
+  if (const json::Value* lrn = moe->find("expert_latent_rms_norm"); lrn && lrn->is_bool())
+    n.expert_latent_rms_norm = lrn->as_bool();
+  if (const json::Value* sm = moe->find("shortcut_moe_pos1"); sm && sm->is_bool()) n.shortcut_moe_pos1 = sm->as_bool();
+
+  // GDP
+  const json::Value* gdp = root.find("gdp");
+  if (!gdp || !gdp->is_object()) return invalid_argument("%s: missing 'gdp' object", where.c_str());
+  n.gdp_n_qk_heads = int_or(*gdp, "n_qk_heads", 24);
+  n.gdp_n_v_heads = int_or(*gdp, "n_v_heads", 24);
+  n.gdp_qk_head_dim = int_or(*gdp, "qk_head_dim", 128);
+  n.gdp_v_head_dim = int_or(*gdp, "v_head_dim", 64);
+  n.gdp_conv_kernel_size = int_or(*gdp, "conv_kernel_size", 4);
+  n.gdp_num_householder = int_or(*gdp, "num_householder", 3);
+  TS_RETURN_IF_ERROR(in_range("gdp.n_qk_heads", n.gdp_n_qk_heads, 1, 512));
+  TS_RETURN_IF_ERROR(in_range("gdp.n_v_heads", n.gdp_n_v_heads, 1, 512));
+  TS_RETURN_IF_ERROR(in_range("gdp.qk_head_dim", n.gdp_qk_head_dim, 1, 1024));
+  TS_RETURN_IF_ERROR(in_range("gdp.v_head_dim", n.gdp_v_head_dim, 1, 1024));
+  TS_RETURN_IF_ERROR(in_range("gdp.conv_kernel_size", n.gdp_conv_kernel_size, 1, 32));
+  TS_RETURN_IF_ERROR(in_range("gdp.num_householder", n.gdp_num_householder, 1, 16));
+  if (const json::Value* og = gdp->find("output_gate"); og && og->is_string() && og->as_string() != "mamba2")
+    return unimplemented("%s: gdp.output_gate '%s' is not supported; supported: \"mamba2\"", where.c_str(),
+                         shown(og->as_string()).c_str());
+
+  // DSA
+  const json::Value* dsa = root.find("dsa");
+  if (dsa && dsa->is_object()) {
+    n.dsa_topk = int_or(*dsa, "topk", 2048);
+    n.dsa_n_heads = int_or(*dsa, "n_heads", 4);
+    n.dsa_head_dim = int_or(*dsa, "head_dim", 128);
+    TS_RETURN_IF_ERROR(in_range("dsa.topk", n.dsa_topk, 1, 1 << 20));
+    TS_RETURN_IF_ERROR(in_range("dsa.n_heads", n.dsa_n_heads, 1, 128));
+    TS_RETURN_IF_ERROR(in_range("dsa.head_dim", n.dsa_head_dim, 1, 1024));
+    if (const json::Value* de = dsa->find("norm_eps"); de && de->is_number()) n.dsa_norm_eps = de->as_double();
+    if (!(n.dsa_norm_eps > 0 && n.dsa_norm_eps <= 0.01))
+      return out_of_range("%s: dsa.norm_eps is %g", where.c_str(), n.dsa_norm_eps);
+    if (const json::Value* fi = dsa->find("fp8_indexer"); fi && fi->is_bool()) n.dsa_fp8_indexer = fi->as_bool();
+  } else if (has_star) {
+    return invalid_argument("%s: hybrid_layer_pattern contains '*' but 'dsa' object is missing", where.c_str());
+  }
+
+  // MTP (optional)
+  if (const json::Value* mtp = root.find("mtp"); mtp && mtp->is_object()) {
+    n.mtp_n_layers = int_or(*mtp, "n_layers", 1);
+    n.mtp_depth = int_or(*mtp, "depth", 3);
+    TS_RETURN_IF_ERROR(in_range("mtp.n_layers", n.mtp_n_layers, 0, 16));
+    TS_RETURN_IF_ERROR(in_range("mtp.depth", n.mtp_depth, 1, 16));
+    if (const json::Value* im = mtp->find("is_moe"); im && im->is_bool()) n.mtp_is_moe = im->as_bool();
+    if (const json::Value* sm = mtp->find("shortcut_moe"); sm && sm->is_bool()) n.mtp_shortcut_moe = sm->as_bool();
+  } else {
+    n.mtp_n_layers = 0;
+  }
+
+  // Vision encoder (optional)
+  if (const json::Value* ve = root.find("vision_encoder"); ve && ve->is_object()) {
+    n.vision_image_token_id = int_or(*ve, "image_token_id", 10);
+    n.vision_image_break_token_id = int_or(*ve, "image_break_token_id", 12);
+    n.vision_image_end_token_id = int_or(*ve, "image_end_token_id", 13);
+    n.vision_hidden_size = int_or(*ve, "hidden_size", 2048);
+    n.vision_intermediate_size = int_or(*ve, "intermediate_size", 6144);
+    n.vision_num_layers = int_or(*ve, "num_hidden_layers", 30);
+    n.vision_num_heads = int_or(*ve, "num_attention_heads", 16);
+    n.vision_patch_size = int_or(*ve, "patch_size", 14);
+    n.vision_image_size = int_or(*ve, "image_size", 1540);
+    n.vision_spatial_merge_size = int_or(*ve, "spatial_merge_size", 2);
+    TS_RETURN_IF_ERROR(in_range("vision_encoder.hidden_size", n.vision_hidden_size, 1, 16384));
+    TS_RETURN_IF_ERROR(in_range("vision_encoder.intermediate_size", n.vision_intermediate_size, 1, 65536));
+    TS_RETURN_IF_ERROR(in_range("vision_encoder.num_hidden_layers", n.vision_num_layers, 1, 256));
+    TS_RETURN_IF_ERROR(in_range("vision_encoder.num_attention_heads", n.vision_num_heads, 1, 256));
+    TS_RETURN_IF_ERROR(in_range("vision_encoder.patch_size", n.vision_patch_size, 1, 64));
+    TS_RETURN_IF_ERROR(in_range("vision_encoder.image_size", n.vision_image_size, 1, 16384));
+    TS_RETURN_IF_ERROR(in_range("vision_encoder.spatial_merge_size", n.vision_spatial_merge_size, 1, 16));
+    if (const json::Value* vt = ve->find("rope_theta"); vt && vt->is_number()) n.vision_rope_theta = vt->as_double();
+    if (!(n.vision_rope_theta > 1 && n.vision_rope_theta <= 1e9))
+      return out_of_range("%s: vision_encoder.rope_theta is %g", where.c_str(), n.vision_rope_theta);
+  }
+
+  *out = c;
+  *nc = std::move(n);
+  return Status::ok();
+}
+
+class NemoChonkPlanner {
+ public:
+  NemoChonkPlanner(const TensorList& t, HfModel* m) : t_(t), m_(*m), used_(t.all().size()) {}
+
+  Status run() {
+    const Qwen3Config& c = m_.config;
+    const NemoChonkConfig& n = m_.nemochonk;
+    const int64_t d = c.hidden_size;
+    const int64_t q_dim = c.num_attention_heads * c.head_dim;
+    const int64_t kv_dim = c.num_key_value_heads * c.head_dim;
+    const int64_t ffn_dim = c.intermediate_size;
+    const int64_t n_res = n.num_residuals;
+    const int64_t gdp_q = n.gdp_n_qk_heads * n.gdp_qk_head_dim;
+    const int64_t gdp_k = n.gdp_n_qk_heads * n.gdp_num_householder * n.gdp_qk_head_dim;
+    const int64_t gdp_v = n.gdp_n_v_heads * n.gdp_num_householder * n.gdp_v_head_dim;
+    const int64_t gdp_o = n.gdp_n_v_heads * n.gdp_v_head_dim;
+    const int64_t gdp_beta = n.gdp_n_v_heads * n.gdp_num_householder;
+    const int64_t gdp_conv = n.gdp_conv_kernel_size;
+    const int64_t dsa_q = n.dsa_n_heads * n.dsa_head_dim;
+    const int64_t dsa_k = n.dsa_head_dim;
+    const int64_t exp_h = n.expert_hidden_dim;
+    const int64_t exp_lat = n.expert_latent_dim;
+
+    // Place embedding, final norm, and output head into TensorPlan.
+    TS_ASSIGN_OR_RETURN(MatrixFormat emb, matrix("tok_embeddings", c.vocab_size, d));
+    if (emb.kind != NumberFormat::kBF16 && emb.kind != NumberFormat::kF32 && emb.kind != NumberFormat::kQ8_0)
+      return unimplemented("tok_embeddings is %s; supported: BF16, F32, Q8_0", emb.describe().c_str());
+    TS_RETURN_IF_ERROR(place(emb, TensorRole::kEmbedding, -1));
+    TS_RETURN_IF_ERROR(vec("norm.weight", TensorRole::kFinalNorm, -1, {d}));
+    m_.tied_head = c.tie_word_embeddings;
+    if (!m_.tied_head) {
+      TS_ASSIGN_OR_RETURN(MatrixFormat hd, matrix("output", c.vocab_size, d));
+      if (hd.kind != NumberFormat::kBF16 && hd.kind != NumberFormat::kF32 && hd.kind != NumberFormat::kFP8 &&
+          hd.kind != NumberFormat::kQ8_0)
+        return unimplemented("output is %s; supported: BF16, F32, FP8, Q8_0", hd.describe().c_str());
+      TS_RETURN_IF_ERROR(place(hd, TensorRole::kHead, -1));
+    }
+
+    // Wide residual readout.
+    TS_RETURN_IF_ERROR(skip_bf16_or_f32("wide_residual_readout.read_logit", {n_res}));
+
+    auto skip_wide_conn = [&](const std::string& pfx) -> Status {
+      TS_RETURN_IF_ERROR(skip_bf16_or_f32(pfx + ".reader.read_logit", {n_res}));
+      TS_RETURN_IF_ERROR(skip_bf16_or_f32(pfx + ".writer.write_logit", {n_res}));
+      return skip_bf16_or_f32(pfx + ".writer.discount.retention_logit", {n_res});
+    };
+
+    auto skip_gdp_attn = [&](const std::string& p) -> Status {
+      TS_RETURN_IF_ERROR(skip_bf16_or_f32(p + "attention_norm.weight", {d}));
+      TS_RETURN_IF_ERROR(skip_linear(p + "attention.wq", gdp_q, d));
+      TS_RETURN_IF_ERROR(skip_linear(p + "attention.wk", gdp_k, d));
+      TS_RETURN_IF_ERROR(skip_linear(p + "attention.wv", gdp_v, d));
+      TS_RETURN_IF_ERROR(skip_linear(p + "attention.wo_gate", gdp_o, d));
+      TS_RETURN_IF_ERROR(skip_linear(p + "attention.wo", d, gdp_o));
+      TS_RETURN_IF_ERROR(skip_linear(p + "attention.w_decay", n.gdp_n_v_heads, d));
+      TS_RETURN_IF_ERROR(skip_linear(p + "attention.w_beta", gdp_beta, d));
+      TS_RETURN_IF_ERROR(skip_bf16_or_f32(p + "attention.q_conv1d.weight", {gdp_q, gdp_conv}));
+      TS_RETURN_IF_ERROR(skip_bf16_or_f32(p + "attention.k_conv1d.weight", {gdp_k, gdp_conv}));
+      TS_RETURN_IF_ERROR(skip_bf16_or_f32(p + "attention.v_conv1d.weight", {gdp_v, gdp_conv}));
+      TS_RETURN_IF_ERROR(skip_bf16_or_f32(p + "attention.decay.A_log", {n.gdp_n_v_heads}));
+      TS_RETURN_IF_ERROR(skip_bf16_or_f32(p + "attention.decay.dt_bias", {n.gdp_n_v_heads}));
+      return skip_bf16_or_f32(p + "attention.o_norm.weight", {gdp_o});
+    };
+
+    auto skip_mqa_dsa_attn = [&](const std::string& p) -> Status {
+      TS_RETURN_IF_ERROR(skip_bf16_or_f32(p + "attention_norm.weight", {d}));
+      TS_RETURN_IF_ERROR(skip_linear(p + "attention.wq", q_dim, d));
+      TS_RETURN_IF_ERROR(skip_linear(p + "attention.wk", kv_dim, d));
+      TS_RETURN_IF_ERROR(skip_linear(p + "attention.wv", kv_dim, d));
+      TS_RETURN_IF_ERROR(skip_linear(p + "attention.wo", d, q_dim));
+      TS_RETURN_IF_ERROR(skip_bf16_or_f32(p + "attention.indexer.q_input_norm.weight", {d}));
+      TS_RETURN_IF_ERROR(skip_bf16_or_f32(p + "attention.indexer.q_input_norm.bias", {d}));
+      TS_RETURN_IF_ERROR(skip_bf16_or_f32(p + "attention.indexer.k_norm.weight", {dsa_k}));
+      TS_RETURN_IF_ERROR(skip_bf16_or_f32(p + "attention.indexer.k_norm.bias", {dsa_k}));
+      TS_RETURN_IF_ERROR(skip_linear(p + "attention.indexer.wq_b", dsa_q, d));
+      TS_RETURN_IF_ERROR(skip_linear(p + "attention.indexer.wk", dsa_k, d));
+      return skip_linear(p + "attention.indexer.weights_proj", n.dsa_n_heads, d);
+    };
+
+    auto skip_moe = [&](const std::string& p, bool wide_residual) -> Status {
+      TS_RETURN_IF_ERROR(skip_bf16_or_f32(p + "ffn_norm.weight", {d}));
+      TS_RETURN_IF_ERROR(skip_bf16_or_f32(p + "shortcut_moe_pre_norm.weight", {d}));
+      if (wide_residual) TS_RETURN_IF_ERROR(skip_bf16_or_f32(p + "shortcut_moe_reader.read_logit", {n_res}));
+      TS_RETURN_IF_ERROR(skip_linear(p + "gate", n.num_experts, d));
+      TS_RETURN_IF_ERROR(skip_bf16_or_f32(p + "router_biases", {n.num_experts}));
+      TS_RETURN_IF_ERROR(skip_linear(p + "routed_expert_down_proj", exp_lat, d));
+      if (n.expert_latent_rms_norm) TS_RETURN_IF_ERROR(skip_bf16_or_f32(p + "routed_expert_norm.weight", {exp_lat}));
+      TS_RETURN_IF_ERROR(skip_linear(p + "routed_expert_up_proj", d, exp_lat));
+      if (n.num_shared_experts > 0) {
+        const int64_t sh = exp_h * n.num_shared_experts;
+        TS_RETURN_IF_ERROR(skip_linear(p + "shared_experts.w1", sh, d));
+        TS_RETURN_IF_ERROR(skip_linear(p + "shared_experts.w2", d, sh));
+      }
+      if (t_.find(p + "experts.w1.weight") != nullptr) {
+        TS_RETURN_IF_ERROR(skip_mxfp4_stacked(p + "experts.w1", n.num_experts, exp_h, exp_lat));
+        TS_RETURN_IF_ERROR(skip_mxfp4_stacked(p + "experts.w2", n.num_experts, exp_lat, exp_h));
+      } else {
+        for (int64_t e = 0; e < n.num_experts; ++e) {
+          const std::string ep = p + "experts." + std::to_string(e) + ".";
+          TS_RETURN_IF_ERROR(skip_mxfp4(ep + "w1", exp_h, exp_lat));
+          TS_RETURN_IF_ERROR(skip_mxfp4(ep + "w2", exp_lat, exp_h));
+        }
+      }
+      return Status::ok();
+    };
+
+    // Main layers driven by hybrid_layer_pattern.
+    const std::string& pat = n.hybrid_layer_pattern;
+    for (size_t i = 0; i < pat.size();) {
+      const std::string p = "layers." + std::to_string(i) + ".";
+      const char ch = pat[i];
+      if (ch == 'M') {
+        TS_RETURN_IF_ERROR(skip_wide_conn(p + "attention_connection"));
+        TS_RETURN_IF_ERROR(skip_gdp_attn(p));
+        if (i + 1 < pat.size() && pat[i + 1] == 'E') {
+          TS_RETURN_IF_ERROR(skip_wide_conn(p + "ffn_connection"));
+          TS_RETURN_IF_ERROR(skip_moe(p, true));
+          i += 2;
+        } else {
+          i += 1;
+        }
+      } else if (ch == '-') {
+        TS_RETURN_IF_ERROR(skip_wide_conn(p + "ffn_connection"));
+        TS_RETURN_IF_ERROR(skip_bf16_or_f32(p + "ffn_norm.weight", {d}));
+        TS_RETURN_IF_ERROR(skip_linear(p + "ffn.ffn.w1", ffn_dim, d));
+        TS_RETURN_IF_ERROR(skip_linear(p + "ffn.ffn.w2", d, ffn_dim));
+        i += 1;
+      } else if (ch == '*') {
+        TS_RETURN_IF_ERROR(skip_wide_conn(p + "attention_connection"));
+        TS_RETURN_IF_ERROR(skip_mqa_dsa_attn(p));
+        if (i + 1 < pat.size() && pat[i + 1] == 'E') {
+          TS_RETURN_IF_ERROR(skip_wide_conn(p + "ffn_connection"));
+          TS_RETURN_IF_ERROR(skip_moe(p, true));
+          i += 2;
+        } else {
+          i += 1;
+        }
+      } else {
+        return invalid_argument("invalid hybrid_layer_pattern character '%c' at index %zu", ch, i);
+      }
+    }
+
+    // Optional MTP layers.
+    if (n.mtp_n_layers >= 1 && t_.find("mtp_linear.weight") != nullptr) {
+      m_.nemochonk.has_mtp = true;
+      TS_RETURN_IF_ERROR(skip_bf16_or_f32("mtp_norm_e.weight", {d}));
+      TS_RETURN_IF_ERROR(skip_bf16_or_f32("mtp_norm_h.weight", {d}));
+      TS_RETURN_IF_ERROR(skip_linear("mtp_linear", d, 2 * d));
+      TS_RETURN_IF_ERROR(skip_bf16_or_f32("mtp_norm.weight", {d}));
+      for (int64_t ml = 0; ml < n.mtp_n_layers; ++ml) {
+        const std::string mp = "mtp_layers." + std::to_string(ml) + ".";
+        TS_RETURN_IF_ERROR(skip_mqa_dsa_attn(mp));
+        if (n.mtp_is_moe) TS_RETURN_IF_ERROR(skip_moe(mp, false));
+      }
+    }
+
+    // Optional vision encoder tensors.
+    if (t_.find("vision_encoder.patch_conv.weight") != nullptr) {
+      m_.nemochonk.has_vision = true;
+      const int64_t vd = n.vision_hidden_size;
+      const int64_t vi = n.vision_intermediate_size;
+      const int64_t vp = n.vision_patch_size;
+      const int64_t vm = n.vision_spatial_merge_size;
+      TS_RETURN_IF_ERROR(skip_bf16_or_f32("vision_encoder.patch_conv.weight", {vd, 3, vp, vp}));
+      TS_RETURN_IF_ERROR(skip_bf16_or_f32("vision_encoder.ln_pre.weight", {vd}));
+      for (int64_t vl = 0; vl < n.vision_num_layers; ++vl) {
+        const std::string vpfx = "vision_encoder.transformer.layers." + std::to_string(vl) + ".";
+        TS_RETURN_IF_ERROR(skip_bf16_or_f32(vpfx + "attention_norm.weight", {vd}));
+        TS_RETURN_IF_ERROR(skip_vision_linear(vpfx + "attention.wq", vd, vd));
+        TS_RETURN_IF_ERROR(skip_vision_linear(vpfx + "attention.wk", vd, vd));
+        TS_RETURN_IF_ERROR(skip_vision_linear(vpfx + "attention.wv", vd, vd));
+        TS_RETURN_IF_ERROR(skip_vision_linear(vpfx + "attention.wo", vd, vd));
+        TS_RETURN_IF_ERROR(skip_bf16_or_f32(vpfx + "ffn_norm.weight", {vd}));
+        TS_RETURN_IF_ERROR(skip_vision_linear(vpfx + "feed_forward.w1", vi, vd));
+        TS_RETURN_IF_ERROR(skip_vision_linear(vpfx + "feed_forward.w2", vd, vi));
+        TS_RETURN_IF_ERROR(skip_vision_linear(vpfx + "feed_forward.w3", vi, vd));
+      }
+      TS_RETURN_IF_ERROR(skip_bf16_or_f32("pre_mm_projector_norm.weight", {vd}));
+      TS_RETURN_IF_ERROR(skip_vision_linear("patch_merger.merging_layer", vd, vd * vm * vm));
+      TS_RETURN_IF_ERROR(skip_vision_linear("vision_language_adapter.w_in", d, vd));
+      TS_RETURN_IF_ERROR(skip_vision_linear("vision_language_adapter.w_out", d, d));
+    }
+
+    // Reject any unrecognized leftover tensor.
+    for (size_t i = 0; i < used_.size(); ++i) {
+      if (!used_[i])
+        return unimplemented("unexpected tensor '%s' %s in nemochonk_moe model", shown(t_.all()[i].name).c_str(),
+                             t_.all()[i].describe().c_str());
+    }
+    return Status::ok();
+  }
+
+ private:
+  Result<const StTensor*> need(const std::string& name) {
+    const size_t i = t_.index_of(name);
+    if (i == TensorList::npos) return not_found("no tensor '%s', which the config calls for", name.c_str());
+    used_[i] = true;
+    return &t_.all()[i];
+  }
+
+  Status vec(const std::string& name, TensorRole role, int layer, const std::vector<int64_t>& shape) {
+    TS_ASSIGN_OR_RETURN(const StTensor* t, need(name));
+    if ((t->dtype != StDType::kBF16 && t->dtype != StDType::kF32) || t->shape != shape)
+      return unimplemented("tensor '%s' is %s; unexpected dtype or shape", shown(t->name).c_str(), t->describe().c_str());
+    m_.vector_formats |= format_bit(t->dtype == StDType::kBF16 ? NumberFormat::kBF16 : NumberFormat::kF32);
+    return m_.plan.add(t, role, layer, TensorPart::kValues);
+  }
+
+  Result<MatrixFormat> matrix(const std::string& base, int64_t out, int64_t in) {
+    TS_ASSIGN_OR_RETURN(MatrixFormat f, describe_matrix(t_, base, &used_));
+    if (!(format_bit(f.kind) & kSupportedFormats))
+      return unimplemented("matrix '%s' is %s; supported: %s", base.c_str(), f.describe().c_str(), kSupportedFormatNames);
+    if (f.out != out || f.in != in)
+      return invalid_argument("matrix '%s' is %s; config calls for [%lld, %lld]", base.c_str(), f.describe().c_str(),
+                              static_cast<long long>(out), static_cast<long long>(in));
+    return f;
+  }
+
+  Status place(const MatrixFormat& f, TensorRole role, int layer) {
+    m_.formats |= format_bit(f.kind);
+    m_.plan.matrices.push_back(PlanMatrix{role, layer, f});
+    TS_RETURN_IF_ERROR(m_.plan.add(f.values, role, layer, TensorPart::kValues));
+    if (f.scales) TS_RETURN_IF_ERROR(m_.plan.add(f.scales, role, layer, TensorPart::kScales));
+    if (f.global_scale) TS_RETURN_IF_ERROR(m_.plan.add(f.global_scale, role, layer, TensorPart::kGlobalScale));
+    if (f.input_scale) TS_RETURN_IF_ERROR(m_.plan.add(f.input_scale, role, layer, TensorPart::kInputScale));
+    return Status::ok();
+  }
+
+  Status skip_bf16_or_f32(const std::string& name, const std::vector<int64_t>& shape) {
+    TS_ASSIGN_OR_RETURN(const StTensor* t, need(name));
+    if ((t->dtype != StDType::kBF16 && t->dtype != StDType::kF32) || t->shape != shape)
+      return invalid_argument("tensor '%s' is %s; unexpected dtype or shape", shown(t->name).c_str(),
+                              t->describe().c_str());
+    m_.vector_formats |= format_bit(t->dtype == StDType::kBF16 ? NumberFormat::kBF16 : NumberFormat::kF32);
+    m_.plan.skipped.push_back(t);
+    return Status::ok();
+  }
+
+  Status skip_linear(const std::string& base, int64_t out, int64_t in) {
+    TS_ASSIGN_OR_RETURN(const StTensor* w, need(base + ".weight"));
+    if (w->dtype == StDType::kU8) {
+      if ((out % 16) != 0 || (in % 64) != 0)
+        return invalid_argument("tensor '%s': NVFP4 shape [%lld, %lld] requires out%%16==0 and in%%64==0",
+                                shown(w->name).c_str(), static_cast<long long>(out), static_cast<long long>(in));
+      if (w->shape != std::vector<int64_t>{out, in / 2})
+        return invalid_argument("tensor '%s' is %s; expected NVFP4 U8[%lld, %lld]", shown(w->name).c_str(),
+                                w->describe().c_str(), static_cast<long long>(out), static_cast<long long>(in / 2));
+      TS_ASSIGN_OR_RETURN(const StTensor* sc, need(base + ".weight_scale"));
+      if (sc->dtype != StDType::kF8E4M3 || sc->shape != std::vector<int64_t>{out, in / 16})
+        return invalid_argument("tensor '%s' is %s; expected F8_E4M3[%lld, %lld]", shown(sc->name).c_str(),
+                                sc->describe().c_str(), static_cast<long long>(out), static_cast<long long>(in / 16));
+      TS_ASSIGN_OR_RETURN(const StTensor* gs, need(base + ".weight_scale_2"));
+      const bool gs_scalar = gs->shape.empty() || gs->shape == std::vector<int64_t>{1};
+      if (gs->dtype != StDType::kF32 || !gs_scalar)
+        return invalid_argument("tensor '%s' is %s; expected F32[] or F32[1]", shown(gs->name).c_str(),
+                                gs->describe().c_str());
+      m_.formats |= format_bit(NumberFormat::kNVFP4);
+      m_.plan.skipped.push_back(w);
+      m_.plan.skipped.push_back(sc);
+      m_.plan.skipped.push_back(gs);
+      if (t_.find(base + ".input_scale") != nullptr) {
+        TS_ASSIGN_OR_RETURN(const StTensor* isc, need(base + ".input_scale"));
+        const bool isc_scalar = isc->shape.empty() || isc->shape == std::vector<int64_t>{1};
+        if (isc->dtype != StDType::kF32 || !isc_scalar)
+          return invalid_argument("tensor '%s' is %s; expected F32[] or F32[1]", shown(isc->name).c_str(),
+                                  isc->describe().c_str());
+        m_.plan.skipped.push_back(isc);
+      }
+      return Status::ok();
+    }
+    if (w->dtype == StDType::kF8E4M3) {
+      if (w->shape != std::vector<int64_t>{out, in})
+        return invalid_argument("tensor '%s' is %s; expected F8_E4M3[%lld, %lld]", shown(w->name).c_str(),
+                                w->describe().c_str(), static_cast<long long>(out), static_cast<long long>(in));
+      TS_ASSIGN_OR_RETURN(const StTensor* sc, need(base + ".weight_scale"));
+      const bool row_sc = sc->shape == std::vector<int64_t>{out} || sc->shape == std::vector<int64_t>{out, 1};
+      if ((sc->dtype != StDType::kF32 && sc->dtype != StDType::kBF16) || (!sc->shape.empty() && !row_sc))
+        return invalid_argument("tensor '%s' is %s; expected F32/BF16 [%lld] or scalar", shown(sc->name).c_str(),
+                                sc->describe().c_str(), static_cast<long long>(out));
+      m_.formats |= format_bit(NumberFormat::kFP8);
+      m_.plan.skipped.push_back(w);
+      m_.plan.skipped.push_back(sc);
+      return Status::ok();
+    }
+    if ((w->dtype != StDType::kBF16 && w->dtype != StDType::kF32) || w->shape != std::vector<int64_t>{out, in})
+      return invalid_argument("tensor '%s' is %s; unexpected dtype or shape", shown(w->name).c_str(),
+                              w->describe().c_str());
+    m_.formats |= format_bit(w->dtype == StDType::kBF16 ? NumberFormat::kBF16 : NumberFormat::kF32);
+    m_.plan.skipped.push_back(w);
+    const std::string qs = base + ".qscale_weight";
+    if (t_.find(qs) != nullptr) {
+      if (in % 32 != 0)
+        return invalid_argument("tensor '%s': input width %lld is not a multiple of 32", qs.c_str(),
+                                static_cast<long long>(in));
+      TS_RETURN_IF_ERROR(skip_bf16_or_f32(qs, {out, in / 32}));
+    }
+    return Status::ok();
+  }
+
+  Status skip_vision_linear(const std::string& base, int64_t out, int64_t in) {
+    TS_ASSIGN_OR_RETURN(const StTensor* w, need(base + ".weight"));
+    if (w->dtype == StDType::kU8 && (in % 32) == 0 && w->shape == std::vector<int64_t>{out, in / 32, 34}) {
+      m_.formats |= format_bit(NumberFormat::kQ8_0);
+      m_.plan.skipped.push_back(w);
+      return Status::ok();
+    }
+    if ((w->dtype != StDType::kBF16 && w->dtype != StDType::kF32) || w->shape != std::vector<int64_t>{out, in})
+      return invalid_argument("tensor '%s' is %s; expected BF16/F32[%lld, %lld] or Q8_0 U8[%lld, %lld, 34]",
+                              shown(w->name).c_str(), w->describe().c_str(), static_cast<long long>(out),
+                              static_cast<long long>(in), static_cast<long long>(out), static_cast<long long>(in / 32));
+    m_.formats |= format_bit(w->dtype == StDType::kBF16 ? NumberFormat::kBF16 : NumberFormat::kF32);
+    m_.plan.skipped.push_back(w);
+    return Status::ok();
+  }
+
+  Status skip_mxfp4_stacked(const std::string& base, int64_t experts, int64_t out, int64_t in) {
+    TS_ASSIGN_OR_RETURN(const StTensor* w, need(base + ".weight"));
+    if (w->dtype != StDType::kU8 || w->shape != std::vector<int64_t>{experts, out, in / 2})
+      return invalid_argument("tensor '%s' is %s; expected U8[%lld, %lld, %lld]", shown(w->name).c_str(),
+                              w->describe().c_str(), static_cast<long long>(experts), static_cast<long long>(out),
+                              static_cast<long long>(in / 2));
+    TS_ASSIGN_OR_RETURN(const StTensor* s, need(base + ".weight_scale"));
+    if (s->dtype != StDType::kU8 || s->shape != std::vector<int64_t>{experts, out, in / 32})
+      return invalid_argument("tensor '%s' is %s; expected U8[%lld, %lld, %lld]", shown(s->name).c_str(),
+                              s->describe().c_str(), static_cast<long long>(experts), static_cast<long long>(out),
+                              static_cast<long long>(in / 32));
+    m_.formats |= format_bit(NumberFormat::kNVFP4);
+    m_.plan.skipped.push_back(w);
+    m_.plan.skipped.push_back(s);
+    return Status::ok();
+  }
+
+  Status skip_mxfp4(const std::string& base, int64_t out, int64_t in) {
+    TS_ASSIGN_OR_RETURN(const StTensor* w, need(base + ".weight"));
+    if (w->dtype != StDType::kU8 || w->shape != std::vector<int64_t>{out, in / 2})
+      return invalid_argument("tensor '%s' is %s; expected U8[%lld, %lld]", shown(w->name).c_str(),
+                              w->describe().c_str(), static_cast<long long>(out), static_cast<long long>(in / 2));
+    TS_ASSIGN_OR_RETURN(const StTensor* s, need(base + ".weight_scale"));
+    if (s->dtype != StDType::kU8 || s->shape != std::vector<int64_t>{out, in / 32})
+      return invalid_argument("tensor '%s' is %s; expected U8[%lld, %lld]", shown(s->name).c_str(),
+                              s->describe().c_str(), static_cast<long long>(out), static_cast<long long>(in / 32));
+    m_.formats |= format_bit(NumberFormat::kNVFP4);
+    m_.plan.skipped.push_back(w);
+    m_.plan.skipped.push_back(s);
+    return Status::ok();
+  }
+
+  const TensorList& t_;
+  HfModel& m_;
+  std::vector<bool> used_;
+};
+
 bool same_model(const Qwen3Config& a, const Qwen3Config& b) {
   return a.hidden_size == b.hidden_size && a.num_hidden_layers == b.num_hidden_layers &&
          a.num_attention_heads == b.num_attention_heads && a.num_key_value_heads == b.num_key_value_heads &&
@@ -1425,6 +1976,7 @@ constexpr HfProfile kProfiles[] = {
     {"qwen3.8-27b", {5120, 64, 24, 4, 256, 17408, 248320, 262144, 1e-6, 1e7, false, 248044, 248044}, kBf16Nvfp4Fp8},
     {"qwen4-35b-a3b", {2048, 40, 16, 2, 256, 512, 248320, 1048576, 1e-6, 1e7, false, 248044, 248044}, kBf16Nvfp4Fp8 | format_bit(NumberFormat::kF32)},
     {"minicpm5-15b-a2.5b", {2048, 28, 32, 2, 128, 8192, 130560, 524288, 1e-6, 5e6, false, 0, 1}, kBf16Nvfp4Fp8 | format_bit(NumberFormat::kF32) | format_bit(NumberFormat::kQ8_0)},
+    {"nemochonk-nano-95b", {3072, 72, 16, 1, 256, 12288, 262144, 1048576, 1e-5, 10000.0, false, 1, 2}, kBf16Nvfp4Fp8 | format_bit(NumberFormat::kF32)},
     {"nanbeige4.3-3b", {3072, 22, 48, 8, 128, 10752, 166144, 524288, 1e-5, 1.2e8, false, 166100, 166101}, kBf16Nvfp4Fp8 | format_bit(NumberFormat::kF32)},
     {"gemma-4-31b-it", {5376, 60, 32, 16, 256, 21504, 262144, 262144, 1e-6, 1e4, true, 2, 1}, kBf16Nvfp4},
     {"sensenova-loop-9b", {4096, 32, 16, 4, 256, 12288, 248320, 524288, 1e-6, 1e7, false, -1, 248044}, kBf16Nvfp4Fp8 | format_bit(NumberFormat::kF32)},
@@ -1600,6 +2152,10 @@ Result<HfModel> detect_hf_model(std::string_view config, std::string_view quant,
     }
     m.minicpm5_moe.has_dspark = (tensors.find("dspark.fc.weight") != nullptr ||
                                  tensors.find("dspark.fc.weight_scale") != nullptr);
+  } else if (family == "nemochonk_moe") {
+    TS_RETURN_IF_ERROR(parse_nemochonk_config(cfg, &m.config, &m.nemochonk));
+    TS_ASSIGN_OR_RETURN(m.generation, parse_generation(generation, m.config.vocab_size));
+    TS_RETURN_IF_ERROR(NemoChonkPlanner(tensors, &m).run());
   } else if (family == "nanbeige") {
     TS_RETURN_IF_ERROR(parse_nanbeige_config(cfg, &m.config, &m.loop));
     m.tied_head = m.config.tie_word_embeddings;
