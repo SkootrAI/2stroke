@@ -237,6 +237,11 @@ Status Sw2File::open(const std::string& path, const HfLimits& limits) {
     return invalid_argument("%s: %llu bytes is too small for a .2sw file", name.c_str(), ull(static_cast<uint64_t>(st.st_size)));
   }
   size_ = static_cast<uint64_t>(st.st_size);
+#if defined(__APPLE__)
+  // Avoid filling macOS unified buffer cache with large .2sw files during load, which otherwise
+  // compresses Metal weight buffers on tight-RAM unified-memory Macs.
+  if (size_ >= (uint64_t{4} << 30)) (void)::fcntl(fd, F_NOCACHE, 1);
+#endif
   void* m = ::mmap(nullptr, static_cast<size_t>(size_), PROT_READ, MAP_PRIVATE, fd, 0);
   const int map_errno = errno;
   ::close(fd);

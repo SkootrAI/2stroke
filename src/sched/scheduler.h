@@ -170,6 +170,9 @@ class ModelRunner {
                            std::vector<std::vector<SampledToken>>* out);
   // Most stop ids one round takes (more: the scheduler decodes plainly).
   virtual int max_round_stop_ids() const { return 8; }
+  // Monotonic count of GPU graph captures performed by this runner (used to exclude graph-capture
+  // latency spikes from adaptive speculation timing).
+  virtual uint64_t graph_captures() const { return 0; }
 };
 
 struct SchedulerOptions {

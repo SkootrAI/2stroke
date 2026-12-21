@@ -35,6 +35,10 @@ struct GemvCopy {
   X(12288, 4096, true, false)   \
   X(4096, 12288, false, true)   \
   X(18432, 3072, false, false)  \
+  X(18528, 3072, false, false)  \
+  X(4608, 3072, false, false)   \
+  X(768, 3072, false, false)    \
+  X(3072, 768, false, false)    \
   X(3072, 1536, false, false)   \
   X(4096, 3072, false, false)   \
   X(3072, 4096, false, false)   \
@@ -43,7 +47,9 @@ struct GemvCopy {
 
 template <class C>
 Status run(backend::Stream& s, const Nvfp4Args& a, const GemvParams& p, int blocks) {
-  return a.tokens == 2 ? launch_gemv<2, C>(s, p, blocks) : launch_gemv<4, C>(s, p, blocks);
+  if (a.tokens == 2) return launch_gemv<2, C>(s, p, blocks);
+  if (a.tokens == 3) return launch_gemv<3, C>(s, p, blocks);
+  return launch_gemv<4, C>(s, p, blocks);
 }
 
 }  // namespace

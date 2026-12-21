@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 #include "backend/backend.h"
@@ -20,13 +21,23 @@ namespace blocks {
 
 constexpr int kNvfp4GemvMax = 8;
 
-// Automatic decode-vs-GEMM cutoff for NVFP4: gfx1201 (RDNA 4) wins with WMMA GEMM from 3+ tokens,
-// gfx1151 (Strix Halo) wins with turned/split GEMV up to 4 tokens, and NVIDIA Blackwell (sm_120)
-// switches to native FP4 MMA small-tile GEMM from 3+ tokens (covering 4-token verify, conc4, conc8).
+// Automatic decode-vs-GEMM cutoff for NVFP4: gfx1201 (RDNA 4) and NVIDIA Blackwell (sm_120/sm_121)
+// win with native Tensor Core / WMMA GEMM from 3+ tokens, while gfx1151 (Strix Halo) wins with
+// turned/split GEMV up to 4 tokens. Override with TS_NVFP4_GEMV_MAX (0..kNvfp4GemvMax).
 inline int nvfp4_auto_gemv_max(const char* arch) {
+  static const int env_override = []() {
+    if (const char* v = std::getenv("TS_NVFP4_GEMV_MAX"); v && *v) {
+      char* end = nullptr;
+      const long n = std::strtol(v, &end, 10);
+      if (end != v && *end == '\0' && n >= 0 && n <= kNvfp4GemvMax) return static_cast<int>(n);
+    }
+    return -1;
+  }();
+  if (env_override >= 0) return env_override;
+  if (!arch) return kNvfp4GemvMax;
   if (!std::strcmp(arch, "gfx1201")) return 2;
   if (!std::strcmp(arch, "gfx1151")) return 4;
-  if (arch && std::strncmp(arch, "sm_12", 5) == 0) return 2;
+  if (std::strncmp(arch, "sm_12", 5) == 0) return 2;
   return kNvfp4GemvMax;
 }
 

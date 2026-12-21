@@ -41,7 +41,7 @@
 #include "lm/upload.h"
 
 namespace ts {
-#ifdef TWOSTROKE_HAVE_METAL
+#if defined(TWOSTROKE_HAVE_METAL) || defined(TWOSTROKE_HAVE_CUDA)
 namespace blocks {
 Status nemochonk_q8_0_split_linear_f32(backend::Stream& stream, const uint16_t* x, int ldx, const int8_t* w_codes,
                                        const uint16_t* w_scales, float* out, int ldo, int tokens, int out_rows,
@@ -398,6 +398,7 @@ struct NemoChonkModelData {
   float dsa_norm_eps = 1e-6f;
   int total_kv_layers = 0;
   bool has_dsa = false;
+  size_t gpu_weight_bytes = 0;
 
   // Vision
   int image_token_id = 10;
@@ -414,7 +415,7 @@ struct NemoChonkModelData {
   blocks::MatrixDesc head;
   bool head_q8_0 = false;
   const uint8_t* head_q8_0_data = nullptr;
-#ifdef TWOSTROKE_HAVE_METAL
+#if defined(TWOSTROKE_HAVE_METAL) || defined(TWOSTROKE_HAVE_CUDA)
   backend::Buffer head_q8_0_split_buf;
   const int8_t* head_q8_0_codes = nullptr;
   const uint16_t* head_q8_0_scales = nullptr;
@@ -1381,16 +1382,29 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
     TS_ASSIGN_OR_RETURN(u_shared_, dev.alloc(T * ld_ * 2));
     TS_ASSIGN_OR_RETURN(qkv_, dev.alloc(T * ld_qkv_ * 2));
     TS_ASSIGN_OR_RETURN(att_, dev.alloc(T * ld_att_ * 2));
-    TS_ASSIGN_OR_RETURN(gdp_qkvg_, dev.alloc(T * ld_gdp_qkvg_ * 2));
     TS_ASSIGN_OR_RETURN(gdp_ab_, dev.alloc(T * ld_gdp_ab_ * 2));
-    TS_ASSIGN_OR_RETURN(ffn_mid_, dev.alloc(T * ld_ffn_ * 2));
     TS_ASSIGN_OR_RETURN(router_logits_, dev.alloc(T * ld_router_ * 2));
     TS_ASSIGN_OR_RETURN(topk_ids_, dev.alloc(T * static_cast<size_t>(m_.top_k) * sizeof(int32_t)));
     TS_ASSIGN_OR_RETURN(topk_weights_, dev.alloc(T * static_cast<size_t>(m_.top_k) * sizeof(float)));
     TS_ASSIGN_OR_RETURN(moe_lat_in_, dev.alloc(T * ld_lat_ * 2));
     TS_ASSIGN_OR_RETURN(moe_lat_out_, dev.alloc(T * ld_lat_ * 2));
-    TS_ASSIGN_OR_RETURN(moe_mid_,
-                        dev.alloc(T * static_cast<size_t>(m_.top_k) * static_cast<size_t>(m_.expert_hidden) * 2));
+
+    // Single owning scratch pool for buffers with proven-disjoint lifetimes:
+    // moe_mid_, gdp_qkvg_ (+ non-overlapping conv_out tail), ffn_mid_, and (mtp_concat_ + mtp_sync_e_).
+    const size_t moe_mid_bytes =
+        T * static_cast<size_t>(m_.top_k) * static_cast<size_t>(m_.expert_hidden) * sizeof(uint16_t);
+    const size_t gdp_qkvg_bytes = T * static_cast<size_t>(ld_gdp_qkvg_) * sizeof(uint16_t);
+    const size_t ffn_mid_bytes = T * static_cast<size_t>(ld_ffn_) * sizeof(uint16_t);
+    const size_t mtp_concat_bytes =
+        m_.mtp.present ? (T * static_cast<size_t>(2 * m_.width) * sizeof(uint16_t)) : 0u;
+    mtp_sync_e_off_ = m_.mtp.present ? up256(mtp_concat_bytes) : 0u;
+    const size_t mtp_sync_e_bytes = m_.mtp.present ? (T * static_cast<size_t>(ld_) * sizeof(uint16_t)) : 0u;
+    const size_t mtp_total_bytes = m_.mtp.present ? (mtp_sync_e_off_ + mtp_sync_e_bytes) : 0u;
+    const size_t shared_scratch_bytes =
+        std::max({moe_mid_bytes, gdp_qkvg_bytes, ffn_mid_bytes, mtp_total_bytes, size_t{256}});
+    TS_ASSIGN_OR_RETURN(moe_mid_, dev.alloc(shared_scratch_bytes));
+    gdp_qkvg_ = moe_mid_.as<uint16_t>();
+    ffn_mid_ = moe_mid_.as<uint16_t>();
     TS_ASSIGN_OR_RETURN(head_h_, dev.alloc(R * ld_ * 2));
 
     if (m_.host_embedding) {
@@ -1407,30 +1421,43 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
       TS_ASSIGN_OR_RETURN(last_hidden_, dev.alloc(S * ld_ * 2));
       TS_ASSIGN_OR_RETURN(mtp_h_, dev.alloc(R * ld_ * 2));
       TS_ASSIGN_OR_RETURN(mtp_e_, dev.alloc(R * ld_ * 2));
-      TS_ASSIGN_OR_RETURN(mtp_concat_, dev.alloc(T * static_cast<size_t>(2 * m_.width) * 2));
-      TS_ASSIGN_OR_RETURN(mtp_sync_e_, dev.alloc(T * ld_ * 2));
+      mtp_concat_ = moe_mid_.as<uint16_t>();
+      mtp_sync_e_ = reinterpret_cast<uint16_t*>(moe_mid_.as<uint8_t>() + mtp_sync_e_off_);
+    } else {
+      mtp_concat_ = nullptr;
+      mtp_sync_e_ = nullptr;
     }
 
     dsa_enabled_ = false;
     const char* env_dsa = std::getenv("TS_NEMOCHONK_DSA");
     const bool allow_dsa = !(env_dsa && env_dsa[0] == '0' && env_dsa[1] == '\0');
     if (allow_dsa && m_.has_dsa && m_.total_kv_layers > 0 && l.max_context > m_.dsa_topk &&
-        m_.state.kv.codec == blocks::kKvFp16 && m_.dsa_head_dim <= 256 && m_.attention.head_dim <= 256) {
-      // Size DSA index key cache dynamically from context limit and remaining free device memory (up to 25% of free VRAM).
+        m_.dsa_head_dim <= 256 && m_.attention.head_dim <= 256 &&
+        (m_.state.kv.codec == blocks::kKvFp16 || (m_.attention.head_dim & 31) == 0)) {
+      // Size DSA index key cache dynamically from context limit and live free device memory,
+      // always reserving headroom for KvPool::init_pool's safety margin + KV cache blocks.
       const size_t per_tok_all_layers_bytes =
           static_cast<size_t>(m_.total_kv_layers) * S * static_cast<size_t>(m_.dsa_head_dim) * sizeof(uint16_t);
-      const backend::DeviceInfo di = dev.info();
-      const size_t avail_bytes = (di.free_memory > 0) ? di.free_memory : (di.total_memory / 4);
-      const size_t dsa_budget_bytes = avail_bytes / 4;
+      size_t free_b = 0, total_b = 0;
+      if (!dev.memory_usage(&free_b, &total_b).is_ok() || total_b == 0) {
+        const backend::DeviceInfo di = dev.info();
+        total_b = di.total_memory;
+        free_b = (di.free_memory > 0) ? di.free_memory
+                                      : ((total_b > m_.gpu_weight_bytes) ? (total_b - m_.gpu_weight_bytes) : 0);
+      }
+      const size_t kv_reserve = std::min(total_b / 5, size_t{2} << 30);
+      const size_t avail_for_dsa = (free_b > kv_reserve) ? (free_b - kv_reserve) : 0;
+      const size_t dsa_budget_bytes = avail_for_dsa / 4;
       const int max_ctx_by_budget = (per_tok_all_layers_bytes > 0 && dsa_budget_bytes > 0)
                                         ? static_cast<int>(dsa_budget_bytes / per_tok_all_layers_bytes)
-                                        : l.max_context;
+                                        : 0;
       dsa_max_ctx_ = std::min(l.max_context, max_ctx_by_budget);
       if (dsa_max_ctx_ > m_.dsa_topk) {
       dsa_layer_k_elems_ = S * static_cast<size_t>(dsa_max_ctx_) * static_cast<size_t>(m_.dsa_head_dim);
       const size_t per_tok_score_bytes = static_cast<size_t>(dsa_max_ctx_) * sizeof(uint32_t);
       const size_t max_chunk_by_mem = (per_tok_score_bytes > 0) ? ((size_t{16} << 20) / per_tok_score_bytes) : 1u;
       dsa_score_chunk_ = std::max(1, std::min(l.max_tokens, static_cast<int>(std::max<size_t>(1u, max_chunk_by_mem))));
+      dsa_scores_scratch_elems_ = static_cast<size_t>(dsa_score_chunk_) * static_cast<size_t>(dsa_max_ctx_);
 
       const size_t k_cache_bytes = static_cast<size_t>(m_.total_kv_layers) * dsa_layer_k_elems_ * sizeof(uint16_t);
       auto r_kc = dev.alloc(k_cache_bytes);
@@ -1451,6 +1478,15 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
         dsa_scores_scratch_ = std::move(*r_sc);
         dsa_topk_pos_ = std::move(*r_pos);
         dsa_topk_cnt_ = std::move(*r_cnt);
+#if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)
+        auto r_wk_cnt = dev.alloc(256);
+        if (r_wk_cnt.is_ok()) {
+          const uint32_t zero = 0u;
+          if (dev.copy_to_device(*r_wk_cnt, 0, &zero, sizeof(zero)).is_ok()) {
+            dsa_wk_done_cnt_ = std::move(*r_wk_cnt);
+          }
+        }
+#endif
         dsa_enabled_ = true;
         TS_LOG_INFO("nemochonk: DSA >%d sparse attention enabled (%d layers, H_idx=%d, d_idx=%d, %.1f MiB index cache)",
                     m_.dsa_topk, m_.total_kv_layers, m_.dsa_n_heads, m_.dsa_head_dim,
@@ -1587,7 +1623,7 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
 
     auto run_gdp = [&](const GdpWeights& g, int gdp_sub_idx, uint16_t* out_u) -> Status {
       const size_t base_off = static_cast<size_t>(gdp_sub_idx) * m_.gdp_state.layer_stride;
-      uint16_t* q_ptr = gdp_qkvg_.as<uint16_t>();
+      uint16_t* q_ptr = gdp_qkvg_;
       uint16_t* k_ptr = q_ptr + m_.gdp_q_dim;
       uint16_t* v_ptr = k_ptr + m_.gdp_k_dim;
       const uint16_t* z_ptr = v_ptr + m_.gdp_v_dim;
@@ -1595,7 +1631,7 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
       const uint16_t* b_ptr = nullptr;
       int ld_ab = 0;
       if (g.ab_stacked_in_qkvg) {
-        TS_RETURN_IF_ERROR(run_lin(g.qkvg, h_.as<uint16_t>(), ld_, gdp_qkvg_.data(), DType::kBF16, ld_gdp_qkvg_));
+        TS_RETURN_IF_ERROR(run_lin(g.qkvg, h_.as<uint16_t>(), ld_, gdp_qkvg_, DType::kBF16, ld_gdp_qkvg_));
         a_ptr = z_ptr + m_.gdp_o_dim;
         b_ptr = a_ptr + m_.gdp_n_v_heads;
         ld_ab = ld_gdp_qkvg_;
@@ -1608,11 +1644,17 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
       }
 
       const int qkv_conv_dim = m_.gdp_q_dim + m_.gdp_k_dim + m_.gdp_v_dim;
-      const bool use_conv_scratch =
-          (!a.step.decode && static_cast<size_t>(qkv_conv_dim) <=
-                                 static_cast<size_t>(m_.top_k) * static_cast<size_t>(m_.expert_hidden));
-      uint16_t* conv_out = use_conv_scratch ? moe_mid_.as<uint16_t>() : q_ptr;
+      const size_t conv_off_bytes = up256(static_cast<size_t>(T) * static_cast<size_t>(ld_gdp_qkvg_) * sizeof(uint16_t));
+      const size_t conv_need_bytes = static_cast<size_t>(T) * static_cast<size_t>(qkv_conv_dim) * sizeof(uint16_t);
+      const bool use_conv_scratch = (!a.step.decode && conv_off_bytes + conv_need_bytes <= moe_mid_.size());
+      uint16_t* conv_out =
+          use_conv_scratch ? reinterpret_cast<uint16_t*>(moe_mid_.as<uint8_t>() + conv_off_bytes) : q_ptr;
       const int ld_conv = use_conv_scratch ? qkv_conv_dim : ld_gdp_qkvg_;
+#if defined(TWOSTROKE_HAVE_CUDA)
+      if (T >= 512 && g.wo.format == blocks::MatrixFormat::kNVFP4) {
+        blocks::nvfp4_prefetch_detile(s, g.wo, T);
+      }
+#endif
       TS_RETURN_IF_ERROR(blocks::nemochonk_gdp_conv1d_silu(
           s, q_ptr, ld_gdp_qkvg_, g.qkv_conv1d, a.fixed.data, a.fixed.stride,
           base_off + m_.gdp_state.qkv_conv_off, conv_out, ld_conv, a.step, a.seqs, qkv_conv_dim, m_.gdp_conv_kernel,
@@ -1636,21 +1678,18 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
     auto run_mqa = [&](const MqaWeights& mq, int kv_idx, uint16_t* out_u) -> Status {
       const int q_dim = m_.attention.out_width();
       const int kv_dim = m_.attention.kv_heads * m_.attention.head_dim;
-      TS_RETURN_IF_ERROR(run_lin(mq.qkv, h_.as<uint16_t>(), ld_, qkv_.data(), DType::kBF16, ld_qkv_));
-
       if (dsa_enabled_ && mq.dsa.present) {
         uint16_t* k_cache_layer = dsa_k_cache_.as<uint16_t>() + static_cast<size_t>(kv_idx) * dsa_layer_k_elems_;
-        TS_RETURN_IF_ERROR(run_lin(mq.dsa.wk, h_.as<uint16_t>(), ld_, dsa_k_tmp_.data(), DType::kBF16, ld_dsa_k_));
-        TS_RETURN_IF_ERROR(blocks::nemochonk_dsa_layernorm_store_k(
-            s, dsa_k_tmp_.as<uint16_t>(), ld_dsa_k_, mq.dsa.k_norm_w, mq.dsa.k_norm_b, m_.dsa_norm_eps, k_cache_layer,
-            dsa_max_ctx_, a.step, a.seqs, m_.dsa_head_dim));
+        TS_RETURN_IF_ERROR(run_qkv_and_dsa_k(s, mq.qkv, mq.dsa, h_.as<uint16_t>(), ld_, T, qkv_.as<uint16_t>(),
+                                             ld_qkv_, k_cache_layer, a.step, a.seqs));
 
-        if (a.step.kv_len > m_.dsa_topk && a.step.kv_len <= dsa_max_ctx_ && a.kv.codec == blocks::kKvFp16) {
+        if (a.step.kv_len > m_.dsa_topk && a.step.kv_len <= dsa_max_ctx_) {
           blocks::KvView kv_view = a.kv;
           kv_view.heads = m_.attention.kv_heads;
           kv_view.head_dim = m_.attention.head_dim;
-          TS_RETURN_IF_ERROR(blocks::nemochonk_dsa_store_kv_fp16(s, qkv_.as<uint16_t>(), ld_qkv_, q_dim,
-                                                                 q_dim + kv_dim, kv_view, kv_idx, a.step, a.seqs));
+          const float* ps = attention_->pair_scales(kv_idx);
+          TS_RETURN_IF_ERROR(blocks::nemochonk_dsa_store_kv(s, qkv_.as<uint16_t>(), ld_qkv_, q_dim, q_dim + kv_dim,
+                                                            kv_view, kv_idx, a.step, a.seqs, ps));
           TS_RETURN_IF_ERROR(blocks::nemochonk_layernorm(s, h_.as<uint16_t>(), ld_, mq.dsa.q_input_norm_w,
                                                          mq.dsa.q_input_norm_b, dsa_q_in_.as<uint16_t>(), ld_, T,
                                                          m_.width, m_.dsa_norm_eps));
@@ -1658,19 +1697,29 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
           TS_RETURN_IF_ERROR(
               run_lin(mq.dsa.weights_proj, h_.as<uint16_t>(), ld_, dsa_w_.data(), DType::kBF16, ld_dsa_w_));
 
-          for (int t0 = 0; t0 < T; t0 += dsa_score_chunk_) {
-            const int chunk = std::min(dsa_score_chunk_, T - t0);
+          const int score_stride = std::max(1, std::min(dsa_max_ctx_, a.step.kv_len));
+          const int score_chunk =
+              std::max(1, std::min(T, static_cast<int>(dsa_scores_scratch_elems_ / static_cast<size_t>(score_stride))));
+          for (int t0 = 0; t0 < T; t0 += score_chunk) {
+            const int chunk = std::min(score_chunk, T - t0);
             TS_RETURN_IF_ERROR(blocks::nemochonk_dsa_score_topk(
                 s, dsa_q_.as<uint16_t>(), ld_dsa_q_, dsa_w_.as<uint16_t>(), ld_dsa_w_, k_cache_layer, dsa_max_ctx_,
                 dsa_scores_scratch_.as<uint32_t>(), dsa_topk_pos_.as<int32_t>(), dsa_topk_cnt_.as<int32_t>(), a.step,
-                a.seqs, t0, chunk, m_.dsa_n_heads, m_.dsa_head_dim, m_.dsa_topk));
+                a.seqs, t0, chunk, m_.dsa_n_heads, m_.dsa_head_dim, m_.dsa_topk, score_stride));
           }
-          TS_RETURN_IF_ERROR(blocks::nemochonk_dsa_sparse_attn_fp16(
+#if defined(TWOSTROKE_HAVE_CUDA)
+          if (T >= 512 && mq.wo.format == blocks::MatrixFormat::kNVFP4) {
+            blocks::nvfp4_prefetch_detile(s, mq.wo, T);
+          }
+#endif
+          TS_RETURN_IF_ERROR(blocks::nemochonk_dsa_sparse_attn(
               s, qkv_.as<uint16_t>(), ld_qkv_, kv_view, kv_idx, dsa_topk_pos_.as<int32_t>(),
               dsa_topk_cnt_.as<int32_t>(), att_.as<uint16_t>(), ld_att_, a.step, a.seqs, m_.attention.heads,
-              m_.dsa_topk, m_.attention.score_scale));
+              m_.dsa_topk, m_.attention.score_scale, 0, ps));
           return run_lin(mq.wo, att_.as<uint16_t>(), ld_att_, out_u, DType::kBF16, ld_);
         }
+      } else {
+        TS_RETURN_IF_ERROR(run_lin(mq.qkv, h_.as<uint16_t>(), ld_, qkv_.data(), DType::kBF16, ld_qkv_));
       }
 
       lm::AttentionArgs at;
@@ -1686,6 +1735,11 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
       at.v_off = q_dim + kv_dim;
       at.out = att_.as<uint16_t>();
       at.out_ld = ld_att_;
+#if defined(TWOSTROKE_HAVE_CUDA)
+      if (T >= 512 && mq.wo.format == blocks::MatrixFormat::kNVFP4) {
+        blocks::nvfp4_prefetch_detile(s, mq.wo, T);
+      }
+#endif
       TS_RETURN_IF_ERROR(attention_->run(s, at).with_context("nemochonk attn"));
       return run_lin(mq.wo, att_.as<uint16_t>(), ld_att_, out_u, DType::kBF16, ld_);
     };
@@ -1726,6 +1780,11 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
       }
 
       const uint16_t* routed_norm = m_.expert_latent_rms_norm ? moe.routed_norm : nullptr;
+#if defined(TWOSTROKE_HAVE_CUDA)
+      if (T >= 512 && moe.routed_up.format == blocks::MatrixFormat::kNVFP4) {
+        blocks::nvfp4_prefetch_detile(s, moe.routed_up, T);
+      }
+#endif
       if (!moe.host_offloaded) {
         TS_RETURN_IF_ERROR(blocks::nemochonk_mxfp4_moe_w1_act(
             s, lat_in, lat_in_ld, moe.w1_u8, moe.w1_scale_u8, topk_ids_.as<int32_t>(), moe_mid_.as<uint16_t>(), T,
@@ -1916,11 +1975,35 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
       return {nullptr, nullptr};
     };
 
+#if defined(TWOSTROKE_HAVE_CUDA)
+    auto layer_first_nvfp4 = [](const NemoLayer& ly) -> const blocks::MatrixDesc* {
+      switch (ly.kind) {
+        case NemoLayerKind::kGdpOnly:
+        case NemoLayerKind::kGdpMoe:
+          return &ly.gdp.qkvg;
+        case NemoLayerKind::kDenseFfn:
+          return &ly.dense_w1;
+        case NemoLayerKind::kAttnOnly:
+        case NemoLayerKind::kAttnMoe:
+          return &ly.mqa.qkv;
+      }
+      return nullptr;
+    };
+#endif
+
     if (m_.layers.empty()) {
       TS_RETURN_IF_ERROR(blocks::nemochonk_wide_read_rmsnorm(
           s, R_.as<uint16_t>(), m_.final_read_logit, m_.final_norm, x_.as<uint16_t>(), ld_, T, m_.num_residuals,
           m_.width, eps));
     } else {
+#if defined(TWOSTROKE_HAVE_CUDA)
+      if (T >= 512) {
+        if (const blocks::MatrixDesc* w0 = layer_first_nvfp4(m_.layers[0]);
+            w0 && w0->format == blocks::MatrixFormat::kNVFP4) {
+          blocks::nvfp4_prefetch_detile(s, *w0, T);
+        }
+      }
+#endif
       const auto first_read = layer_entry_read(m_.layers[0]);
       TS_RETURN_IF_ERROR(blocks::nemochonk_wide_read_rmsnorm(
           s, R_.as<uint16_t>(), first_read.first, first_read.second, h_.as<uint16_t>(), ld_, T, m_.num_residuals,
@@ -1940,10 +2023,21 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
         const uint16_t* next_sc_norm = next_is_moe ? m_.layers[li + 1].moe.shortcut_moe_pre_norm : nullptr;
         uint16_t* next_sc_out = next_is_moe ? h_sc_.as<uint16_t>() : nullptr;
         const int next_sc_ld = next_is_moe ? ld_ : 0;
+        auto prefetch_next_layer = [&]() {
+#if defined(TWOSTROKE_HAVE_CUDA)
+          if (T >= 512 && !is_last) {
+            if (const blocks::MatrixDesc* nw = layer_first_nvfp4(m_.layers[li + 1]);
+                nw && nw->format == blocks::MatrixFormat::kNVFP4) {
+              blocks::nvfp4_prefetch_detile(s, *nw, T);
+            }
+          }
+#endif
+        };
 
         switch (ly.kind) {
           case NemoLayerKind::kGdpOnly: {
             TS_RETURN_IF_ERROR(run_gdp(ly.gdp, ly.sub_index, u_mixer_.as<uint16_t>()));
+            prefetch_next_layer();
             TS_RETURN_IF_ERROR(blocks::nemochonk_wide_write_read_rmsnorm(
                 s, R_.as<uint16_t>(), u_mixer_.as<uint16_t>(), ld_, nullptr, 0, ly.attn_conn.write_logit,
                 ly.attn_conn.ret_logit, m_.max_forget, next_read.first, next_read.second, next_out, ld_, T,
@@ -1955,15 +2049,16 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
                                    ly.dense_w1.format == blocks::MatrixFormat::kNVFP4);
             const blocks::MatrixDesc* next_w =
                 (ly.dense_w2.format == blocks::MatrixFormat::kNVFP4) ? &ly.dense_w2 : nullptr;
-            TS_RETURN_IF_ERROR(run_lin(ly.dense_w1, h_.as<uint16_t>(), ld_, ffn_mid_.data(), DType::kBF16, m_.ffn_dim,
+            TS_RETURN_IF_ERROR(run_lin(ly.dense_w1, h_.as<uint16_t>(), ld_, ffn_mid_, DType::kBF16, m_.ffn_dim,
                                        fuse_act ? m_.sq_relu_clamp : 0.0f, next_w));
             if (!fuse_act) {
               TS_RETURN_IF_ERROR(blocks::nemochonk_clamped_sq_relu(
-                  s, ffn_mid_.as<uint16_t>(), static_cast<int64_t>(T) * static_cast<int64_t>(m_.ffn_dim),
+                  s, ffn_mid_, static_cast<int64_t>(T) * static_cast<int64_t>(m_.ffn_dim),
                   m_.sq_relu_clamp));
             }
-            TS_RETURN_IF_ERROR(run_w2_sparse_or_lin(s, ly.dense_w2, ly.dense_w2_col, ffn_mid_.as<uint16_t>(),
+            TS_RETURN_IF_ERROR(run_w2_sparse_or_lin(s, ly.dense_w2, ly.dense_w2_col, ffn_mid_,
                                                     m_.ffn_dim, T, u_shared_.as<uint16_t>(), ld_));
+            prefetch_next_layer();
             TS_RETURN_IF_ERROR(blocks::nemochonk_wide_write_read_rmsnorm(
                 s, R_.as<uint16_t>(), u_shared_.as<uint16_t>(), ld_, nullptr, 0, ly.ffn_conn.write_logit,
                 ly.ffn_conn.ret_logit, m_.max_forget, next_read.first, next_read.second, next_out, ld_, T,
@@ -1972,6 +2067,7 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
           }
           case NemoLayerKind::kAttnOnly: {
             TS_RETURN_IF_ERROR(run_mqa(ly.mqa, ly.sub_index, u_mixer_.as<uint16_t>()));
+            prefetch_next_layer();
             TS_RETURN_IF_ERROR(blocks::nemochonk_wide_write_read_rmsnorm(
                 s, R_.as<uint16_t>(), u_mixer_.as<uint16_t>(), ld_, nullptr, 0, ly.attn_conn.write_logit,
                 ly.attn_conn.ret_logit, m_.max_forget, next_read.first, next_read.second, next_out, ld_, T,
@@ -1998,6 +2094,11 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
             // 2 & 3. Mixer write: R_mid = Write_attn(R, u_mixer), fused with shared-expert read when active.
             const uint16_t* u_shared_ptr = nullptr;
             if (m_.num_shared_experts > 0) {
+#if defined(TWOSTROKE_HAVE_CUDA)
+              if (T >= 512 && ly.moe.shared_w1.format == blocks::MatrixFormat::kNVFP4) {
+                blocks::nvfp4_prefetch_detile(s, ly.moe.shared_w1, T);
+              }
+#endif
               TS_RETURN_IF_ERROR(blocks::nemochonk_wide_write_read_rmsnorm(
                   s, R_.as<uint16_t>(), u_mixer_.as<uint16_t>(), ld_, nullptr, 0, ly.attn_conn.write_logit,
                   ly.attn_conn.ret_logit, m_.max_forget, ly.ffn_conn.read_logit, ly.moe.ffn_norm, h_.as<uint16_t>(),
@@ -2006,15 +2107,15 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
                                      ly.moe.shared_w1.format == blocks::MatrixFormat::kNVFP4);
               const blocks::MatrixDesc* next_w =
                   (ly.moe.shared_w2.format == blocks::MatrixFormat::kNVFP4) ? &ly.moe.shared_w2 : nullptr;
-              TS_RETURN_IF_ERROR(run_lin(ly.moe.shared_w1, h_.as<uint16_t>(), ld_, ffn_mid_.data(), DType::kBF16,
+              TS_RETURN_IF_ERROR(run_lin(ly.moe.shared_w1, h_.as<uint16_t>(), ld_, ffn_mid_, DType::kBF16,
                                          m_.shared_h, fuse_act ? m_.sq_relu_clamp : 0.0f, next_w));
               if (!fuse_act) {
                 TS_RETURN_IF_ERROR(blocks::nemochonk_clamped_sq_relu(
-                    s, ffn_mid_.as<uint16_t>(), static_cast<int64_t>(T) * static_cast<int64_t>(m_.shared_h),
+                    s, ffn_mid_, static_cast<int64_t>(T) * static_cast<int64_t>(m_.shared_h),
                     m_.sq_relu_clamp));
               }
               TS_RETURN_IF_ERROR(run_w2_sparse_or_lin(s, ly.moe.shared_w2, ly.moe.shared_w2_col,
-                                                      ffn_mid_.as<uint16_t>(), m_.shared_h, T, u_shared_.as<uint16_t>(),
+                                                      ffn_mid_, m_.shared_h, T, u_shared_.as<uint16_t>(),
                                                       ld_));
               u_shared_ptr = u_shared_.as<uint16_t>();
             } else {
@@ -2024,6 +2125,7 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
             }
 
             // 4. Combined FFN write fused with next layer's entry read (or final readout into x_).
+            prefetch_next_layer();
             TS_RETURN_IF_ERROR(blocks::nemochonk_wide_write_read_rmsnorm(
                 s, R_.as<uint16_t>(), u_routed_.as<uint16_t>(), ld_, u_shared_ptr, u_shared_ptr ? ld_ : 0,
                 ly.ffn_conn.write_logit, ly.ffn_conn.ret_logit, m_.max_forget, next_read.first, next_read.second,
@@ -2072,7 +2174,7 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
     }
 
     if (m_.head_q8_0) {
-#ifdef TWOSTROKE_HAVE_METAL
+#if defined(TWOSTROKE_HAVE_METAL) || defined(TWOSTROKE_HAVE_CUDA)
       if (m_.head_q8_0_codes && m_.head_q8_0_scales) {
         return blocks::nemochonk_q8_0_split_linear_f32(s, head_in, ld_, m_.head_q8_0_codes, m_.head_q8_0_scales,
                                                        a.logits, ld_logits_, B, m_.head_rows, m_.width)
@@ -2114,7 +2216,7 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
     if (m_.host_embedding) {
       // Pass nullptr for host_ids so mtp_sync_kv synchronizes before reusing host_embed_stage_.
       TS_RETURN_IF_ERROR(run_host_embed(s, a.step, a.seqs, nullptr, 0, 0, nullptr, nullptr, nullptr, nullptr,
-                                        mtp_sync_e_)
+                                        moe_mid_, mtp_sync_e_off_)
                              .with_context("nemochonk mtp_sync_kv host embed"));
     } else {
       blocks::EmbedArgs e;
@@ -2124,19 +2226,24 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
       e.table_q8_0 = m_.embedding_q8_0;
       e.step = a.step;
       e.seqs = a.seqs;
-      e.x = mtp_sync_e_.data();
+      e.x = mtp_sync_e_;
       e.x_type = DType::kBF16;
       e.ldx = ld_;
       TS_RETURN_IF_ERROR(blocks::embed(s, e).with_context("nemochonk mtp_sync_kv embed"));
     }
 
+#if defined(TWOSTROKE_HAVE_CUDA)
+    if (T >= 512 && m_.mtp.linear.format == blocks::MatrixFormat::kNVFP4) {
+      blocks::nvfp4_prefetch_detile(s, m_.mtp.linear, T);
+    }
+#endif
     TS_RETURN_IF_ERROR(blocks::nemochonk_mtp_fuse_norm_concat(
-        s, mtp_sync_e_.as<uint16_t>(), ld_, hidden, ld_, m_.mtp.norm_e, m_.mtp.norm_h, mtp_concat_.as<uint16_t>(), T,
+        s, mtp_sync_e_, ld_, hidden, ld_, m_.mtp.norm_e, m_.mtp.norm_h, mtp_concat_, T,
         m_.width, eps));
 
     blocks::LinearArgs fl;
     fl.w = m_.mtp.linear;
-    fl.x = mtp_concat_.as<uint16_t>();
+    fl.x = mtp_concat_;
     fl.ldx = 2 * m_.width;
     fl.tokens = T;
     fl.y = u_mixer_.data();
@@ -2145,6 +2252,21 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
     fl.residual = nullptr;
     TS_RETURN_IF_ERROR(blocks::linear(s, fl).with_context("nemochonk mtp_sync_kv mtp_linear"));
 
+    const int q_dim = m_.attention.out_width();
+    const int kv_dim = m_.attention.kv_heads * m_.attention.head_dim;
+    blocks::MatrixDesc qkv_w = m_.mtp.mqa.qkv;
+    int k_off = q_dim;
+    int v_off = q_dim + kv_dim;
+    if (try_slice_rows(m_.mtp.mqa.qkv, q_dim, 2 * kv_dim, &qkv_w)) {
+      k_off = 0;
+      v_off = kv_dim;
+    }
+
+#if defined(TWOSTROKE_HAVE_CUDA)
+    if (T >= 512 && qkv_w.format == blocks::MatrixFormat::kNVFP4) {
+      blocks::nvfp4_prefetch_detile(s, qkv_w, T);
+    }
+#endif
     blocks::NormArgs na;
     na.x = u_mixer_.data();
     na.x_type = DType::kBF16;
@@ -2159,61 +2281,31 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
     na.ldh = ld_;
     TS_RETURN_IF_ERROR(blocks::rmsnorm(s, na).with_context("nemochonk mtp_sync_kv attn_norm"));
 
-    const int q_dim = m_.attention.out_width();
-    const int kv_dim = m_.attention.kv_heads * m_.attention.head_dim;
-    const bool kv_write_only = !a.step.decode;
-    blocks::MatrixDesc qkv_w = m_.mtp.mqa.qkv;
-    int k_off = q_dim;
-    int v_off = q_dim + kv_dim;
-    if (kv_write_only && try_slice_rows(m_.mtp.mqa.qkv, q_dim, 2 * kv_dim, &qkv_w)) {
-      k_off = 0;
-      v_off = kv_dim;
-    }
-
-    blocks::LinearArgs ql;
-    ql.w = qkv_w;
-    ql.x = h_.as<uint16_t>();
-    ql.ldx = ld_;
-    ql.tokens = T;
-    ql.y = qkv_.data();
-    ql.y_type = DType::kBF16;
-    ql.ldy = ld_qkv_;
-    ql.residual = nullptr;
-    TS_RETURN_IF_ERROR(blocks::linear(s, ql).with_context("nemochonk mtp_sync_kv qkv"));
-
     if (dsa_enabled_ && m_.mtp.mqa.dsa.present) {
-      blocks::LinearArgs kl;
-      kl.w = m_.mtp.mqa.dsa.wk;
-      kl.x = h_.as<uint16_t>();
-      kl.ldx = ld_;
-      kl.tokens = T;
-      kl.y = dsa_k_tmp_.data();
-      kl.y_type = DType::kBF16;
-      kl.ldy = ld_dsa_k_;
-      kl.residual = nullptr;
-      TS_RETURN_IF_ERROR(blocks::linear(s, kl).with_context("nemochonk mtp_sync_kv dsa_wk"));
       uint16_t* k_cache_layer =
           dsa_k_cache_.as<uint16_t>() + static_cast<size_t>(m_.mtp.kv_layer_idx) * dsa_layer_k_elems_;
-      TS_RETURN_IF_ERROR(blocks::nemochonk_dsa_layernorm_store_k(
-          s, dsa_k_tmp_.as<uint16_t>(), ld_dsa_k_, m_.mtp.mqa.dsa.k_norm_w, m_.mtp.mqa.dsa.k_norm_b, m_.dsa_norm_eps,
-          k_cache_layer, dsa_max_ctx_, a.step, a.seqs, m_.dsa_head_dim));
+      TS_RETURN_IF_ERROR(run_qkv_and_dsa_k(s, qkv_w, m_.mtp.mqa.dsa, h_.as<uint16_t>(), ld_, T, qkv_.as<uint16_t>(),
+                                           ld_qkv_, k_cache_layer, a.step, a.seqs)
+                             .with_context("nemochonk mtp_sync_kv qkv+dsa_k"));
+    } else {
+      blocks::LinearArgs ql;
+      ql.w = qkv_w;
+      ql.x = h_.as<uint16_t>();
+      ql.ldx = ld_;
+      ql.tokens = T;
+      ql.y = qkv_.data();
+      ql.y_type = DType::kBF16;
+      ql.ldy = ld_qkv_;
+      ql.residual = nullptr;
+      TS_RETURN_IF_ERROR(blocks::linear(s, ql).with_context("nemochonk mtp_sync_kv qkv"));
     }
 
-    lm::AttentionArgs at;
-    at.step = a.step;
-    at.seqs = a.seqs;
-    at.kv = a.kv;
-    at.kv_layer = m_.mtp.kv_layer_idx;
-    at.q_gain = nullptr;
-    at.k_gain = nullptr;
-    at.qkv = qkv_.as<uint16_t>();
-    at.qkv_ld = ld_qkv_;
-    at.k_off = k_off;
-    at.v_off = v_off;
-    at.out = att_.as<uint16_t>();
-    at.out_ld = ld_att_;
-    at.kv_write_only = kv_write_only;
-    return attention_->run(s, at).with_context("nemochonk mtp_sync_kv attn");
+    blocks::KvView kv_view = a.kv;
+    kv_view.heads = m_.attention.kv_heads;
+    kv_view.head_dim = m_.attention.head_dim;
+    return blocks::nemochonk_dsa_store_kv(s, qkv_.as<uint16_t>(), ld_qkv_, k_off, v_off, kv_view, m_.mtp.kv_layer_idx,
+                                          a.step, a.seqs, attention_->pair_scales(m_.mtp.kv_layer_idx))
+        .with_context("nemochonk mtp_sync_kv store");
   }
 
   Status mtp_draft(backend::Stream& s, const lm::MtpDraftArgs& a) override {
@@ -2283,8 +2375,8 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
     // 3. Fuse [RMSNorm(e, mtp_norm_e), RMSNorm(h, mtp_norm_h)] -> mtp_linear -> r0 in mtp_h_.
     TS_RETURN_IF_ERROR(blocks::nemochonk_mtp_fuse_norm_concat(
         s, mtp_e_.as<uint16_t>(), ld_, mtp_h_.as<uint16_t>(), ld_, m_.mtp.norm_e, m_.mtp.norm_h,
-        mtp_concat_.as<uint16_t>(), B, m_.width, eps));
-    TS_RETURN_IF_ERROR(run_lin_b(m_.mtp.linear, mtp_concat_.as<uint16_t>(), 2 * m_.width, mtp_h_.data(), DType::kBF16,
+        mtp_concat_, B, m_.width, eps));
+    TS_RETURN_IF_ERROR(run_lin_b(m_.mtp.linear, mtp_concat_, 2 * m_.width, mtp_h_.data(), DType::kBF16,
                                  ld_));
 
     // 4a. MTP NoPE MQA attention from pre-mixer r0 (mtp_h_).
@@ -2300,28 +2392,34 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
     na.seqs = a.seqs;
     na.h = h_.as<uint16_t>();
     na.ldh = ld_;
-    TS_RETURN_IF_ERROR(blocks::rmsnorm(s, na).with_context("nemochonk mtp attn_norm"));
+    const bool fused_mtp_dual_norm = m_.mtp.is_moe;
+    if (fused_mtp_dual_norm) {
+      TS_RETURN_IF_ERROR(blocks::nemochonk_dual_rmsnorm_bf16(
+                             s, mtp_h_.as<uint16_t>(), m_.mtp.mqa.attn_norm, h_.as<uint16_t>(),
+                             m_.mtp.moe.shortcut_moe_pre_norm, h_sc_.as<uint16_t>(), B, ld_, m_.width, eps)
+                             .with_context("nemochonk mtp dual_rmsnorm"));
+    } else {
+      TS_RETURN_IF_ERROR(blocks::rmsnorm(s, na).with_context("nemochonk mtp attn_norm"));
+    }
 
     const int q_dim = m_.attention.out_width();
     const int kv_dim = m_.attention.kv_heads * m_.attention.head_dim;
-    TS_RETURN_IF_ERROR(run_lin_b(m_.mtp.mqa.qkv, h_.as<uint16_t>(), ld_, qkv_.data(), DType::kBF16, ld_qkv_));
 
     bool mtp_used_dsa = false;
     if (dsa_enabled_ && m_.mtp.mqa.dsa.present) {
       const DsaWeights& dsa = m_.mtp.mqa.dsa;
       uint16_t* k_cache_layer =
           dsa_k_cache_.as<uint16_t>() + static_cast<size_t>(m_.mtp.kv_layer_idx) * dsa_layer_k_elems_;
-      TS_RETURN_IF_ERROR(run_lin_b(dsa.wk, h_.as<uint16_t>(), ld_, dsa_k_tmp_.data(), DType::kBF16, ld_dsa_k_));
-      TS_RETURN_IF_ERROR(blocks::nemochonk_dsa_layernorm_store_k(s, dsa_k_tmp_.as<uint16_t>(), ld_dsa_k_, dsa.k_norm_w,
-                                                                 dsa.k_norm_b, m_.dsa_norm_eps, k_cache_layer,
-                                                                 dsa_max_ctx_, a.step, a.seqs, m_.dsa_head_dim));
+      TS_RETURN_IF_ERROR(run_qkv_and_dsa_k(s, m_.mtp.mqa.qkv, dsa, h_.as<uint16_t>(), ld_, B, qkv_.as<uint16_t>(),
+                                           ld_qkv_, k_cache_layer, a.step, a.seqs));
 
-      if (a.step.kv_len > m_.dsa_topk && a.kv.codec == blocks::kKvFp16) {
+      if (a.step.kv_len > m_.dsa_topk && a.step.kv_len <= dsa_max_ctx_) {
         blocks::KvView kv_view = a.kv;
         kv_view.heads = m_.attention.kv_heads;
         kv_view.head_dim = m_.attention.head_dim;
-        TS_RETURN_IF_ERROR(blocks::nemochonk_dsa_store_kv_fp16(s, qkv_.as<uint16_t>(), ld_qkv_, q_dim, q_dim + kv_dim,
-                                                               kv_view, m_.mtp.kv_layer_idx, a.step, a.seqs));
+        const float* ps = attention_->pair_scales(m_.mtp.kv_layer_idx);
+        TS_RETURN_IF_ERROR(blocks::nemochonk_dsa_store_kv(s, qkv_.as<uint16_t>(), ld_qkv_, q_dim, q_dim + kv_dim,
+                                                          kv_view, m_.mtp.kv_layer_idx, a.step, a.seqs, ps));
         TS_RETURN_IF_ERROR(blocks::nemochonk_layernorm(s, h_.as<uint16_t>(), ld_, dsa.q_input_norm_w,
                                                        dsa.q_input_norm_b, dsa_q_in_.as<uint16_t>(), ld_, B, m_.width,
                                                        m_.dsa_norm_eps));
@@ -2329,19 +2427,24 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
         TS_RETURN_IF_ERROR(
             run_lin_b(dsa.weights_proj, h_.as<uint16_t>(), ld_, dsa_w_.data(), DType::kBF16, ld_dsa_w_));
 
-        for (int t0 = 0; t0 < B; t0 += dsa_score_chunk_) {
-          const int chunk = std::min(dsa_score_chunk_, B - t0);
+        const int score_stride = std::max(1, std::min(dsa_max_ctx_, a.step.kv_len));
+        const int score_chunk =
+            std::max(1, std::min(B, static_cast<int>(dsa_scores_scratch_elems_ / static_cast<size_t>(score_stride))));
+        for (int t0 = 0; t0 < B; t0 += score_chunk) {
+          const int chunk = std::min(score_chunk, B - t0);
           TS_RETURN_IF_ERROR(blocks::nemochonk_dsa_score_topk(
               s, dsa_q_.as<uint16_t>(), ld_dsa_q_, dsa_w_.as<uint16_t>(), ld_dsa_w_, k_cache_layer, dsa_max_ctx_,
               dsa_scores_scratch_.as<uint32_t>(), dsa_topk_pos_.as<int32_t>(), dsa_topk_cnt_.as<int32_t>(), a.step,
-              a.seqs, t0, chunk, m_.dsa_n_heads, m_.dsa_head_dim, m_.dsa_topk));
+              a.seqs, t0, chunk, m_.dsa_n_heads, m_.dsa_head_dim, m_.dsa_topk, score_stride));
         }
-        TS_RETURN_IF_ERROR(blocks::nemochonk_dsa_sparse_attn_fp16(
+        TS_RETURN_IF_ERROR(blocks::nemochonk_dsa_sparse_attn(
             s, qkv_.as<uint16_t>(), ld_qkv_, kv_view, m_.mtp.kv_layer_idx, dsa_topk_pos_.as<int32_t>(),
             dsa_topk_cnt_.as<int32_t>(), att_.as<uint16_t>(), ld_att_, a.step, a.seqs, m_.attention.heads, m_.dsa_topk,
-            m_.attention.score_scale));
+            m_.attention.score_scale, 0, ps));
         mtp_used_dsa = true;
       }
+    } else {
+      TS_RETURN_IF_ERROR(run_lin_b(m_.mtp.mqa.qkv, h_.as<uint16_t>(), ld_, qkv_.data(), DType::kBF16, ld_qkv_));
     }
     if (!mtp_used_dsa) {
       lm::AttentionArgs at;
@@ -2364,22 +2467,26 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
     // 4b. Single-stream Shortcut Latent MoE (routed from SAME pre-mixer r0 in mtp_h_).
     if (m_.mtp.is_moe) {
       const MoeWeights& moe = m_.mtp.moe;
-      na.x = mtp_h_.data();
-      na.gain = moe.shortcut_moe_pre_norm;
-      na.h = h_.as<uint16_t>();
-      TS_RETURN_IF_ERROR(blocks::rmsnorm(s, na).with_context("nemochonk mtp shortcut_moe_pre_norm"));
+      const uint16_t* moe_in_h = h_.as<uint16_t>();
+      if (fused_mtp_dual_norm) {
+        moe_in_h = h_sc_.as<uint16_t>();
+      } else {
+        na.x = mtp_h_.data();
+        na.gain = moe.shortcut_moe_pre_norm;
+        na.h = h_.as<uint16_t>();
+        TS_RETURN_IF_ERROR(blocks::rmsnorm(s, na).with_context("nemochonk mtp shortcut_moe_pre_norm"));
+      }
       const uint16_t* lat_in = moe_lat_in_.as<uint16_t>();
       int lat_in_ld = ld_lat_;
       if (moe.gate_down_stacked) {
-        TS_RETURN_IF_ERROR(
-            run_lin_b(moe.gate, h_.as<uint16_t>(), ld_, router_logits_.data(), DType::kBF16, ld_router_));
+        TS_RETURN_IF_ERROR(run_lin_b(moe.gate, moe_in_h, ld_, router_logits_.data(), DType::kBF16, ld_router_));
         TS_RETURN_IF_ERROR(blocks::nemochonk_moe_topk(s, router_logits_.as<uint16_t>(), ld_router_, moe.router_biases,
                                                       topk_ids_.as<int32_t>(), topk_weights_.as<float>(), B,
                                                       m_.num_experts, m_.top_k, m_.routed_scale));
         lat_in = router_logits_.as<uint16_t>() + m_.num_experts;
         lat_in_ld = ld_router_;
       } else {
-        TS_RETURN_IF_ERROR(run_fp8_bf16_paired_or_lin(s, moe.routed_down, moe.gate, h_.as<uint16_t>(), ld_, B,
+        TS_RETURN_IF_ERROR(run_fp8_bf16_paired_or_lin(s, moe.routed_down, moe.gate, moe_in_h, ld_, B,
                                                       moe_lat_in_.as<uint16_t>(), ld_lat_,
                                                       router_logits_.as<uint16_t>(), ld_router_));
         TS_RETURN_IF_ERROR(blocks::nemochonk_moe_topk(s, router_logits_.as<uint16_t>(), ld_router_, moe.router_biases,
@@ -2406,47 +2513,44 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
                                    ld_));
     }
 
-    // 4c. Single-stream residual update: r1 = r0 + u_mixer.
-    TS_RETURN_IF_ERROR(blocks::nemochonk_add_bf16(s, mtp_h_.as<uint16_t>(), ld_, u_mixer_.as<uint16_t>(), ld_, B,
-                                                  m_.width));
-
-    // 4d. Shared expert from post-mixer r1, then r_out = r1 + u_routed + u_shared.
-    if (m_.mtp.is_moe) {
+    // 4c-5. Single-stream residual updates + shared expert + final MTP RMSNorm.
+    if (m_.mtp.is_moe && m_.num_shared_experts > 0) {
       const MoeWeights& moe = m_.mtp.moe;
-      if (m_.num_shared_experts > 0) {
-        na.x = mtp_h_.data();
-        na.gain = moe.ffn_norm;
-        na.h = h_.as<uint16_t>();
-        TS_RETURN_IF_ERROR(blocks::rmsnorm(s, na).with_context("nemochonk mtp ffn_norm"));
-        const bool fuse_act = (moe.shared_w1.format == blocks::MatrixFormat::kFP8 ||
-                               moe.shared_w1.format == blocks::MatrixFormat::kNVFP4);
-        const blocks::MatrixDesc* next_w =
-            (moe.shared_w2.format == blocks::MatrixFormat::kNVFP4) ? &moe.shared_w2 : nullptr;
-        TS_RETURN_IF_ERROR(run_lin_b(moe.shared_w1, h_.as<uint16_t>(), ld_, ffn_mid_.data(), DType::kBF16,
-                                     m_.shared_h, fuse_act ? m_.sq_relu_clamp : 0.0f, next_w));
-        if (!fuse_act) {
-          TS_RETURN_IF_ERROR(blocks::nemochonk_clamped_sq_relu(
-              s, ffn_mid_.as<uint16_t>(), static_cast<int64_t>(B) * static_cast<int64_t>(m_.shared_h),
-              m_.sq_relu_clamp));
-        }
-        TS_RETURN_IF_ERROR(run_w2_sparse_or_lin(s, moe.shared_w2, moe.shared_w2_col, ffn_mid_.as<uint16_t>(),
-                                                m_.shared_h, B, u_shared_.as<uint16_t>(), ld_));
-        TS_RETURN_IF_ERROR(blocks::nemochonk_add_bf16(s, u_routed_.as<uint16_t>(), ld_, u_shared_.as<uint16_t>(), ld_,
-                                                      B, m_.width));
+      TS_RETURN_IF_ERROR(blocks::nemochonk_add_rmsnorm_bf16(s, mtp_h_.as<uint16_t>(), u_mixer_.as<uint16_t>(), nullptr,
+                                                            moe.ffn_norm, h_.as<uint16_t>(), B, ld_, m_.width, eps)
+                             .with_context("nemochonk mtp add_ffn_norm"));
+      const bool fuse_act = (moe.shared_w1.format == blocks::MatrixFormat::kFP8 ||
+                             moe.shared_w1.format == blocks::MatrixFormat::kNVFP4);
+      const blocks::MatrixDesc* next_w =
+          (moe.shared_w2.format == blocks::MatrixFormat::kNVFP4) ? &moe.shared_w2 : nullptr;
+      TS_RETURN_IF_ERROR(run_lin_b(moe.shared_w1, h_.as<uint16_t>(), ld_, ffn_mid_, DType::kBF16, m_.shared_h,
+                                   fuse_act ? m_.sq_relu_clamp : 0.0f, next_w));
+      if (!fuse_act) {
+        TS_RETURN_IF_ERROR(blocks::nemochonk_clamped_sq_relu(
+            s, ffn_mid_, static_cast<int64_t>(B) * static_cast<int64_t>(m_.shared_h),
+            m_.sq_relu_clamp));
       }
-      TS_RETURN_IF_ERROR(blocks::nemochonk_add_bf16(s, mtp_h_.as<uint16_t>(), ld_, u_routed_.as<uint16_t>(), ld_, B,
-                                                    m_.width));
+      TS_RETURN_IF_ERROR(run_w2_sparse_or_lin(s, moe.shared_w2, moe.shared_w2_col, ffn_mid_, m_.shared_h,
+                                              B, u_shared_.as<uint16_t>(), ld_));
+      TS_RETURN_IF_ERROR(blocks::nemochonk_add_rmsnorm_bf16(s, mtp_h_.as<uint16_t>(), u_routed_.as<uint16_t>(),
+                                                            u_shared_.as<uint16_t>(), m_.mtp.norm, h_.as<uint16_t>(), B,
+                                                            ld_, m_.width, eps)
+                             .with_context("nemochonk mtp add_final_norm"));
+    } else if (m_.mtp.is_moe) {
+      TS_RETURN_IF_ERROR(
+          blocks::nemochonk_add_bf16(s, mtp_h_.as<uint16_t>(), ld_, u_mixer_.as<uint16_t>(), ld_, B, m_.width));
+      TS_RETURN_IF_ERROR(blocks::nemochonk_add_rmsnorm_bf16(s, mtp_h_.as<uint16_t>(), u_routed_.as<uint16_t>(), nullptr,
+                                                            m_.mtp.norm, h_.as<uint16_t>(), B, ld_, m_.width, eps)
+                             .with_context("nemochonk mtp add_final_norm"));
+    } else {
+      TS_RETURN_IF_ERROR(blocks::nemochonk_add_rmsnorm_bf16(s, mtp_h_.as<uint16_t>(), u_mixer_.as<uint16_t>(), nullptr,
+                                                            m_.mtp.norm, h_.as<uint16_t>(), B, ld_, m_.width, eps)
+                             .with_context("nemochonk mtp add_final_norm"));
     }
-
-    // 5. Final MTP RMSNorm -> shared lm_head -> optional greedy argmax.
-    na.x = mtp_h_.data();
-    na.gain = m_.mtp.norm;
-    na.h = h_.as<uint16_t>();
-    TS_RETURN_IF_ERROR(blocks::rmsnorm(s, na).with_context("nemochonk mtp_norm"));
 
     const int v_draft = (draft_vocab_ > 0 && draft_vocab_ < m_.sample_rows) ? draft_vocab_ : m_.sample_rows;
     if (m_.head_q8_0) {
-#ifdef TWOSTROKE_HAVE_METAL
+#if defined(TWOSTROKE_HAVE_METAL) || defined(TWOSTROKE_HAVE_CUDA)
       if (m_.head_q8_0_codes && m_.head_q8_0_scales) {
         TS_RETURN_IF_ERROR(blocks::nemochonk_q8_0_split_linear_f32(s, h_.as<uint16_t>(), ld_, m_.head_q8_0_codes,
                                                                    m_.head_q8_0_scales, a.logits, ld_logits_, B,
@@ -2630,6 +2734,89 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
     return run_one(w_bf16, y_bf16, ld_bf16);
   }
 
+  Status run_qkv_and_dsa_k(backend::Stream& s, const blocks::MatrixDesc& qkv_w, const DsaWeights& dsa,
+                           const uint16_t* in, int ldin, int tokens, uint16_t* qkv_out, int ld_qkv,
+                           uint16_t* k_cache_layer, const blocks::StepView& step, const blocks::SeqView& seqs) {
+    bool paired_launched = false;
+#if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA) || defined(TWOSTROKE_HAVE_METAL)
+    if (tokens >= 1 && tokens <= 8 && dsa.wk.format == blocks::MatrixFormat::kBF16) {
+      if (qkv_w.format == blocks::MatrixFormat::kFP8) {
+        blocks::Fp8Args fa;
+        fa.w = qkv_w;
+        fa.x = in;
+        fa.ldx = ldin;
+        fa.tokens = tokens;
+        fa.y = qkv_out;
+        fa.y_type = kernels::dense::DType::kBF16;
+        fa.ldy = ld_qkv;
+        fa.residual = nullptr;
+        TS_RETURN_IF_ERROR(blocks::try_fp8_bf16_paired_gemv(s, fa, dsa.wk, dsa_k_tmp_.as<uint16_t>(), ld_dsa_k_,
+                                                            paired_launched));
+      } else if (qkv_w.format == blocks::MatrixFormat::kNVFP4) {
+        blocks::Nvfp4Args na;
+        na.w = qkv_w;
+        na.x = in;
+        na.ldx = ldin;
+        na.tokens = tokens;
+        na.y = qkv_out;
+        na.y_type = kernels::dense::DType::kBF16;
+        na.ldy = ld_qkv;
+        na.residual = nullptr;
+        TS_RETURN_IF_ERROR(blocks::try_nvfp4_bf16_paired_gemv(s, na, dsa.wk, dsa_k_tmp_.as<uint16_t>(), ld_dsa_k_,
+                                                              paired_launched));
+      }
+    }
+#endif
+    if (paired_launched) {
+      return blocks::nemochonk_dsa_layernorm_store_k(s, dsa_k_tmp_.as<uint16_t>(), ld_dsa_k_, dsa.k_norm_w,
+                                                     dsa.k_norm_b, m_.dsa_norm_eps, k_cache_layer, dsa_max_ctx_, step,
+                                                     seqs, m_.dsa_head_dim);
+    }
+
+    blocks::LinearArgs ql;
+    ql.w = qkv_w;
+    ql.x = in;
+    ql.ldx = ldin;
+    ql.tokens = tokens;
+    ql.y = qkv_out;
+    ql.y_type = kernels::dense::DType::kBF16;
+    ql.ldy = ld_qkv;
+    ql.residual = nullptr;
+#if defined(TWOSTROKE_HAVE_HIP)
+    ql.fp8_prefill_scratch = fp8_prefill_scratch_.valid() ? &fp8_prefill_scratch_ : nullptr;
+#endif
+    TS_RETURN_IF_ERROR(blocks::linear(s, ql));
+
+#if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)
+    if (tokens >= 1 && tokens <= 8 && step.tokens == tokens && m_.dsa_head_dim == 128 &&
+        dsa.wk.format == blocks::MatrixFormat::kBF16 && dsa.wk.n == 128 && dsa.wk.k == m_.width &&
+        (m_.width & 63) == 0 && (ldin & 7) == 0 && (ld_dsa_k_ & 3) == 0 && dsa_wk_done_cnt_.valid() &&
+        ((reinterpret_cast<uintptr_t>(dsa.wk.data) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(in) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(dsa_k_tmp_.data()) & 7u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(k_cache_layer) & 7u) == 0u)) {
+      return blocks::nemochonk_dsa_wk_layernorm_store_k(
+          s, static_cast<const uint16_t*>(dsa.wk.data), m_.width, in, ldin, dsa.k_norm_w, dsa.k_norm_b, m_.dsa_norm_eps,
+          k_cache_layer, dsa_max_ctx_, dsa_k_tmp_.as<uint16_t>(), ld_dsa_k_, dsa_wk_done_cnt_.as<uint32_t>(), step,
+          seqs, m_.dsa_head_dim);
+    }
+#endif
+
+    blocks::LinearArgs kl;
+    kl.w = dsa.wk;
+    kl.x = in;
+    kl.ldx = ldin;
+    kl.tokens = tokens;
+    kl.y = dsa_k_tmp_.data();
+    kl.y_type = kernels::dense::DType::kBF16;
+    kl.ldy = ld_dsa_k_;
+    kl.residual = nullptr;
+    TS_RETURN_IF_ERROR(blocks::linear(s, kl));
+    return blocks::nemochonk_dsa_layernorm_store_k(s, dsa_k_tmp_.as<uint16_t>(), ld_dsa_k_, dsa.k_norm_w, dsa.k_norm_b,
+                                                   m_.dsa_norm_eps, k_cache_layer, dsa_max_ctx_, step, seqs,
+                                                   m_.dsa_head_dim);
+  }
+
   struct CacheSlot {
     int32_t key = -1;
     uint64_t last_used = 0;
@@ -2656,25 +2843,34 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
   backend::Buffer fp8_prefill_scratch_;
 #endif
   backend::Buffer qkv_, att_;
-  backend::Buffer gdp_qkvg_, gdp_ab_;
-  backend::Buffer ffn_mid_;
+  backend::Buffer gdp_ab_;
   backend::Buffer router_logits_, topk_ids_, topk_weights_, moe_lat_in_, moe_lat_out_, moe_mid_;
   backend::Buffer head_h_;
-  backend::Buffer last_hidden_, mtp_h_, mtp_e_, mtp_concat_, mtp_sync_e_;
+  backend::Buffer last_hidden_, mtp_h_, mtp_e_;
+  // Non-owning views aliased into moe_mid_ (disjoint lifetimes; freed once by moe_mid_).
+  uint16_t* gdp_qkvg_ = nullptr;
+  uint16_t* ffn_mid_ = nullptr;
+  uint16_t* mtp_concat_ = nullptr;
+  uint16_t* mtp_sync_e_ = nullptr;
+  size_t mtp_sync_e_off_ = 0;
 
   // DSA (>2K sparse attention indexing) state and scratch buffers.
   bool dsa_enabled_ = false;
   int dsa_max_ctx_ = 0;
   int dsa_score_chunk_ = 0;
+  size_t dsa_scores_scratch_elems_ = 0;
   size_t dsa_layer_k_elems_ = 0;
   backend::Buffer dsa_k_cache_, dsa_q_in_, dsa_q_, dsa_k_tmp_, dsa_w_;
   backend::Buffer dsa_scores_scratch_, dsa_topk_pos_, dsa_topk_cnt_;
+#if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)
+  backend::Buffer dsa_wk_done_cnt_;
+#endif
 
   // Host-RAM MoE expert tier + optional VRAM LRU hot-expert cache state.
   Status run_host_embed(backend::Stream& s, const blocks::StepView& step, const blocks::SeqView& seqs,
                         const uint16_t* embed_table, int embed_rows, int embed_ld, const int32_t* host_ids,
                         const int32_t* host_row_seq, const int32_t* host_row_ntok, const int32_t* host_row_tok0,
-                        backend::Buffer& dst_buf) {
+                        backend::Buffer& dst_buf, size_t dst_off = 0) {
     const int T = step.tokens;
     if (T <= 0) return Status::ok();
 
@@ -2711,9 +2907,10 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
     // On Apple Metal unified memory, after s.synchronize() completes in the !use_host_ids branch,
     // write directly to the shared destination buffer to avoid both staging allocation and blit overhead.
     const bool direct_shared_write =
-        !use_host_ids && dev_->info().arch.rfind("apple", 0) == 0 && dst_buf.valid() && dst_buf.size() >= copy_bytes;
+        !use_host_ids && dev_->info().arch.rfind("apple", 0) == 0 && dst_buf.valid() &&
+        dst_buf.size() >= dst_off + copy_bytes;
     uint16_t* out = direct_shared_write
-                        ? dst_buf.as<uint16_t>()
+                        ? reinterpret_cast<uint16_t*>(dst_buf.as<uint8_t>() + dst_off)
                         : (host_embed_stage_buf_.valid() ? host_embed_stage_buf_.as<uint16_t>()
                                                          : host_embed_stage_.data());
 
@@ -2793,7 +2990,7 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
     }
 
     if (direct_shared_write) return Status::ok();
-    return dev_->copy_to_device_async(dst_buf, 0, out, copy_bytes, s);
+    return dev_->copy_to_device_async(dst_buf, dst_off, out, copy_bytes, s);
   }
 
   backend::Buffer host_embed_stage_buf_;
@@ -2967,8 +3164,9 @@ Family nemochonk_moe_family(Qwen3BlockOptions o) {
     const bool dup_mqa_kv = (om.model.config.num_key_value_heads == 1 && s.kv_heads == 2);
 
     // 1. Upload tok_embeddings, norm.weight, output.weight via lm::upload_plan().
-    // On tight-VRAM Apple Silicon (<= 64 GiB unified RAM, where recommendedMaxWorkingSetSize < 64 GiB)
-    // or when TS_NEMOCHONK_HOST_EMBED=1, keep tok_embeddings in host RAM to save ~0.80 GiB of wired Metal VRAM.
+    // Keep tok_embeddings on GPU by default even on unified-memory Apple Silicon so MetalGraph and
+    // zero-sync speculative decoding (mtp_draft / mtp_sync_kv) stay enabled; opt in to host-RAM
+    // tok_embeddings via TS_NEMOCHONK_HOST_EMBED=1 if needed.
     const weights::PlanItem* orig_emb_item = plan.find(TensorRole::kEmbedding, -1, TensorPart::kValues);
     const weights::PlanItem* orig_norm_item = plan.find(TensorRole::kFinalNorm, -1, TensorPart::kValues);
     if (!orig_emb_item || !orig_emb_item->src || !orig_norm_item || !orig_norm_item->src)
@@ -2976,9 +3174,7 @@ Family nemochonk_moe_family(Qwen3BlockOptions o) {
 
     const std::optional<int> env_host_embed = get_env_optional_nonneg_int("TS_NEMOCHONK_HOST_EMBED");
     const backend::DeviceInfo& embed_dinfo = device.info();
-    const bool auto_host_embed =
-        (embed_dinfo.arch.rfind("apple", 0) == 0 && embed_dinfo.total_memory < (size_t{64} << 30));
-    bool want_host_embed = env_host_embed.has_value() ? (*env_host_embed != 0) : auto_host_embed;
+    bool want_host_embed = env_host_embed.has_value() ? (*env_host_embed != 0) : false;
     if (want_host_embed && om.model.tied_head) want_host_embed = false;
     if (want_host_embed && !embed_dinfo.integrated) {
       if (env_host_embed.has_value()) {
@@ -2990,7 +3186,7 @@ Family nemochonk_moe_family(Qwen3BlockOptions o) {
 
     weights::TensorPlan filtered_plan;
     const weights::TensorPlan* active_plan = &plan;
-#ifdef TWOSTROKE_HAVE_METAL
+#if defined(TWOSTROKE_HAVE_METAL) || defined(TWOSTROKE_HAVE_CUDA)
     const weights::PlanItem* orig_head_item = plan.find(TensorRole::kHead, -1, TensorPart::kValues);
     bool want_split_q8_head =
         (!om.model.tied_head && orig_head_item && orig_head_item->src && orig_head_item->src->data &&
@@ -3154,7 +3350,7 @@ Family nemochonk_moe_family(Qwen3BlockOptions o) {
         head_in_extra = emb_in_extra;
       }
     } else {
-#ifdef TWOSTROKE_HAVE_METAL
+#if defined(TWOSTROKE_HAVE_METAL) || defined(TWOSTROKE_HAVE_CUDA)
       if (want_split_q8_head) {
         const StTensor* hsrc = orig_head_item->src;
         const size_t n_rows = static_cast<size_t>(hsrc->shape[0]);
@@ -3449,6 +3645,7 @@ Family nemochonk_moe_family(Qwen3BlockOptions o) {
              ? (", " + std::to_string(colmajor_w2_bytes / (size_t{1} << 20)) + " MiB colmajor W2")
              : std::string()) +
         ((mxfp4_w2_colmajor && ps.n_moe > md.host_moe_layers) ? ", colmajor MXFP4 W2" : "");
+    md.gpu_weight_bytes = plan_stats.bytes + ib.total_bytes();
     TS_LOG_INFO("%s: uploading %.2f GiB GPU weights (plan %.2f GiB + layers %.2f GiB, %.2f GiB host-pinned MoE, "
                 "%d GDP / %d MQA / %d dense, %.1f MiB GDP state/seq%s%s)",
                 s.name.c_str(), static_cast<double>(plan_stats.bytes + ib.total_bytes()) / (1024.0 * 1024.0 * 1024.0),
@@ -3471,25 +3668,37 @@ Family nemochonk_moe_family(Qwen3BlockOptions o) {
       }
 
       if (nc.has_vision && options.vision_enabled) {
-        blocks::PixtralVisionConfig vcfg;
-        vcfg.hidden_size = static_cast<int>(nc.vision_hidden_size);
-        vcfg.intermediate_size = static_cast<int>(nc.vision_intermediate_size);
-        vcfg.num_layers = static_cast<int>(nc.vision_num_layers);
-        vcfg.num_heads = static_cast<int>(nc.vision_num_heads);
-        vcfg.patch_size = static_cast<int>(nc.vision_patch_size);
-        vcfg.max_image_size = static_cast<int>(nc.vision_image_size);
-        vcfg.spatial_merge_size = static_cast<int>(nc.vision_spatial_merge_size);
-        vcfg.rope_theta = static_cast<float>(nc.vision_rope_theta);
-        vcfg.norm_eps = static_cast<float>(s.rms_eps);
-        vcfg.out_dim = s.width;
-        auto vr = blocks::PixtralVisionEncoder::create(device, *stream, tl, vcfg);
-        if (vr.is_ok()) {
-          vision = std::move(*vr);
-          TS_LOG_INFO("%s: loaded Pixtral vision encoder (%d ViT layers, patch=%d, merge=%d)", s.name.c_str(),
-                      vcfg.num_layers, vcfg.patch_size, vcfg.spatial_merge_size);
+        const backend::DeviceInfo& vis_dinfo = device.info();
+        const char* env_vis = std::getenv("TS_NEMOCHONK_VISION");
+        const bool force_vision = (env_vis && env_vis[0] == '1' && env_vis[1] == '\0');
+        const bool skip_tight_vision =
+            (vis_dinfo.arch.rfind("apple", 0) == 0 && vis_dinfo.integrated &&
+             vis_dinfo.total_memory < (size_t{64} << 30) && !force_vision);
+        if (skip_tight_vision) {
+          TS_LOG_INFO("%s: skipping eager Pixtral vision encoder on tight-VRAM unified GPU "
+                      "(saves ~0.80 GiB; set TS_NEMOCHONK_VISION=1 to enable)",
+                      s.name.c_str());
         } else {
-          TS_LOG_WARN("%s: vision encoder skipped (%s); serving text only", s.name.c_str(),
-                      vr.status().message().c_str());
+          blocks::PixtralVisionConfig vcfg;
+          vcfg.hidden_size = static_cast<int>(nc.vision_hidden_size);
+          vcfg.intermediate_size = static_cast<int>(nc.vision_intermediate_size);
+          vcfg.num_layers = static_cast<int>(nc.vision_num_layers);
+          vcfg.num_heads = static_cast<int>(nc.vision_num_heads);
+          vcfg.patch_size = static_cast<int>(nc.vision_patch_size);
+          vcfg.max_image_size = static_cast<int>(nc.vision_image_size);
+          vcfg.spatial_merge_size = static_cast<int>(nc.vision_spatial_merge_size);
+          vcfg.rope_theta = static_cast<float>(nc.vision_rope_theta);
+          vcfg.norm_eps = static_cast<float>(s.rms_eps);
+          vcfg.out_dim = s.width;
+          auto vr = blocks::PixtralVisionEncoder::create(device, *stream, tl, vcfg);
+          if (vr.is_ok()) {
+            vision = std::move(*vr);
+            TS_LOG_INFO("%s: loaded Pixtral vision encoder (%d ViT layers, patch=%d, merge=%d)", s.name.c_str(),
+                        vcfg.num_layers, vcfg.patch_size, vcfg.spatial_merge_size);
+          } else {
+            TS_LOG_WARN("%s: vision encoder skipped (%s); serving text only", s.name.c_str(),
+                        vr.status().message().c_str());
+          }
         }
       }
     }

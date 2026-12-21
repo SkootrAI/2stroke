@@ -39,10 +39,10 @@ Measured through `2stroke serve` (`/v1/chat/completions`, `temperature = 0`, `tu
 
 | Hardware | `pp512` Prefill | `pp2048` Prefill | Plain Decode (MTP off) | Speculative Decode (`--spec`) |
 |---|---:|---:|---:|---:|
-| **AMD Strix Halo iGPU** (`gfx1151`, unified) | `1,164 tok/s` | `1,571 tok/s` | `44.9 tok/s` | `47.7-66.5 tok/s` |
-| **Apple M1 Ultra** (Metal, 64 GB unified) | `585 tok/s` | `661 tok/s` | `61.2 tok/s` | `55.3-77.0 tok/s` |
-| **NVIDIA DGX Spark** (`GB10`, `sm_121`, 128 GB unified) | `2,370 tok/s` | `3,820 tok/s` | `50.2 tok/s` | `57.5-79.5 tok/s` |
-| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 96 GB) | `11,853 tok/s` | `16,537 tok/s` | `198.9 tok/s` | `230.6-329.5 tok/s` |
+| **AMD Strix Halo iGPU** (`gfx1151`, unified) | `1,485 tok/s` | `1,643 tok/s` | `45.9 tok/s` | `55.2-61.2 tok/s` |
+| **Apple M1 Ultra** (Metal, 64 GB unified) | `537 tok/s` | `521 tok/s` | `64.3 tok/s` | `56.5-66.2 tok/s` |
+| **NVIDIA DGX Spark** (`GB10`, `sm_121`, 128 GB unified) | `2,066 tok/s` | `3,821 tok/s` | `51.4 tok/s` | `57.7-70.0 tok/s` |
+| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 96 GB) | `9,823 tok/s` | `16,804 tok/s` | `194.2 tok/s` | `230.7-304.2 tok/s` |
 
 ### [Qwen4-35B-A3B-premix](https://huggingface.co/SkootrAI/Qwen4-35B-A3B-premix) (Skootr Premix)
 

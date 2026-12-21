@@ -375,11 +375,23 @@ Result<std::unique_ptr<FolderServer>> FolderServer::start(std::unique_ptr<Folder
   const backend::DeviceInfo& di = device.info();
   if (p.engine.core.prefill_chunk == 0) {
     int chunk = m->prefill_chunk > 0 ? m->prefill_chunk : p.about.spec.prefill_chunk;
-    const bool tight_vram = (di.free_memory > 0 && di.free_memory < (size_t{4} << 30));
-    const bool ample_vram = (di.free_memory == 0 || di.free_memory >= (size_t{6} << 30));
-    if (di.total_memory >= (size_t{48} << 30) && ample_vram && chunk < 4096) {
+    size_t live_free = di.free_memory, live_total = di.total_memory;
+    const bool have_live = device.memory_usage(&live_free, &live_total).is_ok() && live_total > 0;
+    const size_t total_mem = have_live ? live_total : di.total_memory;
+    const bool tight_vram =
+        have_live ? (live_free < (size_t{2} << 30)) : (di.free_memory > 0 && di.free_memory < (size_t{2} << 30));
+    const bool ample_vram =
+        have_live ? (live_free >= (size_t{6} << 30)) : (di.free_memory == 0 || di.free_memory >= (size_t{6} << 30));
+    if (total_mem >= (size_t{48} << 30) && ample_vram && chunk < 4096) {
       chunk = 4096;
-    } else if (tight_vram && chunk > 1024) {
+    } else if (tight_vram) {
+      if (have_live && live_free < (size_t{512} << 20)) {
+        if (chunk > 1024) chunk = 1024;
+      } else if (chunk > 2048) {
+        chunk = 2048;
+      }
+    }
+    if (p.create.spec_enabled && di.integrated && di.total_memory <= (size_t{56} << 30) && chunk > 1024) {
       chunk = 1024;
     }
     if (p.engine.core.max_context > 0 && chunk > p.engine.core.max_context) {

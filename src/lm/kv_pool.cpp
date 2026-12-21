@@ -54,7 +54,20 @@ Status KvPool::init_pool(backend::Device& device, backend::Stream* stream) {
             ? ((total_b <= (size_t{6} << 30)) ? std::min(opt_.margin, size_t{384} << 20)
                                              : std::min(opt_.margin, total_b / 5))
             : opt_.margin;
-    want = free_b > eff_margin ? free_b - eff_margin : 0;
+    if (free_b > eff_margin) {
+      want = free_b - eff_margin;
+    } else if (free_b > (size_t{512} << 20)) {
+      want = free_b - (size_t{384} << 20);
+    } else if (free_b > (size_t{256} << 20)) {
+      want = free_b - (size_t{192} << 20);
+    } else if (device.info().integrated && device.info().arch.rfind("apple", 0) == 0) {
+      // On Apple unified memory, recommendedMaxWorkingSetSize is a soft budget; weights
+      // (e.g. with --spec on 64 GB Macs) can slightly exceed it, reporting free_b == 0.
+      // Allow a bounded small KV pool so the engine starts cleanly without blowing wired RAM.
+      want = size_t{96} << 20;
+    } else {
+      want = 0;
+    }
     if (opt_.auto_limit > 0) want = std::min(want, opt_.auto_limit);
     // More than every slot at full length is never used.
     const size_t most = static_cast<size_t>(opt_.max_seqs) * layout_.layers * blocks_per_seq_;

@@ -111,7 +111,7 @@ Status nvfp4_gemv(backend::Stream& s, const Nvfp4Args& a) {
   switch (a.tokens) {
     case 1: return nvfp4_detail::launch_gemv<1, dev::RuntimeShape>(s, p, blocks);
     case 2: return nvfp4_detail::launch_gemv<2, dev::RuntimeShape>(s, p, blocks);
-    case 3:
+    case 3: return nvfp4_detail::launch_gemv<3, dev::RuntimeShape>(s, p, blocks);
     case 4: return nvfp4_detail::launch_gemv<4, dev::RuntimeShape>(s, p, blocks);
     default: return nvfp4_detail::launch_gemv<8, dev::RuntimeShape>(s, p, blocks);
   }

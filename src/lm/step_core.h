@@ -113,6 +113,7 @@ class StepCore {
   Status speculate_batch(const std::vector<int>& seqs, int k, const std::vector<int32_t>& stop_ids,
                          std::vector<std::vector<int32_t>>* out_ids, std::vector<uint32_t>* out_errs);
   int spec_max_batch() const { return spec_max_batch_; }
+  uint64_t graph_captures() const { return graph_captures_; }
 
   // Multimodal vision: encodes images for a sequence's prompt before its first prefill.
   Status set_images(int seq, const std::vector<int32_t>& prompt, const std::vector<vision::Image>& images);
@@ -250,7 +251,7 @@ class StepCore {
   std::vector<int> dec_seqs_;  // the decode batch on the device; empty: must be set
   int dec_rows_ = 0;
   int64_t recycle_every_ = 0;
-  uint64_t token_reads_ = 0, metadata_bytes_ = 0, recycles_ = 0;
+  uint64_t token_reads_ = 0, metadata_bytes_ = 0, recycles_ = 0, graph_captures_ = 0;
   // Destroyed before the buffers above: the stream's work and the graphs use them.
   std::unique_ptr<backend::Stream> stream_;
   std::map<std::pair<int, int>, std::unique_ptr<backend::Graph>> graphs_;

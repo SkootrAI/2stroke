@@ -16,6 +16,8 @@
 #include "blocks/fp8.h"
 #include "blocks/gdn.h"
 #include "blocks/moe_ops.h"
+#include "blocks/nemochonk_dsa.h"
+#include "blocks/nemochonk_ops.h"
 #include "blocks/qwen4_ops.h"
 #include "core/test.h"
 #include "kernels/dense/dense.h"
@@ -1454,6 +1456,245 @@ TEST(metal_dspark_attention_pipeline) {
         const float got_f = bf16_bits_to_float(got_att[static_cast<size_t>(t) * q_dim + h * head_dim + d]);
         CHECK_NEAR(got_f, acc, 2e-2f + 1e-2f * std::fabs(acc));
       }
+    }
+  }
+}
+
+TEST(nemochonk_dsa_all_8_kv_codecs) {
+  using namespace ts::blocks;
+  GpuCtx ctx = open_gpu_or_skip();
+  auto& dev = *ctx.dev;
+  auto& stream = *ctx.stream;
+
+  const int heads = 16;
+  const int kv_heads = 2;
+  const int head_dim = 256;
+  const int q_dim = heads * head_dim;
+  const int kv_dim = kv_heads * head_dim;
+  const int qkv_ld = q_dim + 2 * kv_dim;
+  const int seq_len = 24;
+  const int dsa_topk = 8;
+  const int blocks_per_seq = (seq_len + kKvBlockTokens - 1) / kKvBlockTokens;
+  const float score_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+  Rng rng(0x5EED2048u);
+  std::vector<uint16_t> h_qkv(static_cast<size_t>(seq_len) * qkv_ld);
+  for (size_t i = 0; i < h_qkv.size(); ++i) h_qkv[i] = float_to_bf16_bits(static_cast<float>(2.0 * rng.uniform() - 1.0));
+
+  // Query token is the last position (pos = seq_len - 1), attending over 8 sparse positions.
+  std::vector<int32_t> h_sel = {0, 3, 7, 11, 15, 16, 20, seq_len - 1};
+  std::vector<int32_t> h_topk_pos(static_cast<size_t>(seq_len) * dsa_topk, -1);
+  std::vector<int32_t> h_topk_cnt(seq_len, 0);
+  for (int i = 0; i < dsa_topk; ++i) h_topk_pos[static_cast<size_t>(seq_len - 1) * dsa_topk + i] = h_sel[i];
+  h_topk_cnt[seq_len - 1] = dsa_topk;
+
+  // CPU FP32 reference for token t = seq_len - 1 over h_sel.
+  std::vector<float> ref_out(q_dim, 0.0f);
+  const int t_q = seq_len - 1;
+  const int group = heads / kv_heads;
+  for (int h = 0; h < heads; ++h) {
+    const int g = h / group;
+    std::vector<float> scores(dsa_topk);
+    float mx = -std::numeric_limits<float>::infinity();
+    for (int j = 0; j < dsa_topk; ++j) {
+      const int pos = h_sel[j];
+      float dot = 0.0f;
+      for (int d = 0; d < head_dim; ++d) {
+        const float qv = bf16_bits_to_float(h_qkv[static_cast<size_t>(t_q) * qkv_ld + h * head_dim + d]);
+        const float kv_val = bf16_bits_to_float(h_qkv[static_cast<size_t>(pos) * qkv_ld + q_dim + g * head_dim + d]);
+        dot += qv * kv_val;
+      }
+      scores[j] = dot * score_scale;
+      mx = std::max(mx, scores[j]);
+    }
+    float sum = 0.0f;
+    for (int j = 0; j < dsa_topk; ++j) {
+      scores[j] = std::exp(scores[j] - mx);
+      sum += scores[j];
+    }
+    for (int d = 0; d < head_dim; ++d) {
+      float acc = 0.0f;
+      for (int j = 0; j < dsa_topk; ++j) {
+        const int pos = h_sel[j];
+        const float vv =
+            bf16_bits_to_float(h_qkv[static_cast<size_t>(pos) * qkv_ld + q_dim + kv_dim + g * head_dim + d]);
+        acc += (scores[j] / sum) * vv;
+      }
+      ref_out[h * head_dim + d] = acc;
+    }
+  }
+
+  std::vector<float> h_pair_scales(head_dim);
+  for (int d = 0; d < head_dim; ++d) h_pair_scales[d] = 0.75f + 0.5f * static_cast<float>(d % 7) / 6.0f;
+
+  std::vector<int32_t> h_tok_row(seq_len, 0);
+  std::vector<int32_t> h_tok_pos(seq_len);
+  std::iota(h_tok_pos.begin(), h_tok_pos.end(), 0);
+  std::vector<int32_t> h_row_seq = {0};
+  std::vector<int32_t> h_row_npast = {0};
+  std::vector<int32_t> h_table(blocks_per_seq);
+  std::iota(h_table.begin(), h_table.end(), 0);
+
+  auto d_qkv = upload_vec(dev, h_qkv);
+  auto d_topk_pos = upload_vec(dev, h_topk_pos);
+  auto d_topk_cnt = upload_vec(dev, h_topk_cnt);
+  auto d_tok_row = upload_vec(dev, h_tok_row);
+  auto d_tok_pos = upload_vec(dev, h_tok_pos);
+  auto d_row_seq = upload_vec(dev, h_row_seq);
+  auto d_row_npast = upload_vec(dev, h_row_npast);
+  auto d_table = upload_vec(dev, h_table);
+  auto d_pair = upload_vec(dev, h_pair_scales);
+  auto d_out = dev.alloc(static_cast<size_t>(seq_len) * q_dim * sizeof(uint16_t));
+  REQUIRE_OK(d_out);
+
+  struct CodecCase {
+    int codec;
+    const char* name;
+    bool needs_pair;
+    float max_abs_tol;
+  };
+  const CodecCase cases[] = {
+      {kKvFp16, "fp16", false, 1.5e-2f},
+      {kKvTurboQuant, "turbo4", false, 1.2e-1f},
+      {kKvFp16Int8Format, "fp16+int8", false, 2.5e-2f},
+      {kKvInt8PairFormat, "int8-pair", true, 3.0e-2f},
+      {kKvFp16Int4sFormat, "fp16+int4s", false, 1.2e-1f},
+      {kKvFp16Nvfp4sFormat, "fp16+nvfp4s", false, 1.4e-1f},
+      {kKvInt4, "int4", true, 1.4e-1f},
+      {kKvNvfp4, "nvfp4", true, 1.6e-1f},
+  };
+
+  StepView step{};
+  step.decode = false;
+  step.rows = 1;
+  step.tokens = seq_len;
+  step.kv_len = seq_len;
+  step.tok_row = d_tok_row.as<int32_t>();
+  step.tok_pos = d_tok_pos.as<int32_t>();
+  step.row_seq = d_row_seq.as<int32_t>();
+  step.row_npast = d_row_npast.as<int32_t>();
+  SeqView seqs{};
+  seqs.max_seqs = 1;
+
+  for (const auto& c : cases) {
+    const size_t raw_bytes = attn_kv_block_bytes(c.codec, kv_heads, head_dim);
+    REQUIRE(raw_bytes > 0);
+    const size_t block_bytes = (raw_bytes + 255u) / 256u * 256u;
+    auto d_pool = dev.alloc(static_cast<size_t>(blocks_per_seq) * block_bytes);
+    REQUIRE_OK(d_pool);
+
+    KvView kv{};
+    kv.pool = d_pool.value().data();
+    kv.table = d_table.as<int32_t>();
+    kv.num_blocks = blocks_per_seq;
+    kv.max_seqs = 1;
+    kv.layers = 1;
+    kv.blocks_per_seq = blocks_per_seq;
+    kv.block_tokens = kKvBlockTokens;
+    kv.block_bytes = block_bytes;
+    kv.codec = c.codec;
+    kv.heads = kv_heads;
+    kv.head_dim = head_dim;
+
+    const float* ps = c.needs_pair ? d_pair.as<float>() : nullptr;
+    REQUIRE_OK(nemochonk_dsa_store_kv(stream, d_qkv.as<uint16_t>(), qkv_ld, q_dim, q_dim + kv_dim, kv, 0, step, seqs,
+                                      ps));
+    REQUIRE_OK(nemochonk_dsa_sparse_attn(stream, d_qkv.as<uint16_t>(), qkv_ld, kv, 0, d_topk_pos.as<int32_t>(),
+                                         d_topk_cnt.as<int32_t>(), d_out.value().as<uint16_t>(), q_dim, step, seqs,
+                                         heads, dsa_topk, score_scale, t_q, ps));
+
+    auto got = download_vec<uint16_t>(dev, stream, d_out.value(), static_cast<size_t>(seq_len) * q_dim);
+    double dot_num = 0.0, norm_a = 0.0, norm_b = 0.0;
+    float max_err = 0.0f;
+    for (int i = 0; i < q_dim; ++i) {
+      const float g = bf16_bits_to_float(got[static_cast<size_t>(t_q) * q_dim + i]);
+      const float r = ref_out[i];
+      max_err = std::max(max_err, std::fabs(g - r));
+      dot_num += static_cast<double>(g) * static_cast<double>(r);
+      norm_a += static_cast<double>(g) * static_cast<double>(g);
+      norm_b += static_cast<double>(r) * static_cast<double>(r);
+    }
+    const double cos_sim = dot_num / (std::sqrt(norm_a * norm_b) + 1e-12);
+    CHECK(max_err <= c.max_abs_tol);
+    CHECK(cos_sim >= 0.990);
+  }
+}
+
+TEST(metal_nemochonk_dual_and_add_rmsnorm_bf16) {
+  GpuCtx ctx = open_gpu_or_skip();
+  auto& dev = *ctx.dev;
+  auto& stream = *ctx.stream;
+  Rng rng(0xD0A1A0D0ULL);
+
+  const int tokens = 3;
+  const int dim = 3072;
+  const int ld = 3072;
+  const float eps = 1e-5f;
+
+  auto rand_bf16 = [&](size_t n) {
+    std::vector<uint16_t> v(n);
+    for (size_t i = 0; i < n; ++i) v[i] = float_to_bf16_bits(static_cast<float>(rng.uniform() * 3.0 - 1.5));
+    return v;
+  };
+  auto h_x = rand_bf16(static_cast<size_t>(tokens) * ld);
+  auto h_u1 = rand_bf16(static_cast<size_t>(tokens) * ld);
+  auto h_u2 = rand_bf16(static_cast<size_t>(tokens) * ld);
+  auto h_w1 = rand_bf16(dim);
+  auto h_w2 = rand_bf16(dim);
+
+  auto d_x = upload_vec(dev, h_x);
+  auto d_u1 = upload_vec(dev, h_u1);
+  auto d_u2 = upload_vec(dev, h_u2);
+  auto d_w1 = upload_vec(dev, h_w1);
+  auto d_w2 = upload_vec(dev, h_w2);
+  auto d_o1 = dev.alloc(static_cast<size_t>(tokens) * ld * sizeof(uint16_t));
+  auto d_o2 = dev.alloc(static_cast<size_t>(tokens) * ld * sizeof(uint16_t));
+  REQUIRE_OK(d_o1);
+  REQUIRE_OK(d_o2);
+
+  REQUIRE_OK(ts::blocks::nemochonk_dual_rmsnorm_bf16(stream, d_x.as<uint16_t>(), d_w1.as<uint16_t>(),
+                                                     d_o1.value().as<uint16_t>(), d_w2.as<uint16_t>(),
+                                                     d_o2.value().as<uint16_t>(), tokens, ld, dim, eps));
+  auto got_o1 = download_vec<uint16_t>(dev, stream, d_o1.value(), static_cast<size_t>(tokens) * ld);
+  auto got_o2 = download_vec<uint16_t>(dev, stream, d_o2.value(), static_cast<size_t>(tokens) * ld);
+
+  for (int t = 0; t < tokens; ++t) {
+    double ss = 0.0;
+    for (int d = 0; d < dim; ++d) {
+      const float v = bf16_bits_to_float(h_x[static_cast<size_t>(t) * ld + d]);
+      ss += static_cast<double>(v) * static_cast<double>(v);
+    }
+    const float inv = 1.0f / std::sqrt(static_cast<float>(ss / dim) + eps);
+    for (int d = 0; d < dim; ++d) {
+      const size_t idx = static_cast<size_t>(t) * ld + d;
+      const float vn = bf16_bits_to_float(h_x[idx]) * inv;
+      const float r1 = vn * bf16_bits_to_float(h_w1[d]);
+      const float r2 = vn * bf16_bits_to_float(h_w2[d]);
+      CHECK_NEAR(bf16_bits_to_float(got_o1[idx]), r1, 2e-2f + 2e-2f * std::fabs(r1));
+      CHECK_NEAR(bf16_bits_to_float(got_o2[idx]), r2, 2e-2f + 2e-2f * std::fabs(r2));
+    }
+  }
+
+  REQUIRE_OK(ts::blocks::nemochonk_add_rmsnorm_bf16(stream, d_x.as<uint16_t>(), d_u1.as<uint16_t>(),
+                                                    d_u2.as<uint16_t>(), d_w1.as<uint16_t>(),
+                                                    d_o1.value().as<uint16_t>(), tokens, ld, dim, eps));
+  auto got_h = download_vec<uint16_t>(dev, stream, d_x, static_cast<size_t>(tokens) * ld);
+  auto got_n = download_vec<uint16_t>(dev, stream, d_o1.value(), static_cast<size_t>(tokens) * ld);
+  for (int t = 0; t < tokens; ++t) {
+    std::vector<float> hv(dim);
+    double ss = 0.0;
+    for (int d = 0; d < dim; ++d) {
+      const size_t idx = static_cast<size_t>(t) * ld + d;
+      const float s = bf16_bits_to_float(h_x[idx]) + bf16_bits_to_float(h_u1[idx]) + bf16_bits_to_float(h_u2[idx]);
+      hv[d] = bf16_bits_to_float(float_to_bf16_bits(s));
+      CHECK_NEAR(bf16_bits_to_float(got_h[idx]), hv[d], 2e-2f + 1e-2f * std::fabs(hv[d]));
+      ss += static_cast<double>(hv[d]) * static_cast<double>(hv[d]);
+    }
+    const float inv = 1.0f / std::sqrt(static_cast<float>(ss / dim) + eps);
+    for (int d = 0; d < dim; ++d) {
+      const size_t idx = static_cast<size_t>(t) * ld + d;
+      const float rn = hv[d] * inv * bf16_bits_to_float(h_w1[d]);
+      CHECK_NEAR(bf16_bits_to_float(got_n[idx]), rn, 2e-2f + 2e-2f * std::fabs(rn));
     }
   }
 }

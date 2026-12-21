@@ -69,11 +69,6 @@ inline float clamped_sq_relu_f(float x, float clamp_val) {
   return v * v;
 }
 
-constant half kE2M1_h[16] = {
-    0.0h,  0.5h,  1.0h,  1.5h,  2.0h,  3.0h,  4.0h,  6.0h,
-    -0.0h, -0.5h, -1.0h, -1.5h, -2.0h, -3.0h, -4.0h, -6.0h,
-};
-
 // UE8M0 scale: 2^(b - 127). b == 0 is FP32 subnormal 2^-127 (0x00400000); b == 255 is NaN.
 inline float ue8m0_scale_f(uint8_t b) {
   if (b == 0u) return as_type<float>(0x00400000u);
@@ -1631,31 +1626,35 @@ struct GdpGateNormP {
   float eps;
 };
 
-// Gate-before-norm fast path for d_v == 64: Grid (n_heads, tokens), TG 64.
-kernel void nemochonk_gdp_mamba2_gate_norm_64_k(device const uint16_t* y [[buffer(0)]],
-                                                device const uint16_t* z [[buffer(1)]],
-                                                device const uint16_t* o_norm_w [[buffer(2)]],
-                                                device uint16_t* out [[buffer(3)]],
-                                                constant GdpGateNormP& p [[buffer(4)]],
-                                                uint tid [[thread_index_in_threadgroup]],
-                                                uint2 bid [[threadgroup_position_in_grid]]) {
-  const int h = int(bid.x);
-  const int t = int(bid.y);
-  const int d = int(tid);
-  if (h >= p.n_heads || t >= p.tokens) return;
+// Zero-LDS simdgroup-32 gate-before-norm fast path for d_v == 64 (2 BF16 elements per lane).
+// Grid: (div_up(n_heads * tokens, 4)), TG: 128 (4 simdgroups; each simdgroup owns one (t, h) head).
+kernel void nemochonk_gdp_mamba2_gate_norm_64_w32_k(device const uint16_t* y [[buffer(0)]],
+                                                    device const uint16_t* z [[buffer(1)]],
+                                                    device const uint16_t* o_norm_w [[buffer(2)]],
+                                                    device uint16_t* out [[buffer(3)]],
+                                                    constant GdpGateNormP& p [[buffer(4)]],
+                                                    uint tid [[thread_index_in_threadgroup]],
+                                                    uint bid [[threadgroup_position_in_grid]]) {
+  const int sg_id = int(bid) * 4 + int(tid >> 5);
+  const int total_ht = p.tokens * p.n_heads;
+  if (sg_id >= total_ht) return;
+  const int t = sg_id / p.n_heads;
+  const int h = sg_id - t * p.n_heads;
+  const int lane = int(tid & 31u);
+  const int col2 = h * 32 + lane;
 
-  const int col = h * 64 + d;
-  const float yv = bf16_to_f32(y[size_t(t) * size_t(p.ldy) + size_t(col)]);
-  const float zv = bf16_to_f32(z[size_t(t) * size_t(p.ldz) + size_t(col)]);
-  const float u = yv * silu_f(zv);
+  const packed_ushort2 y2 = reinterpret_cast<device const packed_ushort2*>(y + size_t(t) * size_t(p.ldy))[col2];
+  const packed_ushort2 z2 = reinterpret_cast<device const packed_ushort2*>(z + size_t(t) * size_t(p.ldz))[col2];
+  const float u0 = bf16_to_f32(y2.x) * silu_f(bf16_to_f32(z2.x));
+  const float u1 = bf16_to_f32(y2.y) * silu_f(bf16_to_f32(z2.y));
 
-  threadgroup float red[2];
-  const float ws = simd_sum(u * u);
-  if ((tid & 31u) == 0u) red[tid >> 5] = ws;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float inv = rsqrt((red[0] + red[1]) * (1.0f / 64.0f) + p.eps);
-  const float nw = bf16_to_f32(o_norm_w[col]);
-  out[size_t(t) * size_t(p.ldo) + size_t(col)] = f32_to_bf16(u * inv * nw);
+  const float tot = simd_sum(fma(u0, u0, u1 * u1));
+  const float inv = rsqrt(tot * (1.0f / 64.0f) + p.eps);
+
+  const packed_ushort2 nw2 = reinterpret_cast<device const packed_ushort2*>(o_norm_w)[col2];
+  const uint16_t o0 = f32_to_bf16(u0 * inv * bf16_to_f32(nw2.x));
+  const uint16_t o1 = f32_to_bf16(u1 * inv * bf16_to_f32(nw2.y));
+  reinterpret_cast<device packed_ushort2*>(out + size_t(t) * size_t(p.ldo))[col2] = packed_ushort2(o0, o1);
 }
 
 // Generic gate-before-norm fallback for arbitrary d_v: Grid (n_heads, tokens), TG 256.
@@ -2002,12 +2001,17 @@ kernel void nemochonk_moe_topk_k(device const uint16_t* logits [[buffer(0)]],
   }
 }
 
-// Direct constant-table E2M1 decode for 4 nibbles (zero TG memory, zero TG bank conflicts).
+constant half kE2M1_h[16] = {
+  0.0h, 0.5h, 1.0h, 1.5h, 2.0h, 3.0h, 4.0h, 6.0h,
+  -0.0h, -0.5h, -1.0h, -1.5h, -2.0h, -3.0h, -4.0h, -6.0h
+};
+
 inline half4 decode_e2m1_4(uint16_t b2) {
-  return half4(kE2M1_h[b2 & 15u], kE2M1_h[(b2 >> 4) & 15u], kE2M1_h[(b2 >> 8) & 15u], kE2M1_h[(b2 >> 12) & 15u]);
+  return half4(kE2M1_h[b2 & 15u], kE2M1_h[(b2 >> 4) & 15u],
+               kE2M1_h[(b2 >> 8) & 15u], kE2M1_h[(b2 >> 12) & 15u]);
 }
 
-// Vectorized dot product of 32 MXFP4 nibbles (uint4) against 8 x half4 inputs using constant kE2M1_h.
+// Vectorized dot product of 32 MXFP4 nibbles (uint4) against 8 x half4 inputs using constant-cache E2M1 LUT.
 inline float dot_mxfp4_u4(uint4 pk, half4 h0, half4 h1, half4 h2, half4 h3, half4 h4, half4 h5, half4 h6, half4 h7) {
   const float s0 = (float(dot(decode_e2m1_4(uint16_t(pk.x & 0xffffu)), h0)) +
                     float(dot(decode_e2m1_4(uint16_t(pk.x >> 16)), h1))) +
@@ -2972,8 +2976,8 @@ kernel void nemochonk_mxfp4_group_build_tiles_k(device int32_t* counts [[buffer(
                                                 uint lane [[thread_index_in_simdgroup]],
                                                 uint warp [[simdgroup_index_in_threadgroup]]) {
   const int num_exp = p.num_experts;
-  const int bm = (p.tile_bm == 32) ? 32 : 64;
-  const int bm_shift = (bm == 32) ? 5 : 6;
+  const int bm = (p.tile_bm == 16) ? 16 : ((p.tile_bm == 32) ? 32 : 64);
+  const int bm_shift = (bm == 16) ? 4 : ((bm == 32) ? 5 : 6);
   const int bm_mask = bm - 1;
   const int per_t = (num_exp + 255) >> 8;  // <= 16 for num_exp <= 4096
   const int e0 = int(tid) * per_t;
@@ -3093,8 +3097,8 @@ kernel void nemochonk_mxfp4_moe_w1_act_grouped_k(device const uint16_t* x_lat [[
   threadgroup int32_t s_tk[64];
   threadgroup union {
     struct {
-      half xs[64][32];
-      half ws[64][32];
+      half xs[64][40];
+      half ws[64][40];
     } ld;
     float out_c[32][64];
   } sm;
@@ -3217,14 +3221,14 @@ kernel void nemochonk_mxfp4_moe_w1_act_grouped_k(device const uint16_t* x_lat [[
         #pragma unroll
         for (int kk = 0; kk < 32; kk += 8) {
           simdgroup_half8x8 a0, a1, a2, a3;
-          simdgroup_load(a0, &sm.ld.xs[wm * 32 + 0][kk], 32);
-          simdgroup_load(a1, &sm.ld.xs[wm * 32 + 8][kk], 32);
-          simdgroup_load(a2, &sm.ld.xs[wm * 32 + 16][kk], 32);
-          simdgroup_load(a3, &sm.ld.xs[wm * 32 + 24][kk], 32);
+          simdgroup_load(a0, &sm.ld.xs[wm * 32 + 0][kk], 40);
+          simdgroup_load(a1, &sm.ld.xs[wm * 32 + 8][kk], 40);
+          simdgroup_load(a2, &sm.ld.xs[wm * 32 + 16][kk], 40);
+          simdgroup_load(a3, &sm.ld.xs[wm * 32 + 24][kk], 40);
           #pragma unroll
           for (int j = 0; j < 4; ++j) {
             simdgroup_half8x8 b;
-            simdgroup_load(b, &sm.ld.ws[wn * 32 + j * 8][kk], 32, ulong2(0, 0), true);
+            simdgroup_load(b, &sm.ld.ws[wn * 32 + j * 8][kk], 40, ulong2(0, 0), true);
             simdgroup_multiply_accumulate(acc[0][j], a0, b, acc[0][j]);
             simdgroup_multiply_accumulate(acc[1][j], a1, b, acc[1][j]);
             simdgroup_multiply_accumulate(acc[2][j], a2, b, acc[2][j]);
@@ -3281,8 +3285,8 @@ kernel void nemochonk_mxfp4_moe_w1_act_grouped_bm32_k(device const uint16_t* x_l
   threadgroup int32_t s_tk[32];
   threadgroup union {
     struct {
-      half xs[32][32];
-      half ws[64][32];
+      half xs[32][40];
+      half ws[64][40];
     } ld;
     float out_c[16][64];
   } sm;
@@ -3383,12 +3387,12 @@ kernel void nemochonk_mxfp4_moe_w1_act_grouped_bm32_k(device const uint16_t* x_l
         #pragma unroll
         for (int kk = 0; kk < 32; kk += 8) {
           simdgroup_half8x8 a0, a1;
-          simdgroup_load(a0, &sm.ld.xs[wm * 16 + 0][kk], 32);
-          simdgroup_load(a1, &sm.ld.xs[wm * 16 + 8][kk], 32);
+          simdgroup_load(a0, &sm.ld.xs[wm * 16 + 0][kk], 40);
+          simdgroup_load(a1, &sm.ld.xs[wm * 16 + 8][kk], 40);
           #pragma unroll
           for (int j = 0; j < 4; ++j) {
             simdgroup_half8x8 b;
-            simdgroup_load(b, &sm.ld.ws[wn * 32 + j * 8][kk], 32, ulong2(0, 0), true);
+            simdgroup_load(b, &sm.ld.ws[wn * 32 + j * 8][kk], 40, ulong2(0, 0), true);
             simdgroup_multiply_accumulate(acc[0][j], a0, b, acc[0][j]);
             simdgroup_multiply_accumulate(acc[1][j], a1, b, acc[1][j]);
           }
@@ -3423,6 +3427,161 @@ kernel void nemochonk_mxfp4_moe_w1_act_grouped_bm32_k(device const uint16_t* x_l
   }
 }
 
+// BM=16, BN=128, BK=32 simdgroup-matrix grouped MXFP4 W1 + clamped squared-ReLU (100% warp utilization for t_len <= 16).
+// 11.25 KB padded TG union (xs[16][40] + ws[128][40], or out_c[16][128]) + software K-step prefetch.
+// Grid: (div_up(expert_hidden, 128), tile_grid_y), TG: 128 (4 simdgroups, 1x4 warps, 16x32 each).
+kernel void nemochonk_mxfp4_moe_w1_act_grouped_bm16_k(device const uint16_t* x_lat [[buffer(0)]],
+                                                      device const uint8_t* w1_u8 [[buffer(1)]],
+                                                      device const uint8_t* w1_scale_u8 [[buffer(2)]],
+                                                      device const int32_t* sorted_tk [[buffer(3)]],
+                                                      device const int32_t* tile_expert [[buffer(4)]],
+                                                      device const int32_t* tile_start [[buffer(5)]],
+                                                      device const int32_t* tile_len [[buffer(6)]],
+                                                      device const int32_t* d_total_tiles [[buffer(7)]],
+                                                      device uint16_t* mid [[buffer(8)]],
+                                                      constant Mxfp4GroupedW1P& p [[buffer(9)]],
+                                                      uint tid [[thread_index_in_threadgroup]],
+                                                      uint2 bid [[threadgroup_position_in_grid]]) {
+  const int n_tiles = d_total_tiles[0];
+  if (int(bid.y) >= n_tiles) return;
+
+  threadgroup int32_t s_tk[16];
+  threadgroup union {
+    struct {
+      half xs[16][40];
+      half ws[128][40];
+    } ld;
+    float out_c[16][128];
+  } sm;
+
+  const int n_base = int(bid.x) * 128;
+  const size_t k_grp = size_t(p.latent_dim >> 5);
+  const size_t row_bytes = size_t(p.latent_dim >> 1);
+  const int warp = int(tid >> 5);  // 0..3 (1x4 warps, 16x32 each -> 16x128)
+
+  const int xr = int(tid >> 2);      // 0..31; threads 0..63 cover rows 0..15
+  const int xc = int(tid & 3u) * 8;  // 0, 8, 16, 24
+  const bool in_x = (xr < 16);
+  const int wr = int(tid);           // 0..127 (1 full 32-weight row per thread)
+  const int n_load = n_base + wr;
+  const bool valid_w = (n_load < p.expert_hidden);
+  threadgroup half4* xdst = in_x ? reinterpret_cast<threadgroup half4*>(&sm.ld.xs[xr][xc]) : nullptr;
+  threadgroup half4* wdst = reinterpret_cast<threadgroup half4*>(&sm.ld.ws[wr][0]);
+
+  for (int tile_id = int(bid.y); tile_id < n_tiles; tile_id += p.tile_grid_y) {
+    const int32_t expert = tile_expert[tile_id];
+    const int32_t t_start = tile_start[tile_id];
+    const int32_t t_len = tile_len[tile_id];
+
+    if (int(tid) < t_len) {
+      s_tk[tid] = sorted_tk[t_start + int(tid)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const bool valid_x = (xr < t_len);
+    const int tok = valid_x ? (s_tk[xr] / p.topk) : 0;
+    device const uint16_t* xp = x_lat + size_t(tok) * size_t(p.ldx) + size_t(xc);
+
+    const size_t w_row_idx = size_t(expert) * size_t(p.expert_hidden) + size_t(valid_w ? n_load : 0);
+    device const uint4* wc4 = reinterpret_cast<device const uint4*>(w1_u8 + w_row_idx * row_bytes);
+    device const uint8_t* sc_row = w1_scale_u8 + w_row_idx * k_grp;
+
+    simdgroup_float8x8 acc[2][4];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    packed_ushort4 pxa = packed_ushort4(0u), pxb = packed_ushort4(0u);
+    uint4 ppk = uint4(0u);
+    uint8_t psc = 0u;
+    if (p.latent_dim > 0) {
+      if (valid_x) {
+        device const packed_ushort4* x4 = reinterpret_cast<device const packed_ushort4*>(xp);
+        pxa = x4[0];
+        pxb = x4[1];
+      }
+      if (valid_w) {
+        psc = sc_row[0];
+        ppk = wc4[0];
+      }
+    }
+
+    for (int k0 = 0; k0 < p.latent_dim; k0 += 32) {
+      if (in_x) {
+        if (valid_x) {
+          xdst[0] = bf16_p4_to_h4(pxa);
+          xdst[1] = bf16_p4_to_h4(pxb);
+        } else {
+          xdst[0] = half4(0.0h);
+          xdst[1] = half4(0.0h);
+        }
+      }
+      if (valid_w) {
+        const half sc = half(ue8m0_scale_f(psc));
+        wdst[0] = decode_e2m1_4(uint16_t(ppk.x & 0xffffu)) * sc;
+        wdst[1] = decode_e2m1_4(uint16_t(ppk.x >> 16)) * sc;
+        wdst[2] = decode_e2m1_4(uint16_t(ppk.y & 0xffffu)) * sc;
+        wdst[3] = decode_e2m1_4(uint16_t(ppk.y >> 16)) * sc;
+        wdst[4] = decode_e2m1_4(uint16_t(ppk.z & 0xffffu)) * sc;
+        wdst[5] = decode_e2m1_4(uint16_t(ppk.z >> 16)) * sc;
+        wdst[6] = decode_e2m1_4(uint16_t(ppk.w & 0xffffu)) * sc;
+        wdst[7] = decode_e2m1_4(uint16_t(ppk.w >> 16)) * sc;
+      } else {
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) wdst[u] = half4(0.0h);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      const int k_next = k0 + 32;
+      if (k_next < p.latent_dim) {
+        if (valid_x) {
+          device const packed_ushort4* x4 = reinterpret_cast<device const packed_ushort4*>(xp + k_next);
+          pxa = x4[0];
+          pxb = x4[1];
+        }
+        if (valid_w) {
+          const int g_next = k_next >> 5;
+          psc = sc_row[g_next];
+          ppk = wc4[g_next];
+        }
+      }
+
+      #pragma unroll
+      for (int kk = 0; kk < 32; kk += 8) {
+        simdgroup_half8x8 a0, a1;
+        simdgroup_load(a0, &sm.ld.xs[0][kk], 40);
+        simdgroup_load(a1, &sm.ld.xs[8][kk], 40);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          simdgroup_half8x8 b;
+          simdgroup_load(b, &sm.ld.ws[warp * 32 + j * 8][kk], 40, ulong2(0, 0), true);
+          simdgroup_multiply_accumulate(acc[0][j], a0, b, acc[0][j]);
+          simdgroup_multiply_accumulate(acc[1][j], a1, b, acc[1][j]);
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) simdgroup_store(acc[i][j], &sm.out_c[i * 8][warp * 32 + j * 8], 128);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int idx = int(tid); idx < t_len * 128; idx += 128) {
+      const int r = idx >> 7;
+      const int c = idx & 127;
+      const int n = n_base + c;
+      if (n < p.expert_hidden) {
+        mid[size_t(s_tk[r]) * size_t(p.expert_hidden) + size_t(n)] =
+            f32_to_bf16(clamped_sq_relu_f(sm.out_c[r][c], p.clamp_val));
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
 struct Mxfp4GroupedW2P {
   int32_t topk;
   int32_t latent_dim;
@@ -3453,8 +3612,8 @@ kernel void nemochonk_mxfp4_moe_w2_grouped_k(device const uint16_t* mid [[buffer
   threadgroup float s_rw[64];
   threadgroup union {
     struct {
-      half xs[64][32];
-      half ws[64][32];
+      half xs[64][40];
+      half ws[64][40];
     } ld;
     float out_c[32][64];
   } sm;
@@ -3561,14 +3720,14 @@ kernel void nemochonk_mxfp4_moe_w2_grouped_k(device const uint16_t* mid [[buffer
         #pragma unroll
         for (int kk = 0; kk < 32; kk += 8) {
           simdgroup_half8x8 a0, a1, a2, a3;
-          simdgroup_load(a0, &sm.ld.xs[wm * 32 + 0][kk], 32);
-          simdgroup_load(a1, &sm.ld.xs[wm * 32 + 8][kk], 32);
-          simdgroup_load(a2, &sm.ld.xs[wm * 32 + 16][kk], 32);
-          simdgroup_load(a3, &sm.ld.xs[wm * 32 + 24][kk], 32);
+          simdgroup_load(a0, &sm.ld.xs[wm * 32 + 0][kk], 40);
+          simdgroup_load(a1, &sm.ld.xs[wm * 32 + 8][kk], 40);
+          simdgroup_load(a2, &sm.ld.xs[wm * 32 + 16][kk], 40);
+          simdgroup_load(a3, &sm.ld.xs[wm * 32 + 24][kk], 40);
           #pragma unroll
           for (int j = 0; j < 4; ++j) {
             simdgroup_half8x8 b;
-            simdgroup_load(b, &sm.ld.ws[wn * 32 + j * 8][kk], 32, ulong2(0, 0), true);
+            simdgroup_load(b, &sm.ld.ws[wn * 32 + j * 8][kk], 40, ulong2(0, 0), true);
             simdgroup_multiply_accumulate(acc[0][j], a0, b, acc[0][j]);
             simdgroup_multiply_accumulate(acc[1][j], a1, b, acc[1][j]);
             simdgroup_multiply_accumulate(acc[2][j], a2, b, acc[2][j]);
@@ -3628,8 +3787,8 @@ kernel void nemochonk_mxfp4_moe_w2_grouped_bm32_k(device const uint16_t* mid [[b
   threadgroup float s_rw[32];
   threadgroup union {
     struct {
-      half xs[32][32];
-      half ws[64][32];
+      half xs[32][40];
+      half ws[64][40];
     } ld;
     float out_c[16][64];
   } sm;
@@ -3723,12 +3882,12 @@ kernel void nemochonk_mxfp4_moe_w2_grouped_bm32_k(device const uint16_t* mid [[b
         #pragma unroll
         for (int kk = 0; kk < 32; kk += 8) {
           simdgroup_half8x8 a0, a1;
-          simdgroup_load(a0, &sm.ld.xs[wm * 16 + 0][kk], 32);
-          simdgroup_load(a1, &sm.ld.xs[wm * 16 + 8][kk], 32);
+          simdgroup_load(a0, &sm.ld.xs[wm * 16 + 0][kk], 40);
+          simdgroup_load(a1, &sm.ld.xs[wm * 16 + 8][kk], 40);
           #pragma unroll
           for (int j = 0; j < 4; ++j) {
             simdgroup_half8x8 b;
-            simdgroup_load(b, &sm.ld.ws[wn * 32 + j * 8][kk], 32, ulong2(0, 0), true);
+            simdgroup_load(b, &sm.ld.ws[wn * 32 + j * 8][kk], 40, ulong2(0, 0), true);
             simdgroup_multiply_accumulate(acc[0][j], a0, b, acc[0][j]);
             simdgroup_multiply_accumulate(acc[1][j], a1, b, acc[1][j]);
           }
@@ -3786,8 +3945,8 @@ kernel void nemochonk_mxfp4_moe_w2_grouped_atomic_k(device const uint16_t* mid [
   threadgroup float s_rw[64];
   threadgroup union {
     struct {
-      half xs[64][32];
-      half ws[64][32];
+      half xs[64][40];
+      half ws[64][40];
     } ld;
     float out_c[32][64];
   } sm;
@@ -3895,14 +4054,14 @@ kernel void nemochonk_mxfp4_moe_w2_grouped_atomic_k(device const uint16_t* mid [
         #pragma unroll
         for (int kk = 0; kk < 32; kk += 8) {
           simdgroup_half8x8 a0, a1, a2, a3;
-          simdgroup_load(a0, &sm.ld.xs[wm * 32 + 0][kk], 32);
-          simdgroup_load(a1, &sm.ld.xs[wm * 32 + 8][kk], 32);
-          simdgroup_load(a2, &sm.ld.xs[wm * 32 + 16][kk], 32);
-          simdgroup_load(a3, &sm.ld.xs[wm * 32 + 24][kk], 32);
+          simdgroup_load(a0, &sm.ld.xs[wm * 32 + 0][kk], 40);
+          simdgroup_load(a1, &sm.ld.xs[wm * 32 + 8][kk], 40);
+          simdgroup_load(a2, &sm.ld.xs[wm * 32 + 16][kk], 40);
+          simdgroup_load(a3, &sm.ld.xs[wm * 32 + 24][kk], 40);
           #pragma unroll
           for (int j = 0; j < 4; ++j) {
             simdgroup_half8x8 b;
-            simdgroup_load(b, &sm.ld.ws[wn * 32 + j * 8][kk], 32, ulong2(0, 0), true);
+            simdgroup_load(b, &sm.ld.ws[wn * 32 + j * 8][kk], 40, ulong2(0, 0), true);
             simdgroup_multiply_accumulate(acc[0][j], a0, b, acc[0][j]);
             simdgroup_multiply_accumulate(acc[1][j], a1, b, acc[1][j]);
             simdgroup_multiply_accumulate(acc[2][j], a2, b, acc[2][j]);
@@ -3976,8 +4135,8 @@ kernel void nemochonk_mxfp4_moe_w2_grouped_colmajor_k(device const uint16_t* mid
   threadgroup half4 s_sc[16];
   threadgroup union {
     struct {
-      half xs[64][32];
-      half ws[32][64];
+      half xs[64][40];
+      half ws[32][72];
     } ld;
     float out_c[32][64];
   } sm;
@@ -4093,14 +4252,14 @@ kernel void nemochonk_mxfp4_moe_w2_grouped_colmajor_k(device const uint16_t* mid
         #pragma unroll
         for (int kk = 0; kk < 32; kk += 8) {
           simdgroup_half8x8 a0, a1, a2, a3;
-          simdgroup_load(a0, &sm.ld.xs[wm * 32 + 0][kk], 32);
-          simdgroup_load(a1, &sm.ld.xs[wm * 32 + 8][kk], 32);
-          simdgroup_load(a2, &sm.ld.xs[wm * 32 + 16][kk], 32);
-          simdgroup_load(a3, &sm.ld.xs[wm * 32 + 24][kk], 32);
+          simdgroup_load(a0, &sm.ld.xs[wm * 32 + 0][kk], 40);
+          simdgroup_load(a1, &sm.ld.xs[wm * 32 + 8][kk], 40);
+          simdgroup_load(a2, &sm.ld.xs[wm * 32 + 16][kk], 40);
+          simdgroup_load(a3, &sm.ld.xs[wm * 32 + 24][kk], 40);
           #pragma unroll
           for (int j = 0; j < 4; ++j) {
             simdgroup_half8x8 b;
-            simdgroup_load(b, &sm.ld.ws[kk][wn * 32 + j * 8], 64);
+            simdgroup_load(b, &sm.ld.ws[kk][wn * 32 + j * 8], 72);
             simdgroup_multiply_accumulate(acc[0][j], a0, b, acc[0][j]);
             simdgroup_multiply_accumulate(acc[1][j], a1, b, acc[1][j]);
             simdgroup_multiply_accumulate(acc[2][j], a2, b, acc[2][j]);
@@ -4163,8 +4322,8 @@ kernel void nemochonk_mxfp4_moe_w2_grouped_bm32_colmajor_k(device const uint16_t
   threadgroup half4 s_sc[16];
   threadgroup union {
     struct {
-      half xs[32][32];
-      half ws[32][64];
+      half xs[32][40];
+      half ws[32][72];
     } ld;
     float out_c[16][64];
   } sm;
@@ -4267,12 +4426,12 @@ kernel void nemochonk_mxfp4_moe_w2_grouped_bm32_colmajor_k(device const uint16_t
         #pragma unroll
         for (int kk = 0; kk < 32; kk += 8) {
           simdgroup_half8x8 a0, a1;
-          simdgroup_load(a0, &sm.ld.xs[wm * 16 + 0][kk], 32);
-          simdgroup_load(a1, &sm.ld.xs[wm * 16 + 8][kk], 32);
+          simdgroup_load(a0, &sm.ld.xs[wm * 16 + 0][kk], 40);
+          simdgroup_load(a1, &sm.ld.xs[wm * 16 + 8][kk], 40);
           #pragma unroll
           for (int j = 0; j < 4; ++j) {
             simdgroup_half8x8 b;
-            simdgroup_load(b, &sm.ld.ws[kk][wn * 32 + j * 8], 64);
+            simdgroup_load(b, &sm.ld.ws[kk][wn * 32 + j * 8], 72);
             simdgroup_multiply_accumulate(acc[0][j], a0, b, acc[0][j]);
             simdgroup_multiply_accumulate(acc[1][j], a1, b, acc[1][j]);
           }
@@ -4307,7 +4466,167 @@ kernel void nemochonk_mxfp4_moe_w2_grouped_bm32_colmajor_k(device const uint16_t
   }
 }
 
-// Atomic fallback BM=64, BN=64, BK=32 grouped column-major MXFP4 W2 (when partial > 256 MiB or allocation fails).
+// BM=16, BN=64, BK=32 simdgroup-matrix grouped column-major MXFP4 W2 (100% warp utilization for t_len <= 16).
+// 6 KB padded TG union (xs[16][40] + ws[32][72], or out_c[16][64]) + software K-step prefetch.
+// Writes non-atomic weighted partials partial[tk * latent_dim + d] = rw * acc for deterministic finalize pass.
+// Grid: (div_up(latent_dim, 64), tile_grid_y), TG: 128 (4 simdgroups, 1x4 warps, 16x16 each).
+kernel void nemochonk_mxfp4_moe_w2_grouped_bm16_colmajor_k(device const uint16_t* mid [[buffer(0)]],
+                                                           device const uint8_t* w2_col_u8 [[buffer(1)]],
+                                                           device const uint8_t* w2_col_scale_u8 [[buffer(2)]],
+                                                           device const float* top_w [[buffer(3)]],
+                                                           device const int32_t* sorted_tk [[buffer(4)]],
+                                                           device const int32_t* tile_expert [[buffer(5)]],
+                                                           device const int32_t* tile_start [[buffer(6)]],
+                                                           device const int32_t* tile_len [[buffer(7)]],
+                                                           device const int32_t* d_total_tiles [[buffer(8)]],
+                                                           device float* partial [[buffer(9)]],
+                                                           constant Mxfp4GroupedW2ColP& p [[buffer(10)]],
+                                                           uint tid [[thread_index_in_threadgroup]],
+                                                           uint2 bid [[threadgroup_position_in_grid]]) {
+  const int n_tiles = d_total_tiles[0];
+  if (int(bid.y) >= n_tiles) return;
+
+  threadgroup int32_t s_tk[16];
+  threadgroup float s_rw[16];
+  threadgroup half4 s_sc[16];
+  threadgroup union {
+    struct {
+      half xs[16][40];
+      half ws[32][72];
+    } ld;
+    float out_c[16][64];
+  } sm;
+
+  const int n_base = int(bid.x) * 64;
+  const size_t k_grp = size_t(p.expert_hidden >> 5);
+  const size_t col_row_u2 = size_t(p.latent_dim >> 4);
+  const size_t w_step_u2 = size_t(32) * col_row_u2;
+  const size_t sc_step_u32 = size_t(p.latent_dim >> 2);
+  const int warp = int(tid >> 5);  // 0..3 (1x4 warps, 16x16 each -> 16x64)
+
+  const int xr = int(tid >> 2);       // 0..31; threads 0..63 cover rows 0..15
+  const int xc = int(tid & 3u) * 8;   // 0, 8, 16, 24
+  const bool in_x = (xr < 16);
+  const int wk = int(tid >> 2);       // 0..31 (local k row)
+  const int wchunk = int(tid & 3u);   // 0..3 (8 bytes = 16 n cols)
+  const int wn_col = wchunk * 16;     // 0, 16, 32, 48
+  const int d_load = n_base + wn_col;
+  const bool valid_w = (d_load < p.latent_dim);
+  const int d_sc = n_base + int(tid) * 4;
+  const bool valid_sc = (int(tid) < 16) && (d_sc < p.latent_dim);
+  const int sc_idx0 = wchunk * 4;
+  threadgroup half4* xdst = in_x ? reinterpret_cast<threadgroup half4*>(&sm.ld.xs[xr][xc]) : nullptr;
+  threadgroup half4* wdst = reinterpret_cast<threadgroup half4*>(&sm.ld.ws[wk][wn_col]);
+
+  for (int tile_id = int(bid.y); tile_id < n_tiles; tile_id += p.tile_grid_y) {
+    const int32_t expert = tile_expert[tile_id];
+    const int32_t t_start = tile_start[tile_id];
+    const int32_t t_len = tile_len[tile_id];
+
+    if (int(tid) < t_len) {
+      const int32_t tk = sorted_tk[t_start + int(tid)];
+      s_tk[tid] = tk;
+      s_rw[tid] = top_w[tk];
+    }
+    device const uint32_t* sc_ptr =
+        reinterpret_cast<device const uint32_t*>(w2_col_scale_u8) +
+        size_t(expert) * k_grp * sc_step_u32 + size_t(valid_sc ? (d_sc >> 2) : 0);
+    if (int(tid) < 16) {
+      s_sc[tid] = (valid_sc && p.expert_hidden > 0) ? ue8m0_u32_to_h4(*sc_ptr) : half4(0.0h);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const bool valid_x = (xr < t_len);
+    device const uint16_t* mp = valid_x ? (mid + size_t(s_tk[xr]) * size_t(p.expert_hidden) + size_t(xc)) : nullptr;
+
+    device const uint2* w_ptr =
+        reinterpret_cast<device const uint2*>(w2_col_u8) +
+        (size_t(expert) * size_t(p.expert_hidden) + size_t(wk)) * col_row_u2 + size_t(valid_w ? (d_load >> 4) : 0);
+
+    simdgroup_float8x8 acc[2][2];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+      #pragma unroll
+      for (int j = 0; j < 2; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    uint4 pm = uint4(0u);
+    uint2 ppk = uint2(0u);
+    if (p.expert_hidden > 0) {
+      if (valid_x) pm = *reinterpret_cast<device const uint4*>(mp);
+      if (valid_w) ppk = *w_ptr;
+    }
+
+    for (int k0 = 0; k0 < p.expert_hidden; k0 += 32) {
+      if (in_x) {
+        if (valid_x) {
+          xdst[0] = bf16x4_to_h4(uint2(pm.x, pm.y));
+          xdst[1] = bf16x4_to_h4(uint2(pm.z, pm.w));
+        } else {
+          xdst[0] = half4(0.0h);
+          xdst[1] = half4(0.0h);
+        }
+      }
+      if (valid_w) {
+        wdst[0] = decode_e2m1_4(uint16_t(ppk.x & 0xffffu)) * s_sc[sc_idx0 + 0];
+        wdst[1] = decode_e2m1_4(uint16_t(ppk.x >> 16)) * s_sc[sc_idx0 + 1];
+        wdst[2] = decode_e2m1_4(uint16_t(ppk.y & 0xffffu)) * s_sc[sc_idx0 + 2];
+        wdst[3] = decode_e2m1_4(uint16_t(ppk.y >> 16)) * s_sc[sc_idx0 + 3];
+      } else {
+        wdst[0] = half4(0.0h);
+        wdst[1] = half4(0.0h);
+        wdst[2] = half4(0.0h);
+        wdst[3] = half4(0.0h);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      const int k_next = k0 + 32;
+      if (k_next < p.expert_hidden) {
+        if (valid_x) pm = *reinterpret_cast<device const uint4*>(mp + k_next);
+        if (valid_sc) {
+          sc_ptr += sc_step_u32;
+          s_sc[tid] = ue8m0_u32_to_h4(*sc_ptr);
+        }
+        if (valid_w) {
+          w_ptr += w_step_u2;
+          ppk = *w_ptr;
+        }
+      }
+
+      #pragma unroll
+      for (int kk = 0; kk < 32; kk += 8) {
+        simdgroup_half8x8 a0, a1;
+        simdgroup_load(a0, &sm.ld.xs[0][kk], 40);
+        simdgroup_load(a1, &sm.ld.xs[8][kk], 40);
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          simdgroup_half8x8 b;
+          simdgroup_load(b, &sm.ld.ws[kk][warp * 16 + j * 8], 72);
+          simdgroup_multiply_accumulate(acc[0][j], a0, b, acc[0][j]);
+          simdgroup_multiply_accumulate(acc[1][j], a1, b, acc[1][j]);
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+      #pragma unroll
+      for (int j = 0; j < 2; ++j) simdgroup_store(acc[i][j], &sm.out_c[i * 8][warp * 16 + j * 8], 64);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int idx = int(tid); idx < t_len * 64; idx += 128) {
+      const int r = idx >> 6;
+      const int c = idx & 63;
+      const int d = n_base + c;
+      if (d < p.latent_dim) {
+        partial[size_t(s_tk[r]) * size_t(p.latent_dim) + size_t(d)] = s_rw[r] * sm.out_c[r][c];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+// Atomic fallback BM=64, BN=64, BK=32 grouped column-major MXFP4 W2 (when partial > 16 MiB or allocation fails).
 // Grid: (div_up(latent_dim, 64), tile_grid_y), TG: 128.
 kernel void nemochonk_mxfp4_moe_w2_grouped_atomic_colmajor_k(device const uint16_t* mid [[buffer(0)]],
                                                              device const uint8_t* w2_col_u8 [[buffer(1)]],
@@ -4331,8 +4650,8 @@ kernel void nemochonk_mxfp4_moe_w2_grouped_atomic_colmajor_k(device const uint16
   threadgroup half4 s_sc[16];
   threadgroup union {
     struct {
-      half xs[64][32];
-      half ws[32][64];
+      half xs[64][40];
+      half ws[32][72];
     } ld;
     float out_c[32][64];
   } sm;
@@ -4449,14 +4768,14 @@ kernel void nemochonk_mxfp4_moe_w2_grouped_atomic_colmajor_k(device const uint16
         #pragma unroll
         for (int kk = 0; kk < 32; kk += 8) {
           simdgroup_half8x8 a0, a1, a2, a3;
-          simdgroup_load(a0, &sm.ld.xs[wm * 32 + 0][kk], 32);
-          simdgroup_load(a1, &sm.ld.xs[wm * 32 + 8][kk], 32);
-          simdgroup_load(a2, &sm.ld.xs[wm * 32 + 16][kk], 32);
-          simdgroup_load(a3, &sm.ld.xs[wm * 32 + 24][kk], 32);
+          simdgroup_load(a0, &sm.ld.xs[wm * 32 + 0][kk], 40);
+          simdgroup_load(a1, &sm.ld.xs[wm * 32 + 8][kk], 40);
+          simdgroup_load(a2, &sm.ld.xs[wm * 32 + 16][kk], 40);
+          simdgroup_load(a3, &sm.ld.xs[wm * 32 + 24][kk], 40);
           #pragma unroll
           for (int j = 0; j < 4; ++j) {
             simdgroup_half8x8 b;
-            simdgroup_load(b, &sm.ld.ws[kk][wn * 32 + j * 8], 64);
+            simdgroup_load(b, &sm.ld.ws[kk][wn * 32 + j * 8], 72);
             simdgroup_multiply_accumulate(acc[0][j], a0, b, acc[0][j]);
             simdgroup_multiply_accumulate(acc[1][j], a1, b, acc[1][j]);
             simdgroup_multiply_accumulate(acc[2][j], a2, b, acc[2][j]);
@@ -5013,7 +5332,7 @@ kernel void nemochonk_q8_0_split_linear_f32_k(device const uint16_t* x [[buffer(
 }
 
 // BM=8 token-tiled, zero-SRAM, coalesced 16B-aligned split Q8_0 linear -> FP32 logits.
-// Grid: (div_up(out_rows, 8), div_up(tokens, 8)), TG: 128.
+// Grid: (div_up(out_rows, 64), div_up(tokens, 8)), TG: 128.
 kernel void nemochonk_q8_0_split_linear_f32_t8_k(device const uint16_t* x [[buffer(0)]],
                                                  device const uint4* w_codes [[buffer(1)]],
                                                  device const half* w_scales [[buffer(2)]],
@@ -5022,113 +5341,87 @@ kernel void nemochonk_q8_0_split_linear_f32_t8_k(device const uint16_t* x [[buff
                                                  uint tid [[thread_index_in_threadgroup]],
                                                  uint2 bid [[threadgroup_position_in_grid]]) {
   const int t0 = int(bid.y) * 8;
-  const uint warp = tid >> 5;
-  const uint lane = tid & 31u;
-  const int row0 = int(bid.x) * 8 + int(warp) * 2;
-  if (t0 >= p.tokens || row0 >= p.out_rows) return;
-  const int row1 = row0 + 1;
-  const bool has_r1 = (row1 < p.out_rows);
+  const int row_base = int(bid.x) * 64;
+  if (t0 >= p.tokens || row_base >= p.out_rows) return;
 
+  const uint warp = tid >> 5;
   const int nt = min(8, p.tokens - t0);
   const int n_blocks = p.in_dim >> 5;
   const size_t row_u4 = size_t(n_blocks) * 2u;
-  const int blk_lane = int(lane >> 1);
-  const int half_blk = int(lane & 1u);
-
-  device const uint4* w_row0 = w_codes + size_t(row0) * row_u4;
-  device const uint4* w_row1 = has_r1 ? (w_row0 + row_u4) : w_row0;
-  device const half* sc_row0 = w_scales + size_t(row0) * size_t(n_blocks);
-  device const half* sc_row1 = has_r1 ? (sc_row0 + size_t(n_blocks)) : sc_row0;
   device const uint16_t* x_base = x + size_t(t0) * size_t(p.ldx);
-  const bool x_al16 = (p.x_aligned16 != 0);
 
-  float acc0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-  float acc1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  union Q8T8Smem {
+    struct {
+      half s_x[8][40];
+      half s_w[64][40];
+    } ab;
+    float s_out[8][64];
+  };
+  threadgroup Q8T8Smem smem;
 
-  if (nt == 8) {
-    for (int b = blk_lane; b < n_blocks; b += 16) {
-      const size_t u4_idx = size_t(b) * 2u + size_t(half_blk);
-      const uint4 qv0 = w_row0[u4_idx];
-      const float sc0 = float(sc_row0[b]);
-      const half4 w0_0 = half4(as_type<char4>(qv0.x));
-      const half4 w0_1 = half4(as_type<char4>(qv0.y));
-      const half4 w0_2 = half4(as_type<char4>(qv0.z));
-      const half4 w0_3 = half4(as_type<char4>(qv0.w));
-      float sc1 = 0.0f;
-      half4 w1_0 = half4(0.0h), w1_1 = half4(0.0h), w1_2 = half4(0.0h), w1_3 = half4(0.0h);
-      if (has_r1) {
-        const uint4 qv1 = w_row1[u4_idx];
-        sc1 = float(sc_row1[b]);
-        w1_0 = half4(as_type<char4>(qv1.x));
-        w1_1 = half4(as_type<char4>(qv1.y));
-        w1_2 = half4(as_type<char4>(qv1.z));
-        w1_3 = half4(as_type<char4>(qv1.w));
-      }
-      device const uint16_t* xp = x_base + size_t((b << 5) + (half_blk << 4));
-      #pragma unroll
-      for (int c = 0; c < 8; ++c) {
-        const uint4 xv0 = load_bf16x8_u4(xp, x_al16);
-        const uint4 xv1 = load_bf16x8_u4(xp + 8, x_al16);
-        const half4 x0 = bf16x4_to_h4(uint2(xv0.x, xv0.y));
-        const half4 x1 = bf16x4_to_h4(uint2(xv0.z, xv0.w));
-        const half4 x2 = bf16x4_to_h4(uint2(xv1.x, xv1.y));
-        const half4 x3 = bf16x4_to_h4(uint2(xv1.z, xv1.w));
-        const float bsum0 = (float(dot(w0_0, x0)) + float(dot(w0_1, x1))) +
-                            (float(dot(w0_2, x2)) + float(dot(w0_3, x3)));
-        acc0[c] = fma(bsum0, sc0, acc0[c]);
-        if (has_r1) {
-          const float bsum1 = (float(dot(w1_0, x0)) + float(dot(w1_1, x1))) +
-                              (float(dot(w1_2, x2)) + float(dot(w1_3, x3)));
-          acc1[c] = fma(bsum1, sc1, acc1[c]);
-        }
-        xp += size_t(p.ldx);
+  simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+  const int w_r = int(tid >> 1);
+  const int w_hb = int(tid & 1u);
+  const int w_row = row_base + w_r;
+  const bool valid_w = (w_row < p.out_rows);
+  const size_t w_row_u4_base = valid_w ? (size_t(w_row) * row_u4) : 0u;
+  const size_t w_sc_row_base = valid_w ? (size_t(w_row) * size_t(n_blocks)) : 0u;
+  threadgroup half4* sw_dst = reinterpret_cast<threadgroup half4*>(&smem.ab.s_w[w_r][w_hb * 16]);
+
+  const int x_c = int(tid >> 3);
+  const int x_k4 = int(tid & 7u);
+  threadgroup half4* sx_dst = (tid < 64u) ? reinterpret_cast<threadgroup half4*>(&smem.ab.s_x[x_c][x_k4 * 4]) : nullptr;
+
+  for (int b = 0; b < n_blocks; ++b) {
+    if (tid < 64u) {
+      if (x_c < nt) {
+        device const uint16_t* xp = x_base + size_t(x_c) * size_t(p.ldx) + size_t((b << 5) + (x_k4 << 2));
+        *sx_dst = bf16_p4_to_h4(*reinterpret_cast<device const packed_ushort4*>(xp));
+      } else {
+        *sx_dst = half4(0.0h);
       }
     }
-  } else {
-    for (int b = blk_lane; b < n_blocks; b += 16) {
-      const size_t u4_idx = size_t(b) * 2u + size_t(half_blk);
-      const uint4 qv0 = w_row0[u4_idx];
-      const float sc0 = float(sc_row0[b]);
-      const half4 w0_0 = half4(as_type<char4>(qv0.x));
-      const half4 w0_1 = half4(as_type<char4>(qv0.y));
-      const half4 w0_2 = half4(as_type<char4>(qv0.z));
-      const half4 w0_3 = half4(as_type<char4>(qv0.w));
-      float sc1 = 0.0f;
-      half4 w1_0 = half4(0.0h), w1_1 = half4(0.0h), w1_2 = half4(0.0h), w1_3 = half4(0.0h);
-      if (has_r1) {
-        const uint4 qv1 = w_row1[u4_idx];
-        sc1 = float(sc_row1[b]);
-        w1_0 = half4(as_type<char4>(qv1.x));
-        w1_1 = half4(as_type<char4>(qv1.y));
-        w1_2 = half4(as_type<char4>(qv1.z));
-        w1_3 = half4(as_type<char4>(qv1.w));
-      }
-      device const uint16_t* xp = x_base + size_t((b << 5) + (half_blk << 4));
-      for (int c = 0; c < nt; ++c) {
-        const uint4 xv0 = load_bf16x8_u4(xp, x_al16);
-        const uint4 xv1 = load_bf16x8_u4(xp + 8, x_al16);
-        const half4 x0 = bf16x4_to_h4(uint2(xv0.x, xv0.y));
-        const half4 x1 = bf16x4_to_h4(uint2(xv0.z, xv0.w));
-        const half4 x2 = bf16x4_to_h4(uint2(xv1.x, xv1.y));
-        const half4 x3 = bf16x4_to_h4(uint2(xv1.z, xv1.w));
-        const float bsum0 = (float(dot(w0_0, x0)) + float(dot(w0_1, x1))) +
-                            (float(dot(w0_2, x2)) + float(dot(w0_3, x3)));
-        acc0[c] = fma(bsum0, sc0, acc0[c]);
-        if (has_r1) {
-          const float bsum1 = (float(dot(w1_0, x0)) + float(dot(w1_1, x1))) +
-                              (float(dot(w1_2, x2)) + float(dot(w1_3, x3)));
-          acc1[c] = fma(bsum1, sc1, acc1[c]);
-        }
-        xp += size_t(p.ldx);
-      }
+
+    if (valid_w) {
+      const uint4 qv = w_codes[w_row_u4_base + size_t(b) * 2u + size_t(w_hb)];
+      const half sc = w_scales[w_sc_row_base + size_t(b)];
+      sw_dst[0] = half4(as_type<char4>(qv.x)) * sc;
+      sw_dst[1] = half4(as_type<char4>(qv.y)) * sc;
+      sw_dst[2] = half4(as_type<char4>(qv.z)) * sc;
+      sw_dst[3] = half4(as_type<char4>(qv.w)) * sc;
+    } else {
+      sw_dst[0] = half4(0.0h);
+      sw_dst[1] = half4(0.0h);
+      sw_dst[2] = half4(0.0h);
+      sw_dst[3] = half4(0.0h);
     }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    #pragma unroll
+    for (int kk = 0; kk < 32; kk += 8) {
+      simdgroup_half8x8 ax, bw0, bw1;
+      simdgroup_load(ax, &smem.ab.s_x[0][kk], 40);
+      simdgroup_load(bw0, &smem.ab.s_w[warp * 16u + 0u][kk], 40, ulong2(0, 0), true);
+      simdgroup_load(bw1, &smem.ab.s_w[warp * 16u + 8u][kk], 40, ulong2(0, 0), true);
+      simdgroup_multiply_accumulate(acc0, ax, bw0, acc0);
+      simdgroup_multiply_accumulate(acc1, ax, bw1, acc1);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  for (int c = 0; c < nt; ++c) {
-    const float sum0 = simd_sum(acc0[c]);
-    if (lane == 0u) out[size_t(t0 + c) * size_t(p.ldo) + size_t(row0)] = sum0;
-    if (has_r1) {
-      const float sum1 = simd_sum(acc1[c]);
-      if (lane == 0u) out[size_t(t0 + c) * size_t(p.ldo) + size_t(row1)] = sum1;
+
+  simdgroup_store(acc0, &smem.s_out[0][warp * 16u + 0u], 64);
+  simdgroup_store(acc1, &smem.s_out[0][warp * 16u + 8u], 64);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int r_out = int(tid & 63u);
+  const int row_out = row_base + r_out;
+  if (row_out < p.out_rows) {
+    for (int c = int(tid >> 6); c < nt; c += 2) {
+      out[size_t(t0 + c) * size_t(p.ldo) + size_t(row_out)] = smem.s_out[c][r_out];
     }
   }
 }
@@ -5189,6 +5482,128 @@ kernel void nemochonk_mtp_fuse_norm_concat_k(device const uint16_t* e [[buffer(0
   const float inv = rsqrt(total / float(p.dim) + p.eps);
   for (int d = int(tid); d < p.dim; d += 256) {
     dst[d] = f32_to_bf16(bf16_to_f32(src[d]) * inv * bf16_to_f32(nw[d]));
+  }
+}
+
+struct DualRmsNormP {
+  int32_t ld;
+  int32_t tokens;
+  int32_t dim;
+  float eps;
+};
+
+// Grid: (tokens), TG: 256. Reads x once, computes inv_rms once, writes out1 (w1) and out2 (w2).
+kernel void nemochonk_dual_rmsnorm_bf16_k(device const uint16_t* x [[buffer(0)]],
+                                          device const uint16_t* w1 [[buffer(1)]],
+                                          device uint16_t* out1 [[buffer(2)]],
+                                          device const uint16_t* w2 [[buffer(3)]],
+                                          device uint16_t* out2 [[buffer(4)]],
+                                          constant DualRmsNormP& p [[buffer(5)]],
+                                          uint tid [[thread_index_in_threadgroup]],
+                                          uint bid [[threadgroup_position_in_grid]]) {
+  const int t = int(bid);
+  if (t >= p.tokens) return;
+  const uint lane = tid & 31u;
+  const uint warp = tid >> 5;
+  const size_t row_off = size_t(t) * size_t(p.ld);
+  device const uint16_t* xr = x + row_off;
+  device uint16_t* o1 = out1 + row_off;
+  device uint16_t* o2 = out2 + row_off;
+  threadgroup float red[8];
+
+  if (p.dim <= 4096) {
+    float vals[16];
+    int cnt = 0;
+    float ss = 0.0f;
+    for (int d = int(tid); d < p.dim; d += 256) {
+      const float v = bf16_to_f32(xr[d]);
+      vals[cnt++] = v;
+      ss = fma(v, v, ss);
+    }
+    const float inv = rsqrt(block_sum_256(ss, lane, warp, red) / float(p.dim) + p.eps);
+    int idx = 0;
+    for (int d = int(tid); d < p.dim; d += 256) {
+      const float vn = vals[idx++] * inv;
+      o1[d] = f32_to_bf16(vn * bf16_to_f32(w1[d]));
+      o2[d] = f32_to_bf16(vn * bf16_to_f32(w2[d]));
+    }
+    return;
+  }
+
+  float ss = 0.0f;
+  for (int d = int(tid); d < p.dim; d += 256) {
+    const float v = bf16_to_f32(xr[d]);
+    ss = fma(v, v, ss);
+  }
+  const float inv = rsqrt(block_sum_256(ss, lane, warp, red) / float(p.dim) + p.eps);
+  for (int d = int(tid); d < p.dim; d += 256) {
+    const float vn = bf16_to_f32(xr[d]) * inv;
+    o1[d] = f32_to_bf16(vn * bf16_to_f32(w1[d]));
+    o2[d] = f32_to_bf16(vn * bf16_to_f32(w2[d]));
+  }
+}
+
+struct AddRmsNormP {
+  int32_t ld;
+  int32_t tokens;
+  int32_t dim;
+  int32_t has_u2;
+  float eps;
+};
+
+// Grid: (tokens), TG: 256. Fused in-place BF16 residual add (1 or 2 terms) + RMSNorm.
+kernel void nemochonk_add_rmsnorm_bf16_k(device uint16_t* inout_h [[buffer(0)]],
+                                         device const uint16_t* u1 [[buffer(1)]],
+                                         device const uint16_t* u2 [[buffer(2)]],
+                                         device const uint16_t* norm_w [[buffer(3)]],
+                                         device uint16_t* out_norm [[buffer(4)]],
+                                         constant AddRmsNormP& p [[buffer(5)]],
+                                         uint tid [[thread_index_in_threadgroup]],
+                                         uint bid [[threadgroup_position_in_grid]]) {
+  const int t = int(bid);
+  if (t >= p.tokens) return;
+  const uint lane = tid & 31u;
+  const uint warp = tid >> 5;
+  const size_t row_off = size_t(t) * size_t(p.ld);
+  device uint16_t* hr = inout_h + row_off;
+  device const uint16_t* u1r = u1 + row_off;
+  device const uint16_t* u2r = p.has_u2 ? (u2 + row_off) : nullptr;
+  device uint16_t* on = out_norm + row_off;
+  threadgroup float red[8];
+
+  if (p.dim <= 4096) {
+    float vals[16];
+    int cnt = 0;
+    float ss = 0.0f;
+    for (int d = int(tid); d < p.dim; d += 256) {
+      float v = bf16_to_f32(hr[d]) + bf16_to_f32(u1r[d]);
+      if (p.has_u2) v += bf16_to_f32(u2r[d]);
+      const uint16_t vb = f32_to_bf16(v);
+      hr[d] = vb;
+      const float vf = bf16_to_f32(vb);
+      vals[cnt++] = vf;
+      ss = fma(vf, vf, ss);
+    }
+    const float inv = rsqrt(block_sum_256(ss, lane, warp, red) / float(p.dim) + p.eps);
+    int idx = 0;
+    for (int d = int(tid); d < p.dim; d += 256) {
+      on[d] = f32_to_bf16(vals[idx++] * inv * bf16_to_f32(norm_w[d]));
+    }
+    return;
+  }
+
+  float ss = 0.0f;
+  for (int d = int(tid); d < p.dim; d += 256) {
+    float v = bf16_to_f32(hr[d]) + bf16_to_f32(u1r[d]);
+    if (p.has_u2) v += bf16_to_f32(u2r[d]);
+    const uint16_t vb = f32_to_bf16(v);
+    hr[d] = vb;
+    const float vf = bf16_to_f32(vb);
+    ss = fma(vf, vf, ss);
+  }
+  const float inv = rsqrt(block_sum_256(ss, lane, warp, red) / float(p.dim) + p.eps);
+  for (int d = int(tid); d < p.dim; d += 256) {
+    on[d] = f32_to_bf16(bf16_to_f32(hr[d]) * inv * bf16_to_f32(norm_w[d]));
   }
 }
 
@@ -5526,10 +5941,9 @@ Status nemochonk_gdp_recurrence(backend::Stream& stream, const uint16_t* q, int 
   if (fast128x64 && !step.decode && !save_steps && num_householder == 3 && step.rows > 0 && step.rows <= 64 &&
       step.tokens >= 16) {
     const char* env_chunked = std::getenv("TS_NEMOCHONK_GDP_CHUNKED");
-    const bool gdp_chunked_on = (env_chunked && env_chunked[0] == '1' && env_chunked[1] == '\0');
-    if (gdp_chunked_on) {
+    if (env_chunked && env_chunked[0] == '1' && env_chunked[1] == '\0') {
       const int total_chunks_upper = backend::div_up(step.tokens, 16);
-      const int max_chunks_per_row = std::max(1, 64 / step.rows);
+      const int max_chunks_per_row = std::max(1, 16 / step.rows);
       const int slab_chunks = std::min(total_chunks_upper, max_chunks_per_row);
       const size_t total_slots =
           static_cast<size_t>(step.rows) * static_cast<size_t>(n_heads) * static_cast<size_t>(slab_chunks);
@@ -5672,10 +6086,12 @@ Status nemochonk_gdp_mamba2_gate_norm(backend::Stream& stream, const uint16_t* y
   } p{ldy, ldz, ldo, tokens, n_heads, d_v, eps};
   mtl::BufferArg bufs[4] = {{0, y}, {1, z}, {2, o_norm_w}, {3, out}};
   mtl::BytesArg bytes[1] = {{4, &p, sizeof(p)}};
-  const bool fast64 = (d_v == 64);
-  return dispatch_nemochonk(
-      stream, fast64 ? "nemochonk_gdp_mamba2_gate_norm_64_k" : "nemochonk_gdp_mamba2_gate_norm_generic_k",
-      static_cast<uint32_t>(n_heads), static_cast<uint32_t>(tokens), fast64 ? 64u : 256u, bufs, 4, bytes, 1);
+  if (d_v == 64) {
+    const uint32_t gx = static_cast<uint32_t>(backend::div_up(tokens * n_heads, 4));
+    return dispatch_nemochonk(stream, "nemochonk_gdp_mamba2_gate_norm_64_w32_k", gx, 1u, 128u, bufs, 4, bytes, 1);
+  }
+  return dispatch_nemochonk(stream, "nemochonk_gdp_mamba2_gate_norm_generic_k", static_cast<uint32_t>(n_heads),
+                            static_cast<uint32_t>(tokens), 256u, bufs, 4, bytes, 1);
 }
 
 Status nemochonk_restore_gdp_state(backend::Stream& stream, void* fixed_data, size_t fixed_stride,
@@ -5790,9 +6206,8 @@ Status nemochonk_mxfp4_moe_w1_act(backend::Stream& stream, const uint16_t* x_lat
     return invalid_argument("nemochonk_mxfp4_moe_w1_act: invalid arguments (latent_dim=%d ldx=%d clamp=%g)", latent_dim,
                             ldx, static_cast<double>(clamp));
   }
-  if (tokens >= 16) {
+  if (tokens >= 32) {
     const int total_tk = tokens * topk;
-    const int tile_bm = (tokens >= 1024) ? 64 : 32;
     GroupedScratchPtrs sp{};
     if (get_grouped_scratch(stream, total_tk, &sp)) {
       int num_experts = 4096;
@@ -5804,6 +6219,8 @@ Status nemochonk_mxfp4_moe_w1_act(backend::Stream& stream, const uint16_t* x_lat
           num_experts = cache.topk_num_experts;
         }
       }
+      const int avg_per_exp = total_tk / num_experts;
+      const int tile_bm = (avg_per_exp >= 40) ? 64 : 32;
       TS_RETURN_IF_ERROR(run_mxfp4_group_build(stream, top_idx, total_tk, num_experts, tile_bm, sp));
       {
         auto& cache = grouped_meta_cache();
@@ -5827,9 +6244,11 @@ Status nemochonk_mxfp4_moe_w1_act(backend::Stream& stream, const uint16_t* x_lat
           {5, sp.tile_start}, {6, sp.tile_len},  {7, sp.d_total_tiles}, {8, mid},
       };
       mtl::BytesArg bytes[1] = {{9, &p, sizeof(p)}};
-      const uint32_t bx = static_cast<uint32_t>(backend::div_up(expert_hidden, 64));
-      const char* kname =
-          (tile_bm == 32) ? "nemochonk_mxfp4_moe_w1_act_grouped_bm32_k" : "nemochonk_mxfp4_moe_w1_act_grouped_k";
+      const uint32_t bx = static_cast<uint32_t>(backend::div_up(expert_hidden, (tile_bm == 16) ? 128 : 64));
+      const char* kname = (tile_bm == 16)
+                              ? "nemochonk_mxfp4_moe_w1_act_grouped_bm16_k"
+                              : ((tile_bm == 32) ? "nemochonk_mxfp4_moe_w1_act_grouped_bm32_k"
+                                                 : "nemochonk_mxfp4_moe_w1_act_grouped_k");
       return dispatch_nemochonk(stream, kname, bx, static_cast<uint32_t>(tile_grid_y), 128u, bufs, 9, bytes, 1);
     }
   }
@@ -5873,26 +6292,30 @@ Status nemochonk_mxfp4_moe_w2_reduce(backend::Stream& stream, const uint16_t* mi
   }
   const int total_tk = tokens * topk;
   const size_t partial_bytes = static_cast<size_t>(total_tk) * static_cast<size_t>(latent_dim) * sizeof(float);
-  if (tokens >= 16) {
+  if (tokens >= 32) {
     constexpr size_t kMaxPartialBytes = 256ull * 1024ull * 1024ull;
     GroupedScratchPtrs sp{};
     float* partial = (partial_bytes <= kMaxPartialBytes)
                          ? static_cast<float*>(mtl::scratch_buffer(stream, "nemochonk_w2_partial", partial_bytes))
                          : nullptr;
-    const int tile_bm = (tokens >= 1024) ? 64 : 32;
     if (partial && get_grouped_scratch(stream, total_tk, &sp)) {
       bool reuse_meta = false;
       int num_experts = 4096;
+      int tile_bm = 32;
       {
         auto& cache = grouped_meta_cache();
         std::lock_guard<std::mutex> lock(cache.mu);
         if (cache.valid && cache.stream == &stream && cache.top_idx == top_idx && cache.tokens == tokens &&
-            cache.topk == topk && cache.tile_bm == tile_bm) {
-          reuse_meta = true;
+            cache.topk == topk) {
           num_experts = cache.num_experts;
+          tile_bm = (total_tk / num_experts >= 40) ? 64 : 32;
+          if (cache.tile_bm == tile_bm) reuse_meta = true;
         } else if (cache.topk_valid && cache.topk_stream == &stream && cache.topk_ptr == top_idx &&
                    cache.topk_tokens == tokens && cache.topk_k == topk) {
           num_experts = cache.topk_num_experts;
+          tile_bm = (total_tk / num_experts >= 40) ? 64 : 32;
+        } else {
+          tile_bm = (total_tk / num_experts >= 40) ? 64 : 32;
         }
         cache.valid = false;
         cache.topk_valid = false;
@@ -6152,7 +6575,9 @@ Status nemochonk_mxfp4_repack_w2_colmajor(backend::Stream& stream, uint8_t* w2_u
     TS_RETURN_IF_ERROR(copy_dev_bytes_metal(stream, w2_scale_u8 + static_cast<size_t>(e_base) * scale_per_e, tmp_scale,
                                             cur_scale_bytes));
   }
-  return stream.synchronize();
+  TS_RETURN_IF_ERROR(stream.synchronize());
+  mtl::release_scratch(stream, "nemochonk_w2_repack_tmp");
+  return Status::ok();
 }
 
 Status nemochonk_mxfp4_moe_w2_reduce_colmajor(backend::Stream& stream, const uint16_t* mid, const uint8_t* w2_col_u8,
@@ -6170,26 +6595,33 @@ Status nemochonk_mxfp4_moe_w2_reduce_colmajor(backend::Stream& stream, const uin
   const int total_tk = tokens * topk;
   const size_t partial_bytes = static_cast<size_t>(total_tk) * static_cast<size_t>(latent_dim) * sizeof(float);
 
-  if (tokens >= 16) {
-    constexpr size_t kMaxPartialBytes = 256ull * 1024ull * 1024ull;
+  if (tokens >= 32) {
+    constexpr size_t kMaxPartialBytes = size_t{16} << 20;
     GroupedScratchPtrs sp{};
     float* partial = (partial_bytes <= kMaxPartialBytes)
                          ? static_cast<float*>(mtl::scratch_buffer(stream, "nemochonk_w2_partial", partial_bytes))
                          : nullptr;
-    const int tile_bm = (tokens >= 1024) ? 64 : 32;
     if (partial && get_grouped_scratch(stream, total_tk, &sp)) {
       bool reuse_meta = false;
       int num_experts = 4096;
+      int tile_bm = 32;
       {
         auto& cache = grouped_meta_cache();
         std::lock_guard<std::mutex> lock(cache.mu);
         if (cache.valid && cache.stream == &stream && cache.top_idx == top_idx && cache.tokens == tokens &&
-            cache.topk == topk && cache.tile_bm == tile_bm) {
-          reuse_meta = true;
+            cache.topk == topk) {
           num_experts = cache.num_experts;
+          const int avg_per_exp = total_tk / num_experts;
+          tile_bm = (avg_per_exp >= 40) ? 64 : 32;
+          if (cache.tile_bm == tile_bm) reuse_meta = true;
         } else if (cache.topk_valid && cache.topk_stream == &stream && cache.topk_ptr == top_idx &&
                    cache.topk_tokens == tokens && cache.topk_k == topk) {
           num_experts = cache.topk_num_experts;
+          const int avg_per_exp = total_tk / num_experts;
+          tile_bm = (avg_per_exp >= 40) ? 64 : 32;
+        } else {
+          const int avg_per_exp = total_tk / num_experts;
+          tile_bm = (avg_per_exp >= 40) ? 64 : 32;
         }
         cache.valid = false;
         cache.topk_valid = false;
@@ -6208,8 +6640,10 @@ Status nemochonk_mxfp4_moe_w2_reduce_colmajor(backend::Stream& stream, const uin
       };
       mtl::BytesArg gbytes[1] = {{10, &gp, sizeof(gp)}};
       const uint32_t bx = static_cast<uint32_t>(backend::div_up(latent_dim, 64));
-      const char* kname = (tile_bm == 32) ? "nemochonk_mxfp4_moe_w2_grouped_bm32_colmajor_k"
-                                          : "nemochonk_mxfp4_moe_w2_grouped_colmajor_k";
+      const char* kname = (tile_bm == 16)
+                              ? "nemochonk_mxfp4_moe_w2_grouped_bm16_colmajor_k"
+                              : ((tile_bm == 32) ? "nemochonk_mxfp4_moe_w2_grouped_bm32_colmajor_k"
+                                                 : "nemochonk_mxfp4_moe_w2_grouped_colmajor_k");
       TS_RETURN_IF_ERROR(dispatch_nemochonk(stream, kname, bx, static_cast<uint32_t>(tile_grid_y), 128u, gbufs, 10,
                                             gbytes, 1));
 
@@ -6297,7 +6731,7 @@ Status nemochonk_mxfp4_moe_w2_reduce_colmajor(backend::Stream& stream, const uin
   }
 
   const int k_grp = expert_hidden >> 5;
-  int raw_splits = 1;
+  int raw_splits = (tokens == 1) ? 2 : 1;
   if (const char* env_ks = std::getenv("TS_NEMOCHONK_W2_KSPLITS"); env_ks && *env_ks) {
     const int v = std::atoi(env_ks);
     if (v >= 1 && v <= 16) raw_splits = v;
@@ -6417,8 +6851,8 @@ Status nemochonk_q8_0_split_linear_f32(backend::Stream& stream, const uint16_t* 
     const uint32_t bx = static_cast<uint32_t>(backend::div_up(out_rows, 8));
     return dispatch_nemochonk(stream, "nemochonk_q8_0_split_linear_f32_t1_k", bx, 1u, 128u, bufs, 4, bytes, 1);
   }
-  if (tokens >= 5) {
-    const uint32_t bx = static_cast<uint32_t>(backend::div_up(out_rows, 8));
+  if (tokens >= 2) {
+    const uint32_t bx = static_cast<uint32_t>(backend::div_up(out_rows, 64));
     const uint32_t by = static_cast<uint32_t>(backend::div_up(tokens, 8));
     return dispatch_nemochonk(stream, "nemochonk_q8_0_split_linear_f32_t8_k", bx, by, 128u, bufs, 4, bytes, 1);
   }
@@ -6443,6 +6877,39 @@ Status nemochonk_mtp_fuse_norm_concat(backend::Stream& stream, const uint16_t* e
   mtl::BytesArg bytes[1] = {{5, &p, sizeof(p)}};
   return dispatch_nemochonk(stream, "nemochonk_mtp_fuse_norm_concat_k", 2u, static_cast<uint32_t>(tokens), 256u, bufs,
                             5, bytes, 1);
+}
+
+Status nemochonk_dual_rmsnorm_bf16(backend::Stream& stream, const uint16_t* x, const uint16_t* w1, uint16_t* out1,
+                                   const uint16_t* w2, uint16_t* out2, int tokens, int ld, int dim, float eps) {
+  if (tokens <= 0 || dim <= 0) return Status::ok();
+  if (!x || !w1 || !out1 || !w2 || !out2 || ld < dim) {
+    return invalid_argument("nemochonk_dual_rmsnorm_bf16: invalid pointers or ld=%d dim=%d", ld, dim);
+  }
+  struct {
+    int32_t ld, tokens, dim;
+    float eps;
+  } p{ld, tokens, dim, eps};
+  mtl::BufferArg bufs[5] = {{0, x}, {1, w1}, {2, out1}, {3, w2}, {4, out2}};
+  mtl::BytesArg bytes[1] = {{5, &p, sizeof(p)}};
+  return dispatch_nemochonk(stream, "nemochonk_dual_rmsnorm_bf16_k", static_cast<uint32_t>(tokens), 1u, 256u, bufs, 5,
+                            bytes, 1);
+}
+
+Status nemochonk_add_rmsnorm_bf16(backend::Stream& stream, uint16_t* inout_h, const uint16_t* u1,
+                                  const uint16_t* u2_opt, const uint16_t* norm_w, uint16_t* out_norm, int tokens,
+                                  int ld, int dim, float eps) {
+  if (tokens <= 0 || dim <= 0) return Status::ok();
+  if (!inout_h || !u1 || !norm_w || !out_norm || ld < dim) {
+    return invalid_argument("nemochonk_add_rmsnorm_bf16: invalid pointers or ld=%d dim=%d", ld, dim);
+  }
+  struct {
+    int32_t ld, tokens, dim, has_u2;
+    float eps;
+  } p{ld, tokens, dim, u2_opt ? 1 : 0, eps};
+  mtl::BufferArg bufs[5] = {{0, inout_h}, {1, u1}, {2, u2_opt ? u2_opt : u1}, {3, norm_w}, {4, out_norm}};
+  mtl::BytesArg bytes[1] = {{5, &p, sizeof(p)}};
+  return dispatch_nemochonk(stream, "nemochonk_add_rmsnorm_bf16_k", static_cast<uint32_t>(tokens), 1u, 256u, bufs, 5,
+                            bytes, 1);
 }
 
 Status nemochonk_layernorm(backend::Stream& stream, const uint16_t* x, int ldx, const uint16_t* weight,

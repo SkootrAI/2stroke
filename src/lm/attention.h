@@ -65,6 +65,8 @@ class Attention {
   virtual int max_prefill_tokens() const { return 0; }
   // Queues one layer; can be captured when step.decode.
   virtual Status run(backend::Stream& stream, const AttentionArgs& args) = 0;
+  // Device pointer to [head_dim] FP32 pair scales for kv_layer, or nullptr when unused.
+  virtual const float* pair_scales(int /*kv_layer*/) const { return nullptr; }
 };
 
 using MakeAttention = std::function<Result<std::unique_ptr<Attention>>()>;

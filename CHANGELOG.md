@@ -1,5 +1,14 @@
 # Changelog
 
+## v2026.12.21
+
+### Highlights
+
+- **All-8-KV-codec NemoChonk DSA across CUDA, ROCm, and Metal:** Extended DeepSeek Sparse Attention (`> 2048` context) to support all 8 KV cache codecs (`turbo4`, `fp16`, `int4`, `nvfp4`, `fp16+int8`, `int8-pair`, `fp16+int4s`, `fp16+nvfp4s`) on every backend.
+- **NemoChonk prefill, decode, and speculative speedups across all backends:** Added Blackwell native FP4 Tensor Core `W2` grouped MoE, ROCm `gfx1151` hardware `fdot2` MoE, small-batch NVFP4/FP8/split-`Q8_0` verify kernels, fused Metal MTP norms with `MetalGraph` zero-sync speculative decoding, and improved `AdaptSpec` recovery: AMD Strix Halo (`1,868 tok/s` `pp4096`, `55.2-61.2 tok/s` `--spec`, `152.6 tok/s` `8s`), Apple M1 Ultra (`64.3 tok/s` plain, `56.5-66.2 tok/s` `--spec`, `218.0 tok/s` `8s`), NVIDIA DGX Spark GB10 (`51.4 tok/s` plain, `57.7-70.0 tok/s` `--spec`, `131.6 / 164.8 tok/s` `4s/8s`), and NVIDIA RTX PRO 6000 Blackwell (`16,804 tok/s` `pp2048`, `230.7-304.2 tok/s` `--spec`, `832.7 tok/s` `8s`).
+- **64 GB Apple Silicon memory optimizations:** Added activation buffer aliasing, scratch-pool leak fixes, macOS `F_NOCACHE` streaming for large `.2sw` files, opt-in `TS_MTL_MLOCK=1`, and automatic deferral of eager Pixtral vision weight upload on tight-VRAM unified GPUs (`~0.80 GiB` saved; opt in via `TS_NEMOCHONK_VISION=1`).
+- **Bug fixes:** Fixed an `sm_121a` FP4 gating issue on NVIDIA DGX Spark GB10, excluded GPU graph-capture latency spikes from `AdaptSpec` tracking, and fixed `prefill_chunk` / KV pool auto-sizing on tight-VRAM Apple Silicon systems.
+
 ## v2026.12.18
 
 ### Highlights

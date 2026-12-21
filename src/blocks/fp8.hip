@@ -968,7 +968,7 @@ TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) TS_FP8_WAVES(6) fp8_verify_pair_kernel
 
 template <int B, int K>
 TS_GLOBAL void TS_LAUNCH_BOUNDS(kThreads) TS_FP8_WAVES(6) fp8_verify_lds_kernel(GemvParams p) {
-  static_assert((B == 3 || B == 4) && (K == 2048 || K == 3072 || K == 4096) && TS_WARP_SIZE == 32 &&
+  static_assert((B == 2 || B == 3 || B == 4) && (K == 2048 || K == 3072 || K == 4096) && TS_WARP_SIZE == 32 &&
                 kThreads == 256);
   constexpr int R = 2, steps = K / 512, vec = K / 16;
   const int lane = ts_lane(), row0 = (ts_block_x() * (kThreads / 32) + ts_warp()) * R;
@@ -2066,25 +2066,38 @@ Status launch_fp8_gemv_hip(backend::Stream& s, GemvParams p, bool is_strix, bool
       const unsigned blocks = static_cast<unsigned>(backend::div_up(p.n, kWarps * 2));
       return TS_LAUNCH((fp8_gemv_mr_hip_kernel<B, 2, true>), dim3(blocks), dim3(kThreads), 0, s, p);
     }
-    if constexpr (B == 4) {
-      if ((p.nb == 3 || p.nb == 4) && p.n >= 1024 && (p.k == 2048 || p.k == 3072 || p.k == 4096) &&
+    if constexpr (B == 2 || B == 4) {
+      if ((p.nb == 2 || p.nb == 3 || p.nb == 4) && p.n >= 1024 && (p.k == 2048 || p.k == 3072 || p.k == 4096) &&
           !(p.n % 16) && p.n <= 248080 && p.row_scale && !(p.ldx & 7) &&
           !((reinterpret_cast<uintptr_t>(p.x) | reinterpret_cast<uintptr_t>(p.w)) & 15u) &&
           p.y != p.x && p.y != p.residual) {
         const unsigned blocks = static_cast<unsigned>(backend::div_up(p.n, kWarps * 2));
-        if (p.k == 2048) {
+        if constexpr (B == 2) {
+          if (p.nb == 2) {
+            if (p.k == 2048)
+              return TS_LAUNCH((fp8_verify_lds_kernel<2, 2048>), dim3(blocks), dim3(kThreads), 0, s, p);
+            if (p.k == 3072)
+              return TS_LAUNCH((fp8_verify_lds_kernel<2, 3072>), dim3(blocks), dim3(kThreads), 0, s, p);
+            return TS_LAUNCH((fp8_verify_lds_kernel<2, 4096>), dim3(blocks), dim3(kThreads), 0, s, p);
+          }
+        } else {
+          if (p.k == 2048) {
+            if (p.nb == 3)
+              return TS_LAUNCH((fp8_verify_lds_kernel<3, 2048>), dim3(blocks), dim3(kThreads), 0, s, p);
+            if (p.nb == 4)
+              return TS_LAUNCH((fp8_verify_lds_kernel<4, 2048>), dim3(blocks), dim3(kThreads), 0, s, p);
+          }
+          if (p.k == 3072) {
+            if (p.nb == 3)
+              return TS_LAUNCH((fp8_verify_lds_kernel<3, 3072>), dim3(blocks), dim3(kThreads), 0, s, p);
+            if (p.nb == 4)
+              return TS_LAUNCH((fp8_verify_lds_kernel<4, 3072>), dim3(blocks), dim3(kThreads), 0, s, p);
+          }
           if (p.nb == 3)
-            return TS_LAUNCH((fp8_verify_lds_kernel<3, 2048>), dim3(blocks), dim3(kThreads), 0, s, p);
-          return TS_LAUNCH((fp8_verify_lds_kernel<4, 2048>), dim3(blocks), dim3(kThreads), 0, s, p);
+            return TS_LAUNCH((fp8_verify_lds_kernel<3, 4096>), dim3(blocks), dim3(kThreads), 0, s, p);
+          if (p.nb == 4)
+            return TS_LAUNCH((fp8_verify_lds_kernel<4, 4096>), dim3(blocks), dim3(kThreads), 0, s, p);
         }
-        if (p.k == 3072) {
-          if (p.nb == 3)
-            return TS_LAUNCH((fp8_verify_lds_kernel<3, 3072>), dim3(blocks), dim3(kThreads), 0, s, p);
-          return TS_LAUNCH((fp8_verify_lds_kernel<4, 3072>), dim3(blocks), dim3(kThreads), 0, s, p);
-        }
-        if (p.nb == 3)
-          return TS_LAUNCH((fp8_verify_lds_kernel<3, 4096>), dim3(blocks), dim3(kThreads), 0, s, p);
-        return TS_LAUNCH((fp8_verify_lds_kernel<4, 4096>), dim3(blocks), dim3(kThreads), 0, s, p);
       }
     }
     if (p.n >= 2048) {

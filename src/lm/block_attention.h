@@ -14,6 +14,11 @@ class BlockAttention final : public Attention {
   Status allocate(backend::Device& device, backend::Stream& stream, const AttentionSpec& spec, const blocks::KvLayout& kv,
                   const Limits& limits) override;
   Status run(backend::Stream& stream, const AttentionArgs& args) override;
+  const float* pair_scales(int kv_layer) const override {
+    return pair_.valid()
+               ? pair_.as<float>() + static_cast<size_t>(kv_layer) * static_cast<size_t>(block_.shape().head_dim)
+               : nullptr;
+  }
 
   size_t prefill_workspace_bytes() const { return workspace_.size(); }
 

@@ -10,7 +10,7 @@ namespace ts::sched {
 struct AdaptSpec {
   static constexpr int kMaxK = 6;
   static constexpr int kExploreEvery = 20;
-  static constexpr double kAlphaP = 0.15;
+  static constexpr double kAlphaP = 0.08;
   static constexpr double kAlphaL = 0.20;
   static constexpr double kPlainFallbackP1 = 0.25;
   static constexpr double kInitQ[kMaxK] = {0.70, 0.55, 0.45, 0.40, 0.35, 0.30};
@@ -21,6 +21,8 @@ struct AdaptSpec {
   int explore_cursor = 0;
   int probe_interval = kExploreEvery;
   int next_probe_step = kExploreEvery;
+  int q_acc0 = 0;
+  bool last_was_k0_probe = false;
   // Conditional acceptance probabilities q[j] = P(pos j accepted | pos 0..j-1 accepted).
   double q[kMaxK] = {0.70, 0.55, 0.45, 0.40, 0.35, 0.30};
   int q_obs[kMaxK] = {};
@@ -36,6 +38,8 @@ struct AdaptSpec {
     req_steps = 0;
     probe_interval = kExploreEvery;
     next_probe_step = kExploreEvery;
+    q_acc0 = 0;
+    last_was_k0_probe = false;
     for (int j = 0; j < kMaxK; ++j) {
       q[j] = kInitQ[j];
       q_obs[j] = 0;
@@ -75,7 +79,15 @@ struct AdaptSpec {
     return best;
   }
 
+  double collapse_p1() const {
+    if (lat_obs[0] > 0 && lat_obs[1] > 0 && lat_ms[0] > 0.0) {
+      return std::min(kPlainFallbackP1, std::max(0.15, (lat_ms[1] / lat_ms[0] - 1.0) * 0.8));
+    }
+    return kPlainFallbackP1;
+  }
+
   int choose_k(int k_cap) {
+    last_was_k0_probe = false;
     const int hi = std::min(max_k, k_cap);
     if (hi < 1) return 0;
     ++req_steps;
@@ -83,25 +95,29 @@ struct AdaptSpec {
     if (lat_obs[0] < 2) return 0;
     if (lat_obs[1] < 2) return 1;
     // With strong acceptance, a longer draft can amortize even a losing K=1.
-    // Take a second sample so graph capture cannot price it out permanently.
+    // Always take 2 warmup samples for K=2..hi so first-call graph capture
+    // cannot permanently poison lat_ms[k] (observe_latency replaces sample 1).
     const bool strong = q_obs[0] >= 2 && q[0] >= 0.80;
     const double l0 = est_latency(0);
     const double l1 = est_latency(1);
-    const bool k1_losing = l0 > 0.0 && l1 > 0.0 && (expected_tokens(1) / l1) < (1.0 / l0) * 0.92;
+    const bool k1_losing = (q_obs[0] >= 2 && (q[0] < kPlainFallbackP1 || q_acc0 == 0)) ||
+                           (l0 > 0.0 && l1 > 0.0 && (expected_tokens(1) / l1) < (1.0 / l0) * 0.85);
     if (!k1_losing || strong) {
       for (int k = 2; k <= hi; ++k) {
-        if (lat_obs[k] < (strong ? 2 : 1)) return k;
+        if (lat_obs[k] < 2) return k;
       }
     }
+    const double p1_floor = collapse_p1();
     // Periodic exploration with exponential backoff when K=0 wins.
     if (req_steps >= next_probe_step) {
       const int best = best_k(hi);
-      if (best == 0 || (q_obs[0] >= 6 && q[0] < kPlainFallbackP1)) {
+      if (best == 0 || (q_obs[0] >= 6 && q[0] < p1_floor)) {
+        last_was_k0_probe = true;
         next_probe_step = req_steps + probe_interval;
         probe_interval = std::min(probe_interval * 2, 160);
         // K=1 probes cannot update later positions after a request reset. Use an existing
         // probe to test a longer draft only if accepting its unseen suffix could beat plain.
-        if (best == 0 && hi > 1 && q_obs[0] && q[0] >= kPlainFallbackP1) {
+        if (best == 0 && hi > 1 && q_acc0 > 0 && q[0] >= kPlainFallbackP1) {
           AdaptSpec optimistic = *this;
           for (int j = 1; j < hi; ++j)
             if (!q_obs[j]) optimistic.q[j] = 1.0;
@@ -125,8 +141,8 @@ struct AdaptSpec {
       if (best == hi) return hi - 1;
       return (explore_cursor++ & 1) ? (best + 1) : (best - 1);
     }
-    // Collapse guard: if p_1 drops below 0.25, fall back to plain decode (K=0).
-    if (q_obs[0] >= 6 && q[0] < kPlainFallbackP1) return 0;
+    // Collapse guard: if p_1 drops below the latency-aware floor, fall back to plain decode (K=0).
+    if (q_obs[0] >= 6 && q[0] < p1_floor) return 0;
     return best_k(hi);
   }
 
@@ -149,17 +165,26 @@ struct AdaptSpec {
     }
   }
 
-  void observe_spec(int k, int committed, double dt_ms) {
+  void observe_spec(int k, int committed, double dt_ms, bool skip_latency = false) {
+    const bool k0_recovery = last_was_k0_probe && committed > 1;
+    last_was_k0_probe = false;
     if (committed > k + 1) return;  // prompt-lookup expanded round: do not pollute MTP stats
-    observe_latency(k, dt_ms);
+    if (!skip_latency) observe_latency(k, dt_ms);
+    if (k0_recovery) {
+      probe_interval = kExploreEvery;
+      next_probe_step = req_steps + kExploreEvery;
+    }
     const int accepted = std::max(0, committed - 1);
+    if (accepted > 0) ++q_acc0;
     const int lim = std::min(k, kMaxK);
     for (int j = 0; j < lim; ++j) {
-      const double alpha = std::max(kAlphaP, 1.0 / static_cast<double>(q_obs[j] + 2));
       if (j < accepted) {
+        const double alpha =
+            std::max(k0_recovery ? 0.30 : kAlphaP, 1.0 / static_cast<double>(q_obs[j] + 2));
         q[j] = (1.0 - alpha) * q[j] + alpha * 1.0;
         ++q_obs[j];
       } else {
+        const double alpha = std::max(kAlphaP, 1.0 / static_cast<double>(q_obs[j] + 4));
         q[j] = (1.0 - alpha) * q[j] + alpha * 0.0;
         ++q_obs[j];
         break;

@@ -43,6 +43,7 @@ class LmRunner : public sched::ModelRunner {
   bool can_ban_thinking() const override { return core_->model().sampler->can_ban(); }
   Status set_thinking_ban(int seq, bool ban) override;
   int max_draft() const override { return core_->max_draft(); }
+  uint64_t graph_captures() const override { return core_->graph_captures(); }
   Status speculate(const std::vector<int>& seqs, int k, const std::vector<engine::TokenId>& stop_ids,
                    std::vector<std::vector<sched::SampledToken>>* out) override;
   Status set_images(int seq, const std::vector<engine::TokenId>& prompt,

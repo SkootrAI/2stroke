@@ -160,12 +160,32 @@ Status nemochonk_mxfp4_moe_w2_reduce_colmajor(backend::Stream& stream, const uin
 Status nemochonk_q8_0_linear_f32(backend::Stream& stream, const uint16_t* x, int ldx, const uint8_t* w_q8_0, float* out,
                                  int ldo, int tokens, int out_rows, int in_dim);
 
+// Split 16B-aligned Q8_0 linear projection to FP32 logits (for repacked output.weight / lm_head):
+//   w_codes: [out_rows, in_dim] int8_t (16-byte aligned per row),
+//   w_scales: [out_rows, in_dim / 32] uint16_t (FP16 bit pattern per 32-element block),
+//   x: [tokens, ldx] BF16,
+//   out: [tokens, ldo] FP32.
+Status nemochonk_q8_0_split_linear_f32(backend::Stream& stream, const uint16_t* x, int ldx, const int8_t* w_codes,
+                                       const uint16_t* w_scales, float* out, int ldo, int tokens, int out_rows,
+                                       int in_dim);
+
 // ---- MTP Fusion & LayerNorm (for DSA) ----
 
 // Writes [RMSNorm(e, norm_e, eps), RMSNorm(h, norm_h, eps)] into out_concat[tokens, 2 * dim] BF16.
 Status nemochonk_mtp_fuse_norm_concat(backend::Stream& stream, const uint16_t* e, int lde, const uint16_t* h, int ldh,
                                       const uint16_t* norm_e, const uint16_t* norm_h, uint16_t* out_concat, int tokens,
                                       int dim, float eps);
+
+// Fused dual RMSNorm on the same BF16 input x: reads x once, computes inv_rms once, writes out1 (w1) and out2 (w2).
+Status nemochonk_dual_rmsnorm_bf16(backend::Stream& stream, const uint16_t* x, const uint16_t* w1, uint16_t* out1,
+                                   const uint16_t* w2, uint16_t* out2, int tokens, int ld, int dim, float eps);
+
+// Fused in-place BF16 residual add + RMSNorm:
+//   inout_h[t, d] = bf16(inout_h[t, d] + u1[t, d] + (u2_opt ? u2_opt[t, d] : 0))
+//   out_norm[t, d] = bf16(inout_h[t, d] * inv_rms * norm_w[d])
+Status nemochonk_add_rmsnorm_bf16(backend::Stream& stream, uint16_t* inout_h, const uint16_t* u1,
+                                  const uint16_t* u2_opt, const uint16_t* norm_w, uint16_t* out_norm, int tokens,
+                                  int ld, int dim, float eps);
 
 // Full mean-centered LayerNorm in FP32: (x - mean) / sqrt(var + eps) * weight + bias.
 // weight and bias may be null (defaults to 1.0 and 0.0).

@@ -851,9 +851,11 @@ struct Scheduler::Impl {
     std::vector<int> seqs;
     for (Req* q : rows) seqs.push_back(q->seq);
     std::vector<std::vector<SampledToken>> out;
+    const uint64_t caps0 = single_adapt ? runner->graph_captures() : 0;
     const auto t0 = single_adapt ? Clock::now() : Clock::time_point{};
     Status s = runner->speculate(seqs, k, stops, &out);
     const double dt_ms = single_adapt ? ms_between(t0, Clock::now()) : 0.0;
+    const bool captured_graph = single_adapt && (runner->graph_captures() != caps0);
     if (s.is_ok() && out.size() != rows.size())
       s = internal_error("runner returned %zu rows for %zu", out.size(), rows.size());
     const int max_commit = allow_lookup ? (runner->max_draft() + 1) : (k + 1);
@@ -873,7 +875,7 @@ struct Scheduler::Impl {
       const int idx = std::max(0, std::min(k, AdaptSpec::kMaxK));
       rows[0]->adapt_k_counts[idx] += 1;
       if (committed > k + 1) rows[0]->adapt_lookup_bursts += 1;
-      if (out[0][0].error.is_ok()) adapt.observe_spec(k, committed, dt_ms);
+      if (out[0][0].error.is_ok()) adapt.observe_spec(k, committed, dt_ms, captured_graph);
     }
     {
       std::lock_guard<std::mutex> lock(stats_mu);
@@ -943,10 +945,12 @@ struct Scheduler::Impl {
     }
     std::vector<SampledToken> out;
     const bool time_plain = opt.spec_auto && rows.size() == 1;
+    const uint64_t caps0 = time_plain ? runner->graph_captures() : 0;
     const auto t0 = time_plain ? Clock::now() : Clock::time_point{};
     Status s = set ? runner->set_masks(seqs, masks) : Status::ok();
     if (s.is_ok()) s = runner->decode(seqs, tlp, &out);
-    if (s.is_ok() && time_plain) adapt.observe_latency(0, ms_between(t0, Clock::now()));
+    if (s.is_ok() && time_plain && runner->graph_captures() == caps0)
+      adapt.observe_latency(0, ms_between(t0, Clock::now()));
     if (!s.is_ok() || out.size() != rows.size()) {
       if (s.is_ok()) s = internal_error("runner returned %zu tokens for %zu rows", out.size(), rows.size());
       for (Req* q : rows) fail(*q, s.with_context("decode"));

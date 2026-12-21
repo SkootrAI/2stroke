@@ -14,6 +14,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <sys/mman.h>
 #include <unordered_map>
 #include <vector>
 
@@ -42,6 +43,7 @@ struct AllocEntry {
   id<MTLBuffer> buf;
   size_t size;
   MemoryKind kind;
+  bool mlocked = false;
 };
 
 class MetalDevice;
@@ -209,8 +211,8 @@ class MetalStream final : public Stream {
   }
 
   inline void note_compute_dispatch() {
-    ++dispatches_since_sync_;
-    if (early_flush_enabled() && (dispatches_since_sync_ == 48u || dispatches_since_sync_ == 384u)) {
+    const uint32_t d = ++dispatches_since_sync_;
+    if (early_flush_enabled() && (d == 48u || (d > 48u && ((d - 48u) & 255u) == 0u))) {
       (void)flush_cmd();
     }
   }
@@ -281,13 +283,7 @@ class MetalStream final : public Stream {
     return Status::ok();
   }
 
-  Result<std::unique_ptr<Graph>> end_capture() override {
-    if (!capturing_) return invalid_argument("MetalStream: not capturing");
-    capturing_ = false;
-    std::vector<RecordedOp> ops = std::move(captured_);
-    captured_.clear();
-    return std::unique_ptr<Graph>(new MetalGraph(std::move(ops)));
-  }
+  Result<std::unique_ptr<Graph>> end_capture() override;
 
   bool capturing() const { return capturing_; }
   void record_op(RecordedOp op) { captured_.push_back(std::move(op)); }
@@ -516,16 +512,25 @@ class MetalDevice final : public Device {
       }
       void* ptr = buf.contents;
       if (!ptr) return internal_error("metal: shared buffer returned null contents");
+      static const bool mlock_enabled = []() {
+        const char* v = std::getenv("TS_MTL_MLOCK");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+      }();
+      bool locked = false;
+      if (mlock_enabled && kind == MemoryKind::kDevice && bytes >= (size_t{4} << 20)) {
+        locked = (::mlock(ptr, bytes) == 0);
+      }
       {
         std::lock_guard<std::mutex> lock(alloc_mu_);
         if (vram_limit_bytes_ > 0) {
           const size_t cur = tracked_bytes_.load(std::memory_order_relaxed);
           if (bytes > vram_limit_bytes_ || cur > vram_limit_bytes_ - bytes) {
+            if (locked) (void)::munlock(ptr, bytes);
             return resource_exhausted("metal: allocation of %zu bytes exceeds VRAM limit (%zu / %zu bytes used)",
                                       bytes, cur, vram_limit_bytes_);
           }
         }
-        allocs_[reinterpret_cast<uintptr_t>(ptr)] = AllocEntry{buf, bytes, kind};
+        allocs_[reinterpret_cast<uintptr_t>(ptr)] = AllocEntry{buf, bytes, kind, locked};
         tracked_bytes_.fetch_add(bytes, std::memory_order_relaxed);
       }
       return wrap_buffer(this, ptr, bytes, kind);
@@ -769,24 +774,42 @@ class MetalDevice final : public Device {
     }
   }
 
-  void* get_scratch(const char* tag, size_t bytes, bool capturing) {
-    (void)capturing;
+  void mark_graph_captured() { graphs_ever_captured_.store(true, std::memory_order_release); }
+
+  void* get_scratch(const char* tag, size_t bytes, bool capturing, MetalStream* ms = nullptr) {
     if (!tag || bytes == 0) return nullptr;
-    std::lock_guard<std::mutex> lock(scratch_mu_);
-    auto it = scratch_.find(tag);
-    if (it != scratch_.end() && it->second.size() >= bytes) return it->second.data();
-    auto buf = alloc(bytes, MemoryKind::kDevice);
-    if (!buf.is_ok()) return nullptr;
-    void* ptr = buf.value().data();
-    if (it != scratch_.end()) {
-      // Keep the replaced buffer alive for the lifetime of the device so any already-captured
-      // MetalGraph referencing the previous pointer never dangles.
-      retired_scratch_.push_back(std::move(it->second));
-      it->second = std::move(buf.value());
-    } else {
-      scratch_.emplace(tag, std::move(buf.value()));
+    Buffer old_buf;
+    void* ptr = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(scratch_mu_);
+      auto it = scratch_.find(tag);
+      if (it != scratch_.end() && it->second.size() >= bytes) return it->second.data();
+      auto buf = alloc(bytes, MemoryKind::kDevice);
+      if (!buf.is_ok()) return nullptr;
+      ptr = buf.value().data();
+      if (it != scratch_.end()) {
+        if (capturing || graphs_ever_captured_.load(std::memory_order_acquire)) {
+          // Keep the replaced buffer alive for the lifetime of the device so any already-captured
+          // MetalGraph referencing the previous pointer never dangles.
+          retired_scratch_.push_back(std::move(it->second));
+        } else {
+          old_buf = std::move(it->second);
+        }
+        it->second = std::move(buf.value());
+      } else {
+        scratch_.emplace(tag, std::move(buf.value()));
+      }
+    }
+    if (old_buf.data() && ms && !ms->idle()) {
+      (void)ms->synchronize();
     }
     return ptr;
+  }
+
+  void release_scratch(const char* tag, bool capturing) {
+    if (!tag || capturing) return;
+    std::lock_guard<std::mutex> lock(scratch_mu_);
+    scratch_.erase(tag);
   }
 
  protected:
@@ -795,6 +818,7 @@ class MetalDevice final : public Device {
     std::lock_guard<std::mutex> lock(alloc_mu_);
     auto it = allocs_.find(reinterpret_cast<uintptr_t>(data));
     if (it != allocs_.end()) {
+      if (it->second.mlocked) (void)::munlock(data, it->second.size);
       tracked_bytes_.fetch_sub(it->second.size, std::memory_order_relaxed);
       allocs_.erase(it);
       alloc_gen_.fetch_add(1, std::memory_order_release);
@@ -815,7 +839,17 @@ class MetalDevice final : public Device {
   std::mutex scratch_mu_;
   std::unordered_map<std::string, Buffer> scratch_;
   std::vector<Buffer> retired_scratch_;
+  std::atomic<bool> graphs_ever_captured_{false};
 };
+
+Result<std::unique_ptr<Graph>> MetalStream::end_capture() {
+  if (!capturing_) return invalid_argument("MetalStream: not capturing");
+  capturing_ = false;
+  std::vector<RecordedOp> ops = std::move(captured_);
+  captured_.clear();
+  if (dev_) dev_->mark_graph_captured();
+  return std::unique_ptr<Graph>(new MetalGraph(std::move(ops)));
+}
 
 Status MetalGraph::launch(Stream& stream) {
   @autoreleasepool {
@@ -1030,7 +1064,12 @@ Status dispatch(Stream& stream, const Dispatch& d) {
 
 void* scratch_buffer(Stream& stream, const char* tag, size_t bytes) {
   auto& ms = static_cast<MetalStream&>(stream);
-  return ms.device()->get_scratch(tag, bytes, ms.capturing());
+  return ms.device()->get_scratch(tag, bytes, ms.capturing(), &ms);
+}
+
+void release_scratch(Stream& stream, const char* tag) {
+  auto& ms = static_cast<MetalStream&>(stream);
+  ms.device()->release_scratch(tag, ms.capturing());
 }
 
 }  // namespace metal

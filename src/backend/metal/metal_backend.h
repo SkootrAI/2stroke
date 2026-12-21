@@ -45,6 +45,10 @@ Status dispatch(Stream& stream, const Dispatch& d);
 // or if growth is requested during graph capture). Freed automatically when the MetalDevice is destroyed.
 void* scratch_buffer(Stream& stream, const char* tag, size_t bytes);
 
+// Releases a persistent per-device scratch buffer for `tag` (no-op if not present or during graph capture).
+// Caller must synchronize the stream first if the buffer may still be in flight on the GPU.
+void release_scratch(Stream& stream, const char* tag);
+
 }  // namespace metal
 }  // namespace backend
 }  // namespace ts

@@ -220,9 +220,12 @@ Status StepCore::init() {
     if (fixed_view_.stride > 0) {
       size_t free_b = 0, total_b = 0;
       if (dev_.memory_usage(&free_b, &total_b).is_ok()) {
+        const backend::DeviceInfo& di = dev_.info();
+        const size_t spec_reserve =
+            (di.arch.rfind("apple", 0) == 0 || di.integrated) ? (size_t{2} << 30) : (size_t{8} << 30);
         while (spec_max_batch_ > 1 &&
                static_cast<size_t>(spec_max_batch_) * static_cast<size_t>(spec_slots) * fixed_view_.stride +
-                       (size_t{8} << 30) >
+                       spec_reserve >
                    free_b) {
           spec_max_batch_ /= 2;
         }
@@ -697,6 +700,7 @@ Result<backend::Graph*> StepCore::graph(int rows, int kv_len) {
   auto it = graphs_.find(key);
   if (it != graphs_.end()) return it->second.get();
   TS_RETURN_IF_ERROR(sync());
+  ++graph_captures_;
   TS_RETURN_IF_ERROR(stream_->begin_capture());
   const Status s = enqueue_decode(rows, kv_len);
   auto g = stream_->end_capture();  // always: the stream must leave the capture
@@ -752,8 +756,13 @@ Status StepCore::run_decode(const std::vector<int>& seqs, const std::vector<bool
   if (mtp && dec_rows_ == 1 && model_.forward->sync_mtp_on_decode()) {
     // Draft zero would pair the previous hidden state with last_id at npast. Reuse the
     // live device row before step_end advances it, using the KV-only prefill path.
-    const ForwardArgs ma = forward_args(dec_, 1, 1, false, kvb, false);
-    TS_RETURN_IF_ERROR(model_.forward->mtp_sync_kv(*stream_, ma, seqs[0]));
+    if (opt_.graphs && model_.forward->supports_graphs() && !model_.forward->needs_host_verify_ids()) {
+      TS_ASSIGN_OR_RETURN(backend::Graph * mg, mtp_sync_graph(-(seqs[0] + 1), kvb));
+      TS_RETURN_IF_ERROR(mg->launch(*stream_));
+    } else {
+      const ForwardArgs ma = forward_args(dec_, 1, 1, false, kvb, false);
+      TS_RETURN_IF_ERROR(model_.forward->mtp_sync_kv(*stream_, ma, seqs[0]));
+    }
   }
   if (opt_.graphs && model_.forward->supports_graphs()) {
     TS_ASSIGN_OR_RETURN(backend::Graph * g, graph(dec_rows_, kvb));
@@ -874,6 +883,7 @@ Result<backend::Graph*> StepCore::spec_graph(int k, int kv_len, bool greedy) {
   auto it = spec_graphs_.find(key);
   if (it != spec_graphs_.end()) return it->second.get();
   TS_RETURN_IF_ERROR(sync());
+  ++graph_captures_;
   TS_RETURN_IF_ERROR(stream_->begin_capture());
   const Status s = enqueue_speculate(k, kv_len, greedy);
   auto g = stream_->end_capture();  // always: the stream must leave the capture
@@ -889,9 +899,11 @@ Result<backend::Graph*> StepCore::mtp_sync_graph(int mt, int kv_len) {
   auto it = mtp_sync_graphs_.find(key);
   if (it != mtp_sync_graphs_.end()) return it->second.get();
   TS_RETURN_IF_ERROR(sync());
+  ++graph_captures_;
   TS_RETURN_IF_ERROR(stream_->begin_capture());
-  ForwardArgs ma = forward_args(mtp_sync_, 1, mt, false, kv_len, false);
-  const Status s = model_.forward->mtp_sync_kv(*stream_, ma);
+  const Status s = mt < 0
+                       ? model_.forward->mtp_sync_kv(*stream_, forward_args(dec_, 1, 1, false, kv_len, false), -(mt + 1))
+                       : model_.forward->mtp_sync_kv(*stream_, forward_args(mtp_sync_, 1, mt, false, kv_len, false));
   auto g = stream_->end_capture();  // always: the stream must leave the capture
   if (!s.is_ok()) return s.with_context("capturing an mtp sync graph");
   if (!g.is_ok()) return g.status();
@@ -1006,6 +1018,7 @@ Result<backend::Graph*> StepCore::spec_draft_graph(int k, int kv_len, bool greed
   auto it = spec_draft_graphs_.find(key);
   if (it != spec_draft_graphs_.end()) return it->second.get();
   TS_RETURN_IF_ERROR(sync());
+  ++graph_captures_;
   TS_RETURN_IF_ERROR(stream_->begin_capture());
   const Status s = enqueue_spec_draft(k, kv_len, greedy);
   auto g = stream_->end_capture();
@@ -1021,6 +1034,7 @@ Result<backend::Graph*> StepCore::spec_verify_graph(int k, int kv_len, bool gree
   auto it = spec_verify_graphs_.find(key);
   if (it != spec_verify_graphs_.end()) return it->second.get();
   TS_RETURN_IF_ERROR(sync());
+  ++graph_captures_;
   TS_RETURN_IF_ERROR(stream_->begin_capture());
   const Status s = enqueue_spec_verify(k, kv_len, greedy);
   auto g = stream_->end_capture();
@@ -1399,6 +1413,7 @@ Result<backend::Graph*> StepCore::verify_graph(int B, int k, int kv_len, bool al
   auto it = verify_graphs_.find(key);
   if (it != verify_graphs_.end()) return it->second.get();
   TS_RETURN_IF_ERROR(sync());
+  ++graph_captures_;
   TS_RETURN_IF_ERROR(stream_->begin_capture());
   const Status s = enqueue_verify_batch(B, k, kv_len, all_greedy);
   auto g = stream_->end_capture();  // always: the stream must leave the capture
@@ -1517,6 +1532,7 @@ Result<backend::Graph*> StepCore::batch_draft_graph(int B, int k, int kv_len, bo
   auto it = batch_draft_graphs_.find(key);
   if (it != batch_draft_graphs_.end()) return it->second.get();
   TS_RETURN_IF_ERROR(sync());
+  ++graph_captures_;
   TS_RETURN_IF_ERROR(stream_->begin_capture());
   const Status s = enqueue_batch_draft(B, k, kv_len, all_greedy);
   auto g = stream_->end_capture();
@@ -1532,6 +1548,7 @@ Result<backend::Graph*> StepCore::batch_verify_graph(int B, int k, int kv_len, b
   auto it = batch_verify_graphs_.find(key);
   if (it != batch_verify_graphs_.end()) return it->second.get();
   TS_RETURN_IF_ERROR(sync());
+  ++graph_captures_;
   TS_RETURN_IF_ERROR(stream_->begin_capture());
   const Status s = enqueue_batch_verify(B, k, kv_len, all_greedy);
   auto g = stream_->end_capture();
