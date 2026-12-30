@@ -288,3 +288,62 @@ TEST(constraint_key_keeps_thinking_and_hard_off_apart) {
     CHECK_NE(constraint_key(a), constraint_key(b));
   }
 }
+
+TEST(tracker_budget_close_prefix_inline_and_fallback) {
+  ReplyFormat fmt = ts::engine::nemochonk_reply_format();
+  fmt.budget_close_prefix = {501, 502, 503};
+
+  // Budget large enough (> 3 + 0 + 8 = 11): forces prefix tokens then think_close, fitting exact budget.
+  ReasoningTracker t(false, 16, {}, fmt, ts::engine::ReplyStart::kThinking);
+  CHECK_EQ(t.budget_left(), 13);
+  for (int i = 0; i < 13; ++i) {
+    CHECK(t.next_step().kind == Step::Kind::kFree);
+    CHECK(t.advance(100 + i));
+  }
+  CHECK(t.budget_hit());
+  for (TokenId want : std::vector<TokenId>{501, 502, 503, fmt.think_close}) {
+    Step st = t.next_step();
+    CHECK(st.kind == Step::Kind::kForce);
+    CHECK_EQ(st.force, want);
+    CHECK(t.advance(want));
+  }
+  CHECK_EQ(t.body_tokens(), 16);
+  CHECK(t.state() == St::kOtherBody);
+  CHECK(t.next_step().kind == Step::Kind::kFree);
+
+  // Tiny budget (<= prefix + 8): falls back to bare forced_close without prefix.
+  ReasoningTracker small(false, 6, {}, fmt, ts::engine::ReplyStart::kThinking);
+  CHECK_EQ(small.budget_left(), 6);
+  for (int i = 0; i < 6; ++i) CHECK(small.advance(200 + i));
+  CHECK(small.budget_hit());
+  CHECK(small.next_step().kind == Step::Kind::kForce);
+  CHECK_EQ(small.next_step().force, fmt.think_close);
+
+  // Hard off ignores budget_close_prefix and closes immediately with bare think_close.
+  ReasoningTracker off(true, 0, {}, fmt, ts::engine::ReplyStart::kThinking);
+  CHECK(off.next_step().kind == Step::Kind::kForce);
+  CHECK_EQ(off.next_step().force, fmt.think_close);
+}
+
+TEST(tracker_budget_close_prefix_segments) {
+  ReplyFormat fmt = ts::engine::inkling_reply_format();
+  fmt.budget_close_prefix = {601, 602};
+
+  ReasoningTracker t(false, 16, {}, fmt);
+  feed(t, {kMM, kThink});
+  CHECK_EQ(t.budget_left(), 14);
+  for (int i = 0; i < 14; ++i) {
+    CHECK(t.next_step().kind == Step::Kind::kFree);
+    CHECK(t.advance(10 + i));
+  }
+  CHECK(t.budget_hit());
+  for (TokenId want : std::vector<TokenId>{601, 602, kEnd, kMM}) {
+    Step st = t.next_step();
+    CHECK(st.kind == Step::Kind::kForce);
+    CHECK_EQ(st.force, want);
+    CHECK(t.advance(want));
+  }
+  CHECK_EQ(t.body_tokens(), 16);
+  CHECK(t.state() == St::kHeader);
+  CHECK(t.next_step().kind == Step::Kind::kGuard);
+}

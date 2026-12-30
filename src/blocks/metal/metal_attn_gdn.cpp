@@ -2599,83 +2599,181 @@ kernel void gdn_conv1d_silu_k(device const int32_t* row_seq [[buffer(0)]],
   state[2 * p.qkv_dim + c] = f32_to_bf16(s2);
 }
 
-// One three-token verification row, 16 Q, 16 K and 32 V heads. Retain
-// both convolution checkpoints and the BF16 boundary before normalization.
-kernel void gdn_conv_qk_t3_k(device const int32_t* row_seq [[buffer(0)]],
-                             device const int32_t* row_ntok [[buffer(1)]],
-                             device const int32_t* row_tok0 [[buffer(2)]],
-                             device uint8_t* fixed_base [[buffer(3)]],
-                             device uint8_t* save_steps [[buffer(4)]],
-                             device const uint16_t* conv_weight [[buffer(5)]],
-                             device uint16_t* qkv [[buffer(6)]],
-                             constant GdnParams& p [[buffer(7)]],
-                             uint gid [[thread_position_in_grid]],
-                             uint tid [[thread_index_in_threadgroup]]) {
-  const int c = int(gid);
+inline void unpack_bf16x4(uint2 v, thread float& a0, thread float& a1, thread float& a2, thread float& a3) {
+  a0 = as_type<float>(v.x << 16);
+  a1 = as_type<float>(v.x & 0xffff0000u);
+  a2 = as_type<float>(v.y << 16);
+  a3 = as_type<float>(v.y & 0xffff0000u);
+}
+
+inline float gdn_conv4_silu_f(uint2 w_packed, float s0, float s1, float s2, float x) {
+  const float w0 = as_type<float>(w_packed.x << 16);
+  const float w1 = as_type<float>(w_packed.x & 0xffff0000u);
+  const float w2 = as_type<float>(w_packed.y << 16);
+  const float w3 = as_type<float>(w_packed.y & 0xffff0000u);
+  return silu_f(fma(w0, s0, fma(w1, s1, fma(w2, s2, w3 * x))));
+}
+
+// Fused conv1d + SiLU + Q/K L2-norm for decode batches (1 token per row, no save_steps).
+// 1 SIMD group (32 threads) per 128-dim head, 4 consecutive channels per lane, zero TG memory/barriers.
+// Grid: (qkv_dim / 128, rows), TG: 32.
+kernel void gdn_conv_qk_decode_k(device const int32_t* row_seq [[buffer(0)]],
+                                 device const int32_t* row_ntok [[buffer(1)]],
+                                 device const int32_t* row_tok0 [[buffer(2)]],
+                                 device uint8_t* fixed_base [[buffer(3)]],
+                                 device uint8_t* save_steps [[buffer(4)]],
+                                 device const uint16_t* conv_weight [[buffer(5)]],
+                                 device uint16_t* qkv [[buffer(6)]],
+                                 constant GdnParams& p [[buffer(7)]],
+                                 uint tid [[thread_index_in_threadgroup]],
+                                 uint2 bid [[threadgroup_position_in_grid]]) {
+  (void)save_steps;
+  const int head = int(bid.x);
+  const int row = int(bid.y);
+  if (row >= p.rows) return;
+  const int c0 = head * 128 + int(tid) * 4;
+  if (c0 >= p.qkv_dim) return;
+
+  const int seq = row_seq[row];
+  const bool active = (seq >= 0 && seq < p.max_seqs && row_ntok[row] == 1 && row_tok0[row] == row);
+
+  device uint2* qkv_p = reinterpret_cast<device uint2*>(qkv + size_t(row) * p.qkv_ld + c0);
+  const uint2 raw_x = *qkv_p;
+  uint2 out_v = raw_x;
+
+  if (active) {
+    device uint16_t* state =
+        reinterpret_cast<device uint16_t*>(fixed_base + size_t(seq) * p.fixed_stride + p.conv_offset);
+    device uint2* st0_p = reinterpret_cast<device uint2*>(state + 0 * p.qkv_dim + c0);
+    device uint2* st1_p = reinterpret_cast<device uint2*>(state + 1 * p.qkv_dim + c0);
+    device uint2* st2_p = reinterpret_cast<device uint2*>(state + 2 * p.qkv_dim + c0);
+    const uint2 raw_s0 = *st0_p;
+    const uint2 raw_s1 = *st1_p;
+    const uint2 raw_s2 = *st2_p;
+
+    float s0_0, s0_1, s0_2, s0_3;
+    float s1_0, s1_1, s1_2, s1_3;
+    float s2_0, s2_1, s2_2, s2_3;
+    float x0, x1, x2, x3;
+    unpack_bf16x4(raw_s0, s0_0, s0_1, s0_2, s0_3);
+    unpack_bf16x4(raw_s1, s1_0, s1_1, s1_2, s1_3);
+    unpack_bf16x4(raw_s2, s2_0, s2_1, s2_2, s2_3);
+    unpack_bf16x4(raw_x, x0, x1, x2, x3);
+
+    device const uint2* w_base = reinterpret_cast<device const uint2*>(conv_weight) + size_t(c0);
+    const float y0 = gdn_conv4_silu_f(w_base[0], s0_0, s1_0, s2_0, x0);
+    const float y1 = gdn_conv4_silu_f(w_base[1], s0_1, s1_1, s2_1, x1);
+    const float y2 = gdn_conv4_silu_f(w_base[2], s0_2, s1_2, s2_2, x2);
+    const float y3 = gdn_conv4_silu_f(w_base[3], s0_3, s1_3, s2_3, x3);
+    out_v = uint2(pack_bf16x2(y0, y1), pack_bf16x2(y2, y3));
+
+    *st0_p = raw_s1;
+    *st1_p = raw_s2;
+    *st2_p = raw_x;
+  }
+
+  if (head < 2 * p.k_heads) {
+    float q0, q1, q2, q3;
+    unpack_bf16x4(out_v, q0, q1, q2, q3);
+    const float inv = rsqrt(simd_sum(fma(q0, q0, fma(q1, q1, fma(q2, q2, q3 * q3)))) + 1e-6f);
+    const float scale = (head < p.k_heads) ? (inv * 0.08838834764831845f) : inv;
+    *qkv_p = uint2(pack_bf16x2(q0 * scale, q1 * scale), pack_bf16x2(q2 * scale, q3 * scale));
+  } else if (active) {
+    *qkv_p = out_v;
+  }
+}
+
+// Fused conv1d + SiLU + Q/K L2-norm for single-row verification / short prefill (1 <= T <= 4,
+// with optional save_steps checkpoints). Preserves exact BF16 boundary before L2-norm.
+// Grid: (qkv_dim / 128, 1), TG: 32.
+kernel void gdn_conv_qk_verify_k(device const int32_t* row_seq [[buffer(0)]],
+                                 device const int32_t* row_ntok [[buffer(1)]],
+                                 device const int32_t* row_tok0 [[buffer(2)]],
+                                 device uint8_t* fixed_base [[buffer(3)]],
+                                 device uint8_t* save_steps [[buffer(4)]],
+                                 device const uint16_t* conv_weight [[buffer(5)]],
+                                 device uint16_t* qkv [[buffer(6)]],
+                                 constant GdnParams& p [[buffer(7)]],
+                                 uint tid [[thread_index_in_threadgroup]],
+                                 uint2 bid [[threadgroup_position_in_grid]]) {
+  const int head = int(bid.x);
+  const int c0 = head * 128 + int(tid) * 4;
+  if (c0 >= p.qkv_dim) return;
+
   const int seq = row_seq[0];
   const int ntok = (seq < 0 || seq >= p.max_seqs) ? 0 : row_ntok[0];
   const int tok0 = row_tok0[0];
-  if (tok0 < 0 || tok0 > 3 || ntok < 0 || ntok > 3 - tok0) return;
-  threadgroup uint16_t tile[3][128];
-  uint16_t v[3];
-  // The separate norm also visits padding. Preserve the unmodified input
-  // there and update state only for the live portion of the row.
-  if (ntok < 3)
-    for (int t = 0; t < 3; ++t) v[t] = qkv[t * p.qkv_ld + c];
+  if (tok0 < 0 || ntok < 0 || tok0 + ntok > p.total_tokens) return;
+
+  device uint16_t* state = nullptr;
+  uint2 raw_s0(0u, 0u), raw_s1(0u, 0u), raw_s2(0u, 0u);
+  float s0_0 = 0.0f, s0_1 = 0.0f, s0_2 = 0.0f, s0_3 = 0.0f;
+  float s1_0 = 0.0f, s1_1 = 0.0f, s1_2 = 0.0f, s1_3 = 0.0f;
+  float s2_0 = 0.0f, s2_1 = 0.0f, s2_2 = 0.0f, s2_3 = 0.0f;
+  uint2 wp0(0u, 0u), wp1(0u, 0u), wp2(0u, 0u), wp3(0u, 0u);
+
   if (ntok > 0) {
-    device uint16_t* state = reinterpret_cast<device uint16_t*>(fixed_base + size_t(seq) * p.fixed_stride + p.conv_offset);
-    device const uint16_t* w = conv_weight + size_t(c) * 4;
-    const float w0 = bf16_to_f32(w[0]);
-    const float w1 = bf16_to_f32(w[1]);
-    const float w2 = bf16_to_f32(w[2]);
-    const float w3 = bf16_to_f32(w[3]);
+    state = reinterpret_cast<device uint16_t*>(fixed_base + size_t(seq) * p.fixed_stride + p.conv_offset);
+    raw_s0 = *reinterpret_cast<device const uint2*>(state + 0 * p.qkv_dim + c0);
+    raw_s1 = *reinterpret_cast<device const uint2*>(state + 1 * p.qkv_dim + c0);
+    raw_s2 = *reinterpret_cast<device const uint2*>(state + 2 * p.qkv_dim + c0);
+    unpack_bf16x4(raw_s0, s0_0, s0_1, s0_2, s0_3);
+    unpack_bf16x4(raw_s1, s1_0, s1_1, s1_2, s1_3);
+    unpack_bf16x4(raw_s2, s2_0, s2_1, s2_2, s2_3);
+    device const uint2* w_base = reinterpret_cast<device const uint2*>(conv_weight) + size_t(c0);
+    wp0 = w_base[0];
+    wp1 = w_base[1];
+    wp2 = w_base[2];
+    wp3 = w_base[3];
+  }
 
-    float s0 = bf16_to_f32(state[0 * p.qkv_dim + c]);
-    float s1 = bf16_to_f32(state[1 * p.qkv_dim + c]);
-    float s2 = bf16_to_f32(state[2 * p.qkv_dim + c]);
+  for (int t = 0; t < p.total_tokens; ++t) {
+    device uint2* qkv_p = reinterpret_cast<device uint2*>(qkv + size_t(t) * p.qkv_ld + c0);
+    const uint2 raw_x = *qkv_p;
+    uint2 out_v = raw_x;
+    const int step = t - tok0;
+    const bool live = (ntok > 0 && step >= 0 && step < ntok);
 
-    #pragma unroll
-    for (int t = 0; t < 3; ++t) {
-      const int step = t - tok0;
-      if (step < 0 || step >= ntok) continue;
-      const float x = bf16_to_f32(qkv[t * p.qkv_ld + c]);
-      const float y = fma(w0, s0, fma(w1, s1, fma(w2, s2, w3 * x)));
-      v[t] = f32_to_bf16(silu_f(y));
-      s0 = s1;
-      s1 = s2;
-      s2 = x;
-      if (step < 2) {
+    if (live) {
+      float x0, x1, x2, x3;
+      unpack_bf16x4(raw_x, x0, x1, x2, x3);
+      const float y0 = gdn_conv4_silu_f(wp0, s0_0, s1_0, s2_0, x0);
+      const float y1 = gdn_conv4_silu_f(wp1, s0_1, s1_1, s2_1, x1);
+      const float y2 = gdn_conv4_silu_f(wp2, s0_2, s1_2, s2_2, x2);
+      const float y3 = gdn_conv4_silu_f(wp3, s0_3, s1_3, s2_3, x3);
+      out_v = uint2(pack_bf16x2(y0, y1), pack_bf16x2(y2, y3));
+
+      raw_s0 = raw_s1;
+      raw_s1 = raw_s2;
+      raw_s2 = raw_x;
+      s0_0 = s1_0; s0_1 = s1_1; s0_2 = s1_2; s0_3 = s1_3;
+      s1_0 = s2_0; s1_1 = s2_1; s1_2 = s2_2; s1_3 = s2_3;
+      s2_0 = x0;   s2_1 = x1;   s2_2 = x2;   s2_3 = x3;
+
+      if (p.has_save && step < p.save_max_steps) {
         device uint16_t* ckpt = reinterpret_cast<device uint16_t*>(
             save_steps + size_t(step) * p.save_step_stride + p.conv_offset);
-        ckpt[0 * p.qkv_dim + c] = f32_to_bf16(s0);
-        ckpt[1 * p.qkv_dim + c] = f32_to_bf16(s1);
-        ckpt[2 * p.qkv_dim + c] = f32_to_bf16(s2);
+        *reinterpret_cast<device uint2*>(ckpt + 0 * p.qkv_dim + c0) = raw_s0;
+        *reinterpret_cast<device uint2*>(ckpt + 1 * p.qkv_dim + c0) = raw_s1;
+        *reinterpret_cast<device uint2*>(ckpt + 2 * p.qkv_dim + c0) = raw_s2;
       }
     }
-    state[0 * p.qkv_dim + c] = f32_to_bf16(s0);
-    state[1 * p.qkv_dim + c] = f32_to_bf16(s1);
-    state[2 * p.qkv_dim + c] = f32_to_bf16(s2);
+
+    if (head < 2 * p.k_heads) {
+      float q0, q1, q2, q3;
+      unpack_bf16x4(out_v, q0, q1, q2, q3);
+      const float inv = rsqrt(simd_sum(fma(q0, q0, fma(q1, q1, fma(q2, q2, q3 * q3)))) + 1e-6f);
+      const float scale = (head < p.k_heads) ? (inv * 0.08838834764831845f) : inv;
+      *qkv_p = uint2(pack_bf16x2(q0 * scale, q1 * scale), pack_bf16x2(q2 * scale, q3 * scale));
+    } else if (live) {
+      *qkv_p = out_v;
+    }
   }
-  if (c >= 4096) {
-    #pragma unroll
-    for (int t = 0; t < 3; ++t)
-      if (t >= tok0 && t < tok0 + ntok) qkv[t * p.qkv_ld + c] = v[t];
-    return;
-  }
-  // One group per head. Three SIMD groups read the rounded convolution
-  // results, one token per group and four consecutive channels per lane.
-  for (int t = 0; t < 3; ++t) tile[t][tid] = v[t];
-  threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-  const int t = int(tid >> 5);
-  if (t < 3) {
-    const int j = int(tid & 31u) * 4;
-    const int first = (c & ~127) + j;
-    device uint16_t* dst = qkv + t * p.qkv_ld + first;
-    const float q0 = bf16_to_f32(tile[t][j]), q1 = bf16_to_f32(tile[t][j + 1]);
-    const float q2 = bf16_to_f32(tile[t][j + 2]), q3 = bf16_to_f32(tile[t][j + 3]);
-    const float inv = rsqrt(simd_sum(fma(q0, q0, fma(q1, q1, fma(q2, q2, q3 * q3)))) + 1e-6f);
-    const float q_inv = c < 2048 ? inv * 0.08838834764831845f : inv;
-    *reinterpret_cast<device uint2*>(dst) = uint2(pack_bf16x2(q0 * q_inv, q1 * q_inv), pack_bf16x2(q2 * q_inv, q3 * q_inv));
+
+  if (ntok > 0) {
+    *reinterpret_cast<device uint2*>(state + 0 * p.qkv_dim + c0) = raw_s0;
+    *reinterpret_cast<device uint2*>(state + 1 * p.qkv_dim + c0) = raw_s1;
+    *reinterpret_cast<device uint2*>(state + 2 * p.qkv_dim + c0) = raw_s2;
   }
 }
 
@@ -3905,10 +4003,17 @@ Status gdn_forward(backend::Stream& s, const GdnArgs& a) {
   p.gate_sigmoid = a.shape.gate_sigmoid ? 1 : 0;
 
   const void* dummy = a.out;
-  const bool fused = !a.step.decode && p.rows == 1 && p.total_tokens == 3 &&
-                     p.k_heads == 16 && p.v_heads == 32 && a.shape.conv_kernel == 4 && p.qkv_dim == 8192 &&
-                     (p.qkv_ld == 8192 || p.qkv_ld == 12288) && !(reinterpret_cast<uintptr_t>(a.qkv) & 7u) &&
-                     a.save_steps && p.save_max_steps == 2;
+  const bool conv_qk_aligned =
+      a.shape.conv_kernel == 4 && (p.qkv_dim & 127) == 0 && (p.qkv_ld & 3) == 0 &&
+      !(reinterpret_cast<uintptr_t>(a.qkv) & 7u) && !(reinterpret_cast<uintptr_t>(a.conv_weight) & 7u) &&
+      !(reinterpret_cast<uintptr_t>(a.fixed_data) & 7u) && ((p.fixed_stride & 7u) == 0) &&
+      ((p.conv_offset & 7u) == 0) &&
+      (!a.save_steps || (!(reinterpret_cast<uintptr_t>(a.save_steps) & 7u) && (p.save_step_stride & 7u) == 0));
+  const bool fused_decode = a.step.decode && p.rows >= 1 && p.rows <= 8 && p.total_tokens == p.rows &&
+                            !a.save_steps && conv_qk_aligned;
+  const bool fused_verify = !a.step.decode && p.rows == 1 && p.total_tokens >= 1 && p.total_tokens <= 4 &&
+                            (!a.save_steps || p.save_max_steps <= 4) && conv_qk_aligned;
+  const bool fused = fused_decode || fused_verify;
   const int conv_nchunks = (p.rows == 1 && !a.save_steps && a.step.tokens >= 64)
                                ? std::min(16, backend::div_up(a.step.tokens, 64))
                                : 0;
@@ -3970,9 +4075,11 @@ Status gdn_forward(backend::Stream& s, const GdnArgs& a) {
     mtl::Dispatch d;
     d.library_name = kLib;
     d.msl_source = kAttnGdnMsl;
-    d.kernel_name = fused ? "gdn_conv_qk_t3_k" : "gdn_conv1d_silu_k";
-    d.tg[0] = fused ? 128 : 256;
-    d.grid[0] = backend::div_up<uint32_t>(static_cast<uint32_t>(p.qkv_dim), d.tg[0]);
+    d.kernel_name = fused_decode ? "gdn_conv_qk_decode_k"
+                                 : (fused_verify ? "gdn_conv_qk_verify_k" : "gdn_conv1d_silu_k");
+    d.tg[0] = fused ? 32 : 256;
+    d.grid[0] = fused ? static_cast<uint32_t>(p.qkv_dim / 128)
+                      : backend::div_up<uint32_t>(static_cast<uint32_t>(p.qkv_dim), 256);
     d.grid[1] = static_cast<uint32_t>(p.rows);
     d.bufs = bufs;
     d.num_bufs = 7;

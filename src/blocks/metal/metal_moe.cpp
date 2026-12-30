@@ -3,6 +3,7 @@
 
 #include "backend/metal/metal_backend.h"
 #include "blocks/moe_ops.h"
+#include "blocks/octane_ops.h"
 
 namespace ts {
 namespace blocks {
@@ -2363,6 +2364,9 @@ Status moe_gate_up_silu(backend::Stream& s, const uint16_t* x, int ldx, const Mo
                               const int32_t* topk_ids, uint16_t* act, int tokens, int top_k,
                               const MoeScratch* scratch) {
   if (tokens <= 0 || top_k <= 0) return Status::ok();
+  if (w.format == MoeExpertFormat::kOctane) {
+    return octane_moe_gate_up_silu(s, x, ldx, w, topk_ids, act, tokens, top_k);
+  }
   if (scratch) scratch->smallb_packed = false;
   const int moe_ffn = w.n / 2;
   const bool is_nvfp4 = (w.format == MoeExpertFormat::kNVFP4);
@@ -2482,6 +2486,10 @@ Status moe_down_combine(backend::Stream& s, const uint16_t* act, const MoeExpert
                               int ld_shared, const uint16_t* shared_gate_logit, int ld_sgate, uint16_t* out,
                               int ld_out, int tokens, int top_k, const MoeScratch* scratch) {
   if (tokens <= 0 || top_k <= 0) return Status::ok();
+  if (w.format == MoeExpertFormat::kOctane) {
+    return octane_moe_down_combine(s, act, w, topk_ids, topk_weights, shared_out, ld_shared,
+                                   shared_gate_logit, ld_sgate, out, ld_out, tokens, top_k);
+  }
   const int32_t shared_mode = shared_out ? (shared_gate_logit ? 1 : 2) : 0;
   const bool is_nvfp4 = (w.format == MoeExpertFormat::kNVFP4);
   const bool is_nf4 = (w.format == MoeExpertFormat::kNF4_G64);

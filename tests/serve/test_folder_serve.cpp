@@ -308,7 +308,7 @@ TEST(folder_plan_takes_the_model_values) {
   CHECK(p.server.reasoning.none_is_off);
   CHECK_EQ(p.server.reasoning.default_budget, 0);  // no budget by default
   for (const char* part : {"model qwen3-0.6b (family qwen3, weights tested)", "28 layers", "BF16",
-                           "context 40960 of the model's 40960", "fp16", "114688 bytes a token", "template UNKNOWN, --allow-unknown-template",
+                           "context 40960 of the model's 40960", "turboquant", "template UNKNOWN, --allow-unknown-template",
                            "stop ids 151645, 151643", "thinking: temperature 0.6, top-p 0.95, top-k 20",
                            "no thinking: temperature 0.7, top-p 0.8, top-k 20"})
     CHECK(any_line(p.report, part));
@@ -349,7 +349,7 @@ TEST(folder_start_needs_a_device_with_the_kv_format) {
   CHECK(any_line((*p)->report, "KV fp16+int8"));
   CHECK(any_line((*p)->report, "compressed KV can reduce accuracy"));
   {
-    auto plain = plan_folder(flags(folder().path, {"--warm-graphs=0", "--kv-gb=0.5"}), fam);
+    auto plain = plan_folder(flags(folder().path, {"--kv-dtype=fp16", "--warm-graphs=0", "--kv-gb=0.5"}), fam);
     REQUIRE_OK(plain.status());
     CHECK(!any_line((*plain)->report, "reduce accuracy"));
   }

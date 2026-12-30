@@ -27,6 +27,8 @@ enum class MatrixFormat : int {
   kBF16 = 0,
   kNVFP4 = 1,
   kFP8 = 2,
+  kOctane = 3,
+  kQ8_0 = 4,
 };
 
 const char* matrix_format_name(MatrixFormat f);

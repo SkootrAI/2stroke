@@ -20,7 +20,7 @@ TEST(thread_pool_exception_in_future) {
   auto f = pool.submit([]() -> int { throw std::runtime_error("bad"); });
   bool threw = false;
   try {
-    f.get();
+    (void)f.get();
   } catch (const std::runtime_error&) {
     threw = true;
   }

@@ -71,6 +71,7 @@ class StepCore {
   const CoreOptions& options() const { return opt_; }  // resolved
   const LmModel& model() const { return model_; }
   const ModelShape& shape() const { return shape_; }
+  backend::Device& device() { return dev_; }
   const backend::Buffer& logits_buffer() const { return logits_; }
   const KvPool& kv() const { return kv_; }
   // A pure KV model can drop the end of a sequence; fixed state cannot go back (used by the prefix cache).
@@ -187,6 +188,9 @@ class StepCore {
   Status upload_metadata(Batch& a, const int32_t* end);
   Status init_batch(Batch* b, int rows, int tokens);
   Status sync();
+  bool ensure_commit_stream();
+  Status finish_async_commit();
+  Status wait_pending_commit();
   Status check(int seq) const;
   Status admit(int seq, int cap);
   Status restart_history(int seq, bool mark);
@@ -254,6 +258,10 @@ class StepCore {
   uint64_t token_reads_ = 0, metadata_bytes_ = 0, recycles_ = 0, graph_captures_ = 0;
   // Destroyed before the buffers above: the stream's work and the graphs use them.
   std::unique_ptr<backend::Stream> stream_;
+  std::unique_ptr<backend::Stream> commit_stream_;
+  std::unique_ptr<backend::Event> ev_commit_done_;
+  bool commit_pending_ = false;
+  bool commit_async_disabled_ = false;
   std::map<std::pair<int, int>, std::unique_ptr<backend::Graph>> graphs_;
   std::map<std::tuple<int, int, int>, std::unique_ptr<backend::Graph>> spec_graphs_;
   std::map<std::pair<int, int>, std::unique_ptr<backend::Graph>> mtp_sync_graphs_;

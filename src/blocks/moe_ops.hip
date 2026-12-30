@@ -1,6 +1,7 @@
 // Generic Sparse MoE GPU kernels (HIP + CUDA): softmax & sigmoid+bias routers, gate_up_silu, down_combine
 // across BF16, NVFP4, NF4_g64, and FP8 expert formats.
 #include "blocks/moe_ops.h"
+#include "blocks/octane_ops.h"
 
 #include <cmath>
 #include <cstring>
@@ -4170,6 +4171,9 @@ Status moe_gate_up_silu(backend::Stream& stream, const uint16_t* x, int ldx, con
                               const int32_t* topk_ids, uint16_t* act, int tokens, int top_k,
                               const MoeScratch* scratch) {
   if (tokens <= 0 || top_k <= 0) return Status::ok();
+  if (w_gate_up.format == MoeExpertFormat::kOctane) {
+    return octane_moe_gate_up_silu(stream, x, ldx, w_gate_up, topk_ids, act, tokens, top_k);
+  }
   const int moe_ffn = w_gate_up.n / 2;
   if (w_gate_up.format == MoeExpertFormat::kNVFP4) {
     if (tokens > 16 && scratch && scratch->expert_offsets && scratch->expert_tks && w_gate_up.num_experts <= 512 &&
@@ -4411,6 +4415,10 @@ Status moe_down_combine(backend::Stream& stream, const uint16_t* act, const MoeE
   if (deferred_finalize) *deferred_finalize = false;
 #endif
   if (tokens <= 0 || top_k <= 0) return Status::ok();
+  if (w_down.format == MoeExpertFormat::kOctane) {
+    return octane_moe_down_combine(stream, act, w_down, topk_ids, topk_weights, shared_out, ld_shared,
+                                   shared_gate_logit, ld_sgate, out, ld_out, tokens, top_k);
+  }
   if (w_down.format == MoeExpertFormat::kNVFP4) {
     if (tokens > 16 && scratch && scratch->expert_offsets && scratch->expert_tks && scratch->down_accum &&
         w_down.num_experts <= 512 && (w_down.k % 32) == 0) {

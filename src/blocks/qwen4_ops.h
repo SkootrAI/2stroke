@@ -28,6 +28,17 @@ Status qwen4_grouped_rmsnorm(backend::Stream& stream, const uint16_t* x, const u
 // In-place scaled SiLU: x[i] = silu(x[i] * scale) for i in [0, count), BF16.
 Status qwen4_silu_scale_inplace(backend::Stream& stream, uint16_t* x, int count, float scale);
 
+#if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)
+// Strided in-place scaled SiLU: x[t * ld + c] = silu(x[t * ld + c] * scale) for t in [0, tokens), c in [0, cols).
+Status qwen4_silu_scale_strided(backend::Stream& stream, uint16_t* x, int tokens, int cols, int ld, float scale);
+#endif
+
+#if defined(TWOSTROKE_HAVE_HIP)
+// Fused strided scaled SiLU + FP8 E4M3FN row quantization on gfx12 (width == 256, 64 threads/block x 4 elems/thread).
+Status qwen4_silu_scale_fp8_quant_gfx12(backend::Stream& stream, const uint16_t* hc_down, int ld_down, int tokens,
+                                        int width, float scale, uint8_t* out_fp8, float* out_sc);
+#endif
+
 // Mix C normalized streams using sigmoid(up_logits):
 // out[t][d] = (1/C) * sum_{c=0..C-1} sigmoid(up_logits[t][c*D+d]) * h_norm[t][c*D+d].
 Status qwen4_hc_mix_streams(backend::Stream& stream, const uint16_t* h_norm, const uint16_t* up_logits, uint16_t* out,
@@ -64,10 +75,15 @@ Status qwen4_hc_inject_rmsnorm(backend::Stream& stream, uint16_t* hyper, const u
 #if defined(TWOSTROKE_HAVE_HIP)
 // Optional immutable packed down matrix. On success prefetched identifies its device data
 // if queued, or is null. The same weight allocation must outlive stream and graph use.
+// Optional hc_norm_fp8[tokens, hc_count*width] + hc_norm_sc[tokens] fuse E4M3FN row quantization
+// on gfx12; when launched, *fp8_quantized (if non-null) is set to true.
+// On gfx12 with hc_norm_fp8 && hc_norm_sc and tokens >= 16, hc_norm_out may be nullptr to skip BF16 writes.
 Status qwen4_hc_inject_rmsnorm(backend::Stream& stream, uint16_t* hyper, const uint16_t* sub_out, int ld_sub,
                                const uint16_t* inject_logits, int ld_inj, const uint16_t* next_gain,
                                uint16_t* hc_norm_out, int tokens, int hc_count, int width, float eps,
-                               float gain_bias, const MatrixDesc* next_down, const void*& prefetched);
+                               float gain_bias, const MatrixDesc* next_down, const void*& prefetched,
+                               uint8_t* hc_norm_fp8 = nullptr, float* hc_norm_sc = nullptr,
+                               bool* fp8_quantized = nullptr);
 #endif
 
 #if defined(TWOSTROKE_HAVE_CUDA)
@@ -86,6 +102,27 @@ Status qwen4_ple_gate(backend::Stream& stream, const uint16_t* key_normed, const
 // Broadcast-add single-stream x[T][ldx] BF16 into all C streams of hyper[T][C*width] BF16 in-place.
 Status qwen4_hc_add_broadcast(backend::Stream& stream, uint16_t* hyper, const uint16_t* x, int ldx, int tokens,
                               int hc_count, int width);
+
+#if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)
+// Fused HC broadcast-add + grouped RMSNorm (2 launches -> 1 launch, eliminates hyper re-read):
+//   hyper[t, c, d] = round_bf16(hyper[t, c, d] + x[t, d])
+//   hc_norm_out[t, c, d] = rmsnorm(hyper[t, c, :], gain[c, :], eps, gain_bias)
+Status qwen4_hc_add_broadcast_rmsnorm(backend::Stream& stream, uint16_t* hyper, const uint16_t* x, int ldx,
+                                      const uint16_t* gain, uint16_t* hc_norm_out, int tokens, int hc_count, int width,
+                                      float eps, float gain_bias = 1.0f);
+#if defined(TWOSTROKE_HAVE_HIP)
+Status qwen4_hc_add_broadcast_rmsnorm(backend::Stream& stream, uint16_t* hyper, const uint16_t* x, int ldx,
+                                      const uint16_t* gain, uint16_t* hc_norm_out, int tokens, int hc_count, int width,
+                                      float eps, float gain_bias, const MatrixDesc* next_down, const void*& prefetched);
+#endif
+
+// Fused gather BF16 rows + grouped RMSNorm (2 launches -> 1 launch, eliminates intermediate HBM roundtrip):
+// For each (t, g): src_row = row_indices[t]; x = (0 <= src_row < max_src_rows) ? src[src_row][g*D..(g+1)*D) : 0;
+// out[t][g*D+d] = rmsnorm(x, gain[g*D+d], eps, gain_bias).
+Status qwen4_gather_grouped_rmsnorm(backend::Stream& stream, const uint16_t* src, const int32_t* row_indices,
+                                    int max_src_rows, const uint16_t* gain, uint16_t* out, int tokens, int groups,
+                                    int group_size, float eps, float gain_bias = 1.0f);
+#endif
 
 // Gather BF16 rows by device index: dst[r][0..row_width) = src[row_indices[r]][0..row_width).
 Status qwen4_gather_bf16_rows(backend::Stream& stream, const uint16_t* src, const int32_t* row_indices, uint16_t* dst,
@@ -111,12 +148,14 @@ Status qwen4_router_sgate_bf16(backend::Stream& stream, const uint16_t* w, const
                                int ldy, int tokens, int n, int k);
 
 // GPU-resident n-gram table gather (--ngram-offload=gpu):
-// table_dtype: 0=BF16, 1=INT8 (per-row F32 scale), 2=FP8_E4M3 (per-row F32 scale).
+// table_dtype: 0=BF16, 1=INT8 (per-row F32 scale), 2=FP8_E4M3 (per-row F32 scale),
+//              3=U8 per-row packed symmetric INT4, 4=U8 packed symmetric INT6 (block-wise F32 scale),
+//              5=U8 block-wise NF4 (block-wise F32 scale).
 // row_ids: [tokens * ngram_heads] int64 global row indices into contiguous table [total_rows, head_dim].
 // out: [tokens, ngram_heads * head_dim] BF16.
 Status qwen4_ngram_gather(backend::Stream& stream, const void* table_data, const float* table_scales, int table_dtype,
                           int64_t total_rows, const int64_t* row_ids, uint16_t* out, int tokens, int ngram_heads,
-                          int head_dim);
+                          int head_dim, int scale_blocks = 1);
 
 // GPU-resident n-gram hash + per-seq context update (--ngram-offload=gpu):
 // Computes [step.tokens * ngram_heads] global row IDs into out_row_ids directly from StepView device arrays,

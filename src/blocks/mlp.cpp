@@ -4,6 +4,8 @@
 #include "blocks/fp8.h"
 #include "blocks/gemm_bf16.h"
 #include "blocks/nvfp4.h"
+#include "blocks/octane_ops.h"
+#include "blocks/q8_0.h"
 
 namespace ts {
 namespace blocks {
@@ -32,6 +34,12 @@ Status swiglu(backend::Stream& s, const SwigluArgs& a) {
     const bool few = a.path == LinearPath::kGemv ||
                      (a.path == LinearPath::kAuto && a.tokens <= nvfp4_auto_gemv_max(device_arch(s)));
     return few ? nvfp4_gemv(s, v) : nvfp4_gemm(s, v);
+  }
+  if (a.gate.format == MatrixFormat::kOctane) {
+    return octane_swiglu(s, a);
+  }
+  if (a.gate.format == MatrixFormat::kQ8_0) {
+    return q8_0_swiglu(s, a);
   }
   if (a.gate.format == MatrixFormat::kFP8) {
     Fp8Args f;

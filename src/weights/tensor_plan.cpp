@@ -16,6 +16,7 @@ const char* number_format_name(NumberFormat f) {
     case NumberFormat::kNVFP4: return "NVFP4";
     case NumberFormat::kFP8: return "FP8";
     case NumberFormat::kQ8_0: return "Q8_0";
+    case NumberFormat::kOctane: return "Octane";
   }
   return "?";
 }

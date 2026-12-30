@@ -34,6 +34,8 @@ class LmRunner : public sched::ModelRunner {
   Status remove_sequence(int seq) override;
   Status set_sampling(int seq, const engine::SamplingParams& params, uint64_t seed) override;
   Status prefill(int seq, const engine::TokenId* ids, int n, bool last, int top_logprobs, sched::SampledToken* out) override;
+  Status score_prompt_logprobs(int seq, const engine::TokenId* ids, int n, int top_logprobs,
+                               std::vector<engine::PromptTokenLogprob>* out) override;
   Status decode(const std::vector<int>& seqs, const std::vector<int>& top_logprobs, std::vector<sched::SampledToken>* out) override;
 
   bool can_truncate() const override { return core_->can_truncate(); }

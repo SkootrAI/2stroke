@@ -55,8 +55,16 @@ Result<blocks::MatrixDesc> matrix(const weights::TensorPlan& plan, const uint8_t
     TS_RETURN_IF_ERROR(blocks::nvfp4::check_s(d.segments[0].scale, weights::shown(s->name).c_str()));
     return d;
   }
+  if (m->format.kind == weights::NumberFormat::kOctane) {
+    const PlanItem* meta = plan.find(m->role, m->layer, TensorPart::kScales);
+    if (!meta) return internal_error("the octane metadata of %s is not in the plan", what);
+    d.format = blocks::MatrixFormat::kOctane;
+    d.data = at(base, i);
+    d.scales = at(base, meta);
+    return d;
+  }
   if (m->format.kind != weights::NumberFormat::kBF16)
-    return unimplemented("matrix '%s' is %s; there are kernels for: BF16, NVFP4", weights::shown(m->format.values->name).c_str(),
+    return unimplemented("matrix '%s' is %s; there are kernels for: BF16, NVFP4, Octane", weights::shown(m->format.values->name).c_str(),
                          m->format.describe().c_str());
   d.format = blocks::MatrixFormat::kBF16;
   d.data = at(base, i);

@@ -24,6 +24,7 @@ enum class NumberFormat : uint8_t {
   kNVFP4,  // U8 (two E2M1 codes a byte), F8_E4M3 scale per 16 inputs, F32 scale per matrix (Nvfp4Layout: by what names)
   kFP8,    // F8_E4M3 values with a scale per matrix or per output row
   kQ8_0,   // GGML Q8_0 packed blocks: U8 [out, in/32, 34] (FP16 scale + 32 x INT8 per block)
+  kOctane, // Octane Tile-16x16 2D-WHT L=12 trellis: .octane U8 + .octane_meta U8[E, 32]
 };
 const char* number_format_name(NumberFormat f);
 constexpr uint32_t format_bit(NumberFormat f) { return 1u << static_cast<uint32_t>(f); }

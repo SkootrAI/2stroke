@@ -32,10 +32,13 @@ Status check_matrix(const PlanMatrix* m, const char* name, int layer, bool bf16_
   if (!m) return internal_error("qwen3: no %s in layer %d", name, layer);
   const weights::MatrixFormat& f = m->format;
   const std::string tensor = weights::shown(f.values->name);
-  if (f.kind != NumberFormat::kBF16 && (bf16_only || f.kind != NumberFormat::kNVFP4))
-    return unimplemented("matrix '%s' is %s; supported: BF16%s", tensor.c_str(), f.describe().c_str(), bf16_only ? "" : ", NVFP4");
+  if (f.kind != NumberFormat::kBF16 && (bf16_only || (f.kind != NumberFormat::kNVFP4 && f.kind != NumberFormat::kOctane)))
+    return unimplemented("matrix '%s' is %s; supported: BF16%s", tensor.c_str(), f.describe().c_str(), bf16_only ? "" : ", NVFP4, Octane");
   if (f.kind == NumberFormat::kNVFP4 && (f.out % 16 != 0 || f.in % 64 != 0))
     return unimplemented("matrix '%s' is %s; supported for NVFP4: outputs a multiple of 16, inputs a multiple of 64",
+                         tensor.c_str(), f.describe().c_str());
+  if (f.kind == NumberFormat::kOctane && (f.out % 16 != 0 || f.in % 16 != 0))
+    return unimplemented("matrix '%s' is %s; supported for Octane: outputs and inputs a multiple of 16",
                          tensor.c_str(), f.describe().c_str());
   return Status::ok();
 }

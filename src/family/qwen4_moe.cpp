@@ -17,6 +17,7 @@
 
 #include "blocks/embed.h"
 #include "blocks/fp8.h"
+#include "blocks/fused_linear.h"
 #include "blocks/gdn.h"
 #include "blocks/kv_codecs_split.h"
 #include "blocks/linear.h"
@@ -24,6 +25,7 @@
 #include "blocks/norm.h"
 #include "blocks/nvfp4_format.h"
 #include "blocks/moe_ops.h"
+#include "blocks/octane_ops.h"
 #include "blocks/qwen4_ops.h"
 #include "blocks/qwen_vision.h"
 #include "core/log.h"
@@ -228,6 +230,7 @@ struct NgramShardView {
   StDType dtype = StDType::kBF16;
   StDType scale_dtype = StDType::kF32;
   bool scale_per_row = false;
+  int scale_blocks = 1;  // >1: block-wise NF4 (e.g. 4 blocks of 32 elems per 128-dim row)
   int64_t rows = 0;
   int64_t cols = 0;  // head_dim_per_ngram (128)
 };
@@ -301,6 +304,7 @@ class Qwen4NgramTable {
         sv.scales = sc->data;
         sv.scale_dtype = sc->dtype;
         sv.scale_per_row = (!sc->shape.empty() && sc->shape[0] == sv.rows);
+        sv.scale_blocks = (sv.scale_per_row && sc->shape.size() == 2 && sc->shape[1] > 1) ? static_cast<int>(sc->shape[1]) : 1;
       }
       return sv;
     };
@@ -321,6 +325,8 @@ class Qwen4NgramTable {
     }
     total_rows_ = 0;
     table_dtype_ = shards_.empty() ? StDType::kBF16 : shards_[0].dtype;
+    table_cols_ = shards_.empty() ? 0 : static_cast<int>(shards_[0].cols);
+    scale_blocks_ = shards_.empty() ? 1 : std::max(1, shards_[0].scale_blocks);
     for (const auto& sv : shards_) total_rows_ += sv.rows;
     return Status::ok();
   }
@@ -328,20 +334,30 @@ class Qwen4NgramTable {
   int64_t total_rows() const { return total_rows_; }
   int ngram_heads() const { return ngram_heads_; }
   int head_dim() const { return head_dim_; }
+  int scale_blocks() const { return scale_blocks_; }
   int table_dtype_code() const {
     if (table_dtype_ == StDType::kI8) return 1;
     if (table_dtype_ == StDType::kF8E4M3) return 2;
-    if (table_dtype_ == StDType::kU8) return 3;  // packed symmetric INT4 (2 nibbles/byte, bias +8)
+    if (table_dtype_ == StDType::kU8) {
+      if (table_cols_ == (head_dim_ * 3) / 4) return 4;  // packed symmetric INT6 (4 x 6-bit/3 bytes, bias +32)
+      if (scale_blocks_ > 1) return 5;                   // block-wise NF4 (2 nibbles/byte, kNf4Lut)
+      return 3;                                          // packed symmetric INT4 (2 nibbles/byte, bias +8)
+    }
     return 0;  // BF16
   }
   size_t row_bytes() const {
     if (table_dtype_ == StDType::kBF16) return static_cast<size_t>(head_dim_) * 2;
-    if (table_dtype_ == StDType::kU8) return static_cast<size_t>(head_dim_) / 2;
+    if (table_dtype_ == StDType::kU8)
+      return table_cols_ > 0 ? static_cast<size_t>(table_cols_) : static_cast<size_t>(head_dim_) / 2;
     return static_cast<size_t>(head_dim_);
   }
   size_t table_bytes() const {
     const size_t data_b = static_cast<size_t>(total_rows_) * row_bytes();
-    const size_t scale_b = (table_dtype_ == StDType::kBF16) ? 0 : static_cast<size_t>(total_rows_) * sizeof(float);
+    size_t scale_b = 0;
+    if (table_dtype_ != StDType::kBF16 && !shards_.empty()) {
+      const size_t sc_elem = (shards_[0].scale_dtype == StDType::kF32) ? 4u : 2u;
+      scale_b = static_cast<size_t>(total_rows_) * static_cast<size_t>(scale_blocks_) * sc_elem;
+    }
     return data_b + scale_b;
   }
 
@@ -361,7 +377,7 @@ class Qwen4NgramTable {
       madvise_range(sv.data, static_cast<size_t>(sv.rows) * static_cast<size_t>(sv.cols) * elem_b, advice);
       if (sv.scales) {
         const size_t sc_elem = (sv.scale_dtype == StDType::kF32) ? 4 : 2;
-        const size_t sc_cnt = sv.scale_per_row ? static_cast<size_t>(sv.rows) : 1;
+        const size_t sc_cnt = sv.scale_per_row ? static_cast<size_t>(sv.rows) * static_cast<size_t>(sv.scale_blocks) : 1;
         madvise_range(sv.scales, sc_cnt * sc_elem, advice);
       }
     }
@@ -371,8 +387,9 @@ class Qwen4NgramTable {
     const size_t rb = row_bytes();
     const size_t data_bytes = static_cast<size_t>(total_rows_) * rb;
     TS_ASSIGN_OR_RETURN(gpu_table_, dev.alloc(std::max<size_t>(data_bytes, 256)));
+    const size_t nblk = static_cast<size_t>(std::max(1, scale_blocks_));
     if (table_dtype_ != StDType::kBF16) {
-      const size_t scale_bytes = static_cast<size_t>(total_rows_) * sizeof(float);
+      const size_t scale_bytes = static_cast<size_t>(total_rows_) * nblk * sizeof(float);
       TS_ASSIGN_OR_RETURN(gpu_scales_, dev.alloc(std::max<size_t>(scale_bytes, 256)));
     }
     constexpr size_t kPinChunk = size_t{64} << 20;
@@ -393,18 +410,23 @@ class Qwen4NgramTable {
       const size_t nb = static_cast<size_t>(sv.rows) * rb;
       TS_RETURN_IF_ERROR(upload_pinned(gpu_table_, row_off * rb, sv.data, nb));
       if (table_dtype_ != StDType::kBF16) {
-        scale_f32.resize(static_cast<size_t>(sv.rows));
+        const size_t sv_nblk = static_cast<size_t>(std::max(1, sv.scale_blocks));
+        scale_f32.resize(static_cast<size_t>(sv.rows) * nblk);
         for (int64_t r = 0; r < sv.rows; ++r) {
-          const size_t idx = sv.scale_per_row ? static_cast<size_t>(r) : 0;
-          if (sv.scale_dtype == StDType::kF32) {
-            std::memcpy(&scale_f32[static_cast<size_t>(r)], sv.scales + idx * 4, 4);
-          } else {
-            uint16_t b = 0;
-            std::memcpy(&b, sv.scales + idx * 2, 2);
-            scale_f32[static_cast<size_t>(r)] = bf16_to_f32(b);
+          for (size_t b = 0; b < nblk; ++b) {
+            const size_t idx = sv.scale_per_row ? (static_cast<size_t>(r) * sv_nblk + (b < sv_nblk ? b : 0)) : 0;
+            float val = 1.0f;
+            if (sv.scale_dtype == StDType::kF32) {
+              std::memcpy(&val, sv.scales + idx * 4u, 4);
+            } else {
+              uint16_t raw = 0;
+              std::memcpy(&raw, sv.scales + idx * 2u, 2);
+              val = bf16_to_f32(raw);
+            }
+            scale_f32[static_cast<size_t>(r) * nblk + b] = val;
           }
         }
-        TS_RETURN_IF_ERROR(upload_pinned(gpu_scales_, row_off * sizeof(float),
+        TS_RETURN_IF_ERROR(upload_pinned(gpu_scales_, row_off * nblk * sizeof(float),
                                          reinterpret_cast<const uint8_t*>(scale_f32.data()),
                                          scale_f32.size() * sizeof(float)));
       }
@@ -573,12 +595,67 @@ class Qwen4NgramTable {
       for (int i = 0; i < head_dim_; ++i) dst[i] = f32_to_bf16(static_cast<float>(q[i]) * sc);
     } else if (sv.dtype == StDType::kF8E4M3) {
       for (int i = 0; i < head_dim_; ++i) dst[i] = f32_to_bf16(e4m3_to_f32(src[i]) * sc);
+    } else if (sv.dtype == StDType::kU8 && sv.cols == (head_dim_ * 3) / 4) {
+      // Packed symmetric INT6 (4 x 6-bit values per 3 bytes, bias +32, block-wise scale)
+      const uint8_t* qsrc = sv.data + static_cast<size_t>(local_row) * static_cast<size_t>(sv.cols);
+      const int nblk = std::max(1, sv.scale_blocks);
+      const int blk_elems = head_dim_ / nblk;
+      const size_t sc_base = static_cast<size_t>(local_row) * static_cast<size_t>(nblk);
+      for (int b = 0; b < nblk; ++b) {
+        float bsc = sc;
+        if (nblk > 1) {
+          if (sv.scale_dtype == StDType::kF32) {
+            std::memcpy(&bsc, sv.scales + (sc_base + static_cast<size_t>(b)) * 4u, 4);
+          } else {
+            uint16_t raw = 0;
+            std::memcpy(&raw, sv.scales + (sc_base + static_cast<size_t>(b)) * 2u, 2);
+            bsc = bf16_to_f32(raw);
+          }
+        }
+        const int i0 = b * blk_elems;
+        for (int j = 0; j < blk_elems; j += 4) {
+          const int idx = i0 + j;
+          const uint8_t* p3 = qsrc + (idx >> 2) * 3;
+          const uint32_t u = uint32_t(p3[0]) | (uint32_t(p3[1]) << 8) | (uint32_t(p3[2]) << 16);
+          dst[idx + 0] = f32_to_bf16(static_cast<float>(static_cast<int>(u & 0x3fu) - 32) * bsc);
+          dst[idx + 1] = f32_to_bf16(static_cast<float>(static_cast<int>((u >> 6) & 0x3fu) - 32) * bsc);
+          dst[idx + 2] = f32_to_bf16(static_cast<float>(static_cast<int>((u >> 12) & 0x3fu) - 32) * bsc);
+          dst[idx + 3] = f32_to_bf16(static_cast<float>(static_cast<int>((u >> 18) & 0x3fu) - 32) * bsc);
+        }
+      }
     } else if (sv.dtype == StDType::kU8) {
       const uint8_t* qsrc = sv.data + static_cast<size_t>(local_row) * static_cast<size_t>(head_dim_ / 2);
-      for (int i = 0; i < head_dim_; i += 2) {
-        const uint8_t b = qsrc[i >> 1];
-        dst[i] = f32_to_bf16(static_cast<float>(static_cast<int>(b & 0xf) - 8) * sc);
-        dst[i + 1] = f32_to_bf16(static_cast<float>(static_cast<int>((b >> 4) & 0xf) - 8) * sc);
+      if (sv.scale_blocks > 1) {
+        static constexpr float kNf4Lut[16] = {
+            -1.0f, -0.6961928009986877f, -0.5250730514526367f, -0.39491748809814453f,
+            -0.28444138169288635f, -0.18477343022823334f, -0.09105003625154495f, 0.0f,
+            0.07958029955625534f, 0.16093020141124725f, 0.24611230194568634f, 0.33791524171829224f,
+            0.44070982933044434f, 0.5626170039176941f, 0.7229568362236023f, 1.0f};
+        const int blk_elems = head_dim_ / sv.scale_blocks;
+        const size_t sc_base = static_cast<size_t>(local_row) * static_cast<size_t>(sv.scale_blocks);
+        for (int b = 0; b < sv.scale_blocks; ++b) {
+          float bsc = 1.0f;
+          if (sv.scale_dtype == StDType::kF32) {
+            std::memcpy(&bsc, sv.scales + (sc_base + static_cast<size_t>(b)) * 4u, 4);
+          } else {
+            uint16_t raw = 0;
+            std::memcpy(&raw, sv.scales + (sc_base + static_cast<size_t>(b)) * 2u, 2);
+            bsc = bf16_to_f32(raw);
+          }
+          const int i0 = b * blk_elems;
+          for (int j = 0; j < blk_elems; j += 2) {
+            const int idx = i0 + j;
+            const uint8_t byte = qsrc[idx >> 1];
+            dst[idx] = f32_to_bf16(kNf4Lut[byte & 0xf] * bsc);
+            dst[idx + 1] = f32_to_bf16(kNf4Lut[(byte >> 4) & 0xf] * bsc);
+          }
+        }
+      } else {
+        for (int i = 0; i < head_dim_; i += 2) {
+          const uint8_t b = qsrc[i >> 1];
+          dst[i] = f32_to_bf16(static_cast<float>(static_cast<int>(b & 0xf) - 8) * sc);
+          dst[i + 1] = f32_to_bf16(static_cast<float>(static_cast<int>((b >> 4) & 0xf) - 8) * sc);
+        }
       }
     } else {
       std::memset(dst, 0, static_cast<size_t>(head_dim_) * sizeof(uint16_t));
@@ -590,6 +667,8 @@ class Qwen4NgramTable {
   int64_t shard_rows_ = 1;
   int64_t total_rows_ = 0;
   StDType table_dtype_ = StDType::kBF16;
+  int table_cols_ = 0;
+  int scale_blocks_ = 1;
   bool gpu_resident_ = false;
   backend::Buffer gpu_table_, gpu_scales_;
   std::vector<int64_t> row_id_buf_;
@@ -731,7 +810,8 @@ HeadPacket7 pack_tile7(const uint8_t* src, HeadTile7& tile, std::vector<uint16_t
 
 Status pack_head7(backend::Device& dev, backend::Stream& stream, const StTensor& w, PackedHead7& dst) {
   constexpr size_t rows = 248080, width = 2048, count = rows * width / 512;
-  if (dev.info().arch != "gfx1151" || !w.data || w.dtype != StDType::kF8E4M3 || w.shape.size() != 2 ||
+  if ((dev.info().arch != "gfx1151" && dev.info().arch != "gfx1201") || !w.data || w.dtype != StDType::kF8E4M3 ||
+      w.shape.size() != 2 ||
       w.shape[0] < static_cast<int64_t>(rows) || w.shape[1] != width ||
       w.nbytes % width != 0 || w.nbytes / width != static_cast<uint64_t>(w.shape[0]))
     return invalid_argument("qwen4: invalid packed FP8 head input");
@@ -809,6 +889,8 @@ struct UploadEntry {
   size_t nbytes = 0;
   bool pack_nvfp4_codes = false;
   bool pack_nvfp4_scales = false;
+  bool split_q8_0_codes = false;
+  bool split_q8_0_scales = false;
   bool deinterleave_q = false;
   bool convert_f32_to_bf16 = false;
   bool expand_bf16_scales = false;
@@ -840,6 +922,38 @@ class Qwen4ImageBuilder {
     blocks::MatrixDesc d;
     d.n = n;
     d.k = k;
+
+    if (w->dtype == StDType::kU8 && w->shape.size() == 3 && w->shape[2] == 34) {
+      if (w->shape[0] != n || w->shape[1] * 32 != k)
+        return invalid_argument("qwen4: Q8_0 '%s' shape mismatch", base.c_str());
+      d.format = blocks::MatrixFormat::kQ8_0;
+
+      UploadEntry ec;
+      ec.src = w;
+      ec.nbytes = static_cast<size_t>(n) * static_cast<size_t>(k);
+      ec.offset = up256(total_bytes_);
+      ec.split_q8_0_codes = true;
+      ec.deinterleave_q = deinterleave_q;
+      ec.heads = heads;
+      ec.head_dim = head_dim;
+      total_bytes_ = ec.offset + ec.nbytes;
+      entries_.push_back(ec);
+
+      UploadEntry es;
+      es.src = w;
+      es.nbytes = static_cast<size_t>(n) * static_cast<size_t>(k / 32) * 2;
+      es.offset = up256(total_bytes_);
+      es.split_q8_0_scales = true;
+      es.deinterleave_q = deinterleave_q;
+      es.heads = heads;
+      es.head_dim = head_dim;
+      total_bytes_ = es.offset + es.nbytes;
+      entries_.push_back(es);
+
+      d.data = reinterpret_cast<const void*>(ec.offset);
+      d.scales = reinterpret_cast<const void*>(es.offset);
+      return d;
+    }
 
     if (w->dtype == StDType::kU8) {
       const StTensor* sc = tl_.find(base + ".weight_scale");
@@ -941,7 +1055,7 @@ class Qwen4ImageBuilder {
     const size_t cnt = specs.size();
     if (cnt < 2 || cnt != indiv.size()) return invalid_argument("qwen4: bad stacked linear count");
 
-    enum class Kind { kBF16, kNVFP4, kFP8Row, kFP8Seg, kOther };
+    enum class Kind { kBF16, kNVFP4, kFP8Row, kFP8Seg, kQ8_0, kOther };
     struct Resolved {
       const StTensor* w = nullptr;
       const StTensor* sc = nullptr;
@@ -963,7 +1077,13 @@ class Qwen4ImageBuilder {
       if (!w || !w->data) return not_found("qwen4: missing weight '%s.weight'", sp.base.c_str());
       res[i].w = w;
       res[i].packed = (packed != nullptr);
-      if (w->dtype == StDType::kU8) {
+      if (w->dtype == StDType::kU8 && w->shape.size() == 3 && w->shape[2] == 34) {
+        if (w->shape[0] != sp.n || w->shape[1] * 32 != k)
+          return invalid_argument("qwen4: Q8_0 '%s' shape mismatch", sp.base.c_str());
+        res[i].kind = Kind::kQ8_0;
+        res[i].code_bytes = static_cast<size_t>(sp.n) * static_cast<size_t>(k);
+        res[i].scale_bytes = static_cast<size_t>(sp.n) * static_cast<size_t>(k / 32) * 2;
+      } else if (w->dtype == StDType::kU8) {
         res[i].sc = tl_.find(sp.base + ".weight_scale");
         res[i].gs = packed ? tl_.find(sp.base + ".weight_global_scale") : tl_.find(sp.base + ".weight_scale_2");
         if (!res[i].sc || !res[i].gs)
@@ -1032,6 +1152,7 @@ class Qwen4ImageBuilder {
         ew.nbytes = r.code_bytes;
         ew.offset = code_offs[i];
         ew.pack_nvfp4_codes = (kind == Kind::kNVFP4);
+        ew.split_q8_0_codes = (kind == Kind::kQ8_0);
         ew.convert_f32_to_bf16 = (kind == Kind::kBF16 && r.w->dtype == StDType::kF32);
         ew.deinterleave_q = sp.deinterleave_q;
         ew.heads = sp.heads;
@@ -1042,7 +1163,7 @@ class Qwen4ImageBuilder {
 
     size_t scale_base = 0;
     std::vector<size_t> scale_offs(cnt, 0);
-    if (kind == Kind::kNVFP4 || kind == Kind::kFP8Row) {
+    if (kind == Kind::kNVFP4 || kind == Kind::kFP8Row || kind == Kind::kQ8_0) {
       scale_base = up256(total_bytes_);
       total_bytes_ = scale_base;
       for (size_t i = 0; i < cnt; ++i) {
@@ -1051,10 +1172,11 @@ class Qwen4ImageBuilder {
         scale_offs[i] = total_bytes_;
         total_bytes_ += r.scale_bytes;
         UploadEntry es;
-        es.src = r.sc;
+        es.src = (kind == Kind::kQ8_0) ? r.w : r.sc;
         es.nbytes = r.scale_bytes;
         es.offset = scale_offs[i];
         es.pack_nvfp4_scales = (kind == Kind::kNVFP4);
+        es.split_q8_0_scales = (kind == Kind::kQ8_0);
         es.expand_bf16_scales = kind == Kind::kFP8Row && r.sc->dtype == StDType::kBF16;
         es.deinterleave_q = sp.deinterleave_q;
         es.heads = sp.heads;
@@ -1067,7 +1189,8 @@ class Qwen4ImageBuilder {
     st.k = k;
     st.format = (kind == Kind::kNVFP4) ? blocks::MatrixFormat::kNVFP4
                                        : ((kind == Kind::kBF16) ? blocks::MatrixFormat::kBF16
-                                                                : blocks::MatrixFormat::kFP8);
+                                                                : ((kind == Kind::kQ8_0) ? blocks::MatrixFormat::kQ8_0
+                                                                                         : blocks::MatrixFormat::kFP8));
     st.data = reinterpret_cast<const void*>(data_base);
     if (scale_base != 0) st.scales = reinterpret_cast<const void*>(scale_base);
 
@@ -1096,6 +1219,19 @@ class Qwen4ImageBuilder {
   }
 
   Result<blocks::MoeExpertsDesc> add_experts(const std::string& name, int E, int n, int k) {
+    if (const StTensor* oct = tl_.find(name + ".octane")) {
+      const StTensor* meta = tl_.find(name + ".octane_meta");
+      if (!meta || !oct->data || !meta->data)
+        return invalid_argument("qwen4: Octane experts '%s' missing .octane_meta", name.c_str());
+      blocks::MoeExpertsDesc d;
+      d.num_experts = E;
+      d.n = n;
+      d.k = k;
+      d.format = blocks::MoeExpertFormat::kOctane;
+      d.data = reinterpret_cast<const void*>(add_raw(oct, false));
+      d.scales = reinterpret_cast<const void*>(add_raw(meta, false));
+      return d;
+    }
     const StTensor* w = tl_.find(name);
     if (!w || !w->data) return not_found("qwen4: missing expert tensor '%s'", name.c_str());
     blocks::MoeExpertsDesc d;
@@ -1144,12 +1280,43 @@ class Qwen4ImageBuilder {
     };
     std::vector<uint8_t> stage;
     for (const UploadEntry& e : entries_) {
-      if (!e.pack_nvfp4_codes && !e.pack_nvfp4_scales && !e.deinterleave_q && !e.convert_f32_to_bf16 &&
-          !e.expand_bf16_scales) {
+      if (!e.pack_nvfp4_codes && !e.pack_nvfp4_scales && !e.split_q8_0_codes && !e.split_q8_0_scales &&
+          !e.deinterleave_q && !e.convert_f32_to_bf16 && !e.expand_bf16_scales) {
         TS_RETURN_IF_ERROR(upload_pinned(e.offset, e.src->data, e.nbytes));
         continue;
       }
       stage.resize(e.nbytes);
+      if (e.split_q8_0_codes || e.split_q8_0_scales) {
+        const size_t rows = static_cast<size_t>(e.src->shape[0]);
+        const size_t nblk = static_cast<size_t>(e.src->shape[1]);
+        const size_t hd = static_cast<size_t>(e.head_dim);
+        const size_t half_rows = static_cast<size_t>(e.heads) * hd;
+        for (size_t r = 0; r < rows; ++r) {
+          size_t src_r = r;
+          if (e.deinterleave_q && hd > 0 && r < 2 * half_rows) {
+            if (r < half_rows) {
+              src_r = (2 * (r / hd)) * hd + (r % hd);
+            } else {
+              const size_t r2 = r - half_rows;
+              src_r = (2 * (r2 / hd) + 1) * hd + (r2 % hd);
+            }
+          }
+          const uint8_t* src_row = e.src->data + src_r * (nblk * 34);
+          if (e.split_q8_0_codes) {
+            uint8_t* dst_row = stage.data() + r * (nblk * 32);
+            for (size_t b = 0; b < nblk; ++b) {
+              std::memcpy(dst_row + b * 32, src_row + b * 34 + 2, 32);
+            }
+          } else {
+            uint8_t* dst_row = stage.data() + r * (nblk * 2);
+            for (size_t b = 0; b < nblk; ++b) {
+              std::memcpy(dst_row + b * 2, src_row + b * 34, 2);
+            }
+          }
+        }
+        TS_RETURN_IF_ERROR(upload_pinned(e.offset, stage.data(), e.nbytes));
+        continue;
+      }
       const uint8_t* src_ptr = e.src->data;
       std::vector<uint8_t> tmp;
       if (e.convert_f32_to_bf16) {
@@ -1309,6 +1476,7 @@ class Qwen4MoeForward final : public lm::ForwardModel {
   blocks::StateLayout state() const override { return m_.state; }
   bool supports_graphs() const override { return true; }
   bool has_mtp() const override { return m_.mtp.present; }
+  int draft_vocab() const override { return draft_head_rows_; }
   int mtp_pos_offset() const override { return 1; }
   bool supports_images() const override { return vision_ != nullptr; }
   int embed_width() const override { return m_.width; }
@@ -1447,16 +1615,23 @@ class Qwen4MoeForward final : public lm::ForwardModel {
     const bool is_gfx1201 = dev.info().arch == "gfx1201";
     prefetch_attn_ = is_gfx1151 && m_.width == 2048 && m_.attention.heads == 16 &&
                      m_.attention.kv_heads == 2 && m_.attention.head_dim == 256;
-    packed_hc_ = is_gfx1151 && m_.width == 2048 && m_.hc_count == 4 && m_.hc_lowrank == 256;
+    packed_hc_ = (is_gfx1151 || is_gfx1201) && m_.width == 2048 && m_.hc_count == 4 && m_.hc_lowrank == 256;
     fuse_router_down_ = (is_gfx1201 || is_gfx1151) && m_.width == 2048 && m_.shared_ffn == 512 &&
                         m_.num_experts == 256 && m_.top_k == 8;
-    fuse_shared_gate_router_ = is_gfx1151 && m_.width == 2048 && m_.shared_ffn == 512 && m_.num_experts == 256;
+    fuse_shared_gate_router_ = (is_gfx1151 || is_gfx1201) && m_.width == 2048 && m_.shared_ffn == 512 &&
+                               m_.num_experts == 256;
+    fuse_shared_gate_router_t3_ = fuse_shared_gate_router_;
+    fuse_shared_gate_router_t4_ = fuse_shared_gate_router_;
     fuse_gdn_proj_ = (is_gfx1201 || is_gfx1151) && m_.width == 2048 && m_.gdn.v_heads == 32 &&
                      m_.gdn.qkv_dim() == 8192 && m_.gdn.v_dim() == 4096;
     if (((T >= 4 && is_gfx1201) || (T >= 3 && is_gfx1151)) && m_.width == 2048 && m_.moe_ffn == 512 &&
         m_.top_k == 8 && m_.num_experts == 256) {
       moe_scratch_.ordered_tokens = T >= 4 ? 4 : 3;
       accum_rows = std::max(accum_rows, static_cast<size_t>(moe_scratch_.ordered_tokens) * m_.top_k);
+    }
+    if (is_gfx1201 && m_.hc_count == 4 && m_.width == 2048) {
+      TS_ASSIGN_OR_RETURN(hc_norm_fp8_, dev.alloc(T * static_cast<size_t>(hc_dim_)));
+      TS_ASSIGN_OR_RETURN(hc_norm_sc_, dev.alloc(T * sizeof(float)));
     }
 #elif defined(TWOSTROKE_HAVE_CUDA)
     const bool is_sm120 = dev.info().arch == "sm_120";
@@ -1548,10 +1723,38 @@ class Qwen4MoeForward final : public lm::ForwardModel {
       qsa_layer_ring_elems_ = static_cast<size_t>(l.max_seqs) * (qsa_continuous_ ? kQsaContinuousRing : 4) *
                               static_cast<size_t>(m_.indexer_head_dim);
       const size_t qk_bytes = T * static_cast<size_t>(ld_qsa_qk_) * 2u;
-      const size_t cache_bytes = static_cast<size_t>(m_.num_qsa_layers) * qsa_layer_k_elems_ * 2u;
       const size_t ring_bytes = static_cast<size_t>(m_.num_qsa_layers) * qsa_layer_ring_elems_ * sizeof(float);
       const size_t tile_scratch_ints = ((T + 7u) / 8u) * 129u;
       const size_t tile_scratch_bytes = tile_scratch_ints * sizeof(int32_t);
+      const char* qsa_env = std::getenv("TS_QWEN4_QSA");
+      const bool qsa_forced = (qsa_env && (std::strcmp(qsa_env, "1") == 0 || std::strcmp(qsa_env, "true") == 0));
+      size_t free_mem = dev.info().free_memory;
+      (void)dev.memory_usage(&free_mem, nullptr);
+      // Where full 1M QSA cache (~10 GiB) would leave tight memory headroom
+      // (<12 GiB on unified memory, <6 GiB on discrete VRAM such as 32 GB GPUs),
+      // cap QSA blocks to <= 64K tokens (~640 MiB) so KV cache and scratch never OOM/swap.
+      if (!qsa_forced) {
+        const size_t full_cache_bytes = static_cast<size_t>(m_.num_qsa_layers) * qsa_layer_k_elems_ * 2u;
+        const size_t full_total = qk_bytes + full_cache_bytes + ring_bytes + tile_scratch_bytes;
+        const size_t cap_headroom = dev.info().integrated ? (size_t{12} << 30) : (size_t{6} << 30);
+        if (free_mem < full_total + cap_headroom) {
+          const int cap_blocks = 65536 / m_.indexer_compress_ratio;
+          if (qsa_max_blocks_ > cap_blocks) {
+            qsa_max_blocks_ = cap_blocks;
+            qsa_layer_k_elems_ = static_cast<size_t>(l.max_seqs) * static_cast<size_t>(qsa_max_blocks_) *
+                                 static_cast<size_t>(m_.indexer_head_dim);
+          }
+        }
+      }
+      const size_t cache_bytes = static_cast<size_t>(m_.num_qsa_layers) * qsa_layer_k_elems_ * 2u;
+      const size_t qsa_total_bytes = qk_bytes + cache_bytes + ring_bytes + tile_scratch_bytes;
+      const bool qsa_fits_headroom =
+          qsa_forced || !dev.info().integrated || (free_mem >= qsa_total_bytes + (size_t{16} << 30));
+      if (!qsa_fits_headroom) {
+        TS_LOG_INFO("qwen4: QSA cache skipped on unified memory (%.1f MiB needed, %.1f MiB free); using dense prefill",
+                    static_cast<double>(qsa_total_bytes) / (1024.0 * 1024.0),
+                    static_cast<double>(free_mem) / (1024.0 * 1024.0));
+      } else {
       auto r_qk = dev.alloc(qk_bytes);
       auto r_kc = dev.alloc(cache_bytes);
       auto r_kr = dev.alloc(ring_bytes);
@@ -1567,10 +1770,11 @@ class Qwen4MoeForward final : public lm::ForwardModel {
         if (qsa_continuous_) TS_LOG_INFO("qwen4: continuous QSA indexing enabled for decode and verify");
         TS_LOG_INFO("qwen4: QSA block-%d sparse prefill indexer active (%d layers, budget=%d, max_blocks=%d, %.1f MiB)",
                     m_.indexer_compress_ratio, m_.num_qsa_layers, m_.indexer_budget, qsa_max_blocks_,
-                    static_cast<double>(qk_bytes + cache_bytes + ring_bytes + tile_scratch_bytes) / (1024.0 * 1024.0));
+                    static_cast<double>(qsa_total_bytes) / (1024.0 * 1024.0));
       } else {
         TS_LOG_WARN("qwen4: QSA cache allocation skipped (%.1f MiB); falling back to dense prefill",
                     static_cast<double>(qk_bytes + cache_bytes + ring_bytes) / (1024.0 * 1024.0));
+      }
       }
     }
     return attention_->allocate(dev, s, m_.attention, m_.state.kv, l).with_context("qwen4 attention");
@@ -1610,30 +1814,42 @@ class Qwen4MoeForward final : public lm::ForwardModel {
       TS_RETURN_IF_ERROR(blocks::qwen4_ngram_gather(
           s, m_.ngram_table->gpu_table_data(), m_.ngram_table->gpu_scales_data(), m_.ngram_table->table_dtype_code(),
           m_.ngram_table->total_rows(), dev_ple_row_ids_.as<int64_t>(), ple_emb_.as<uint16_t>(), T,
-          m_.ngram_table->ngram_heads(), m_.ngram_table->head_dim()));
+          m_.ngram_table->ngram_heads(), m_.ngram_table->head_dim(), m_.ngram_table->scale_blocks()));
     }
 
+    const char* arch = dev_->info().arch.c_str();
     const uint16_t* active_inj = hc_inj_.as<uint16_t>();
     int active_ld_inj = ld_inj_;
+    bool hc_norm_fp8_ready = false;
 #if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)
     const void* prefetched_hc = nullptr;
 #endif
     auto run_hc_mix = [&](const HcWeights& hc, uint16_t* mixed_out, int ld_mixed, bool do_inject,
                           bool skip_norm) -> Status {
       if (!skip_norm) {
+        hc_norm_fp8_ready = false;
         TS_RETURN_IF_ERROR(blocks::qwen4_grouped_rmsnorm(s, hyper_.as<uint16_t>(), hc.hc_norm, hc_norm_.as<uint16_t>(), T,
                                                          m_.hc_count, m_.width, static_cast<float>(m_.rms_eps), 1.0f));
       }
-      const bool use_fused_up_mix_bf16 = (hc.up.format == blocks::MatrixFormat::kBF16 && T <= 8 && m_.hc_lowrank <= 512);
-      const bool use_fused_up_mix_fp8 = (hc.up.format == blocks::MatrixFormat::kFP8 && T <= 8 && m_.hc_lowrank <= 512);
-      const bool use_fused_up_mix = use_fused_up_mix_bf16 || use_fused_up_mix_fp8;
-      // Stack hc.down + hc.inject on decode (T <= 3 with fused up+mix, T == 1 otherwise; keeps bf16_tiny_n_mma for T >= 4).
+      [[maybe_unused]] const bool use_prequant_fp8 = hc_norm_fp8_ready;
+      hc_norm_fp8_ready = false;
+      const bool use_fused_up_mix =
+          (T <= 8 && m_.hc_lowrank <= 512 && blocks::can_fuse(blocks::FusionOp::kHcSiluUpMix, hc.up, arch));
+      // Stack hc.down + hc.inject on decode (T <= 8 with fused up+mix, T == 1 otherwise) and on gfx1201 prefill (T >= 32, FP8).
+      const bool use_down_inject_prefill =
+#if defined(TWOSTROKE_HAVE_HIP)
+          (T >= 32 && hc.down_inject.format == blocks::MatrixFormat::kFP8 && dev_->info().arch == "gfx1201");
+#else
+          false;
+#endif
       const bool use_down_inject =
-          do_inject && (hc.down_inject.data != nullptr) && (use_fused_up_mix ? (T <= 3) : (T == 1));
+          do_inject && (hc.down_inject.data != nullptr) &&
+          ((use_fused_up_mix ? (T <= 8) : (T == 1)) || use_down_inject_prefill);
       const int ld_down_use = use_down_inject ? ld_lowrank_ : m_.hc_lowrank;
       bool joined = false;
 #if defined(TWOSTROKE_HAVE_HIP)
-      if (packed_hc_ && do_inject && use_fused_up_mix_fp8 && (T == 3 || T == 4)) {
+      if (packed_hc_ && do_inject && hc.up.format == blocks::MatrixFormat::kFP8 && use_fused_up_mix &&
+          (T == 3 || T == 4)) {
         blocks::Fp8Args down;
         down.w = use_down_inject ? hc.down_inject : hc.down;
         down.x = hc_norm_.as<uint16_t>();
@@ -1648,7 +1864,8 @@ class Qwen4MoeForward final : public lm::ForwardModel {
         active_inj = hc_down_.as<uint16_t>() + m_.hc_lowrank;
         active_ld_inj = ld_down_use;
 #if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)
-        if (use_fused_up_mix_fp8 && ((T == 1 && packed_hc_) || (T == 3 && packed_hc_t3_))) {
+        if (blocks::can_fuse_pair(blocks::FusionOp::kHcPackedMix, hc.down_inject, hc.up, arch) &&
+            m_.hc_lowrank <= 512 && ((T == 1 && packed_hc_) || (T == 3 && packed_hc_t3_))) {
           blocks::Fp8Args down;
           down.w = hc.down_inject;
           down.x = hc_norm_.as<uint16_t>();
@@ -1657,44 +1874,130 @@ class Qwen4MoeForward final : public lm::ForwardModel {
           down.y = hc_down_.data();
           down.ldy = ld_down_use;
           bool launched = false;
-          TS_RETURN_IF_ERROR(blocks::try_fp8_hc_packed_mix(s, down, hc.up, mixed_out, ld_mixed, launched,
-                                                             prefetched_hc));
+          TS_RETURN_IF_ERROR(blocks::fused_hc_packed_mix(s, down, hc.up, mixed_out, ld_mixed, launched,
+                                                         prefetched_hc));
           if (launched) return Status::ok();
         }
 #endif
-        if (!joined)
-          TS_RETURN_IF_ERROR(
-              run_lin(hc.down_inject, hc_norm_.as<uint16_t>(), hc_dim_, hc_down_.data(), DType::kBF16, ld_down_use));
+        if (!joined) {
+#if defined(TWOSTROKE_HAVE_HIP)
+          if (use_prequant_fp8 && hc.down_inject.format == blocks::MatrixFormat::kFP8) {
+            blocks::Fp8Args fa;
+            fa.w = hc.down_inject;
+            fa.x = hc_norm_.as<uint16_t>();
+            fa.ldx = hc_dim_;
+            fa.tokens = T;
+            fa.y = hc_down_.data();
+            fa.y_type = DType::kBF16;
+            fa.ldy = ld_down_use;
+            fa.x_fp8 = hc_norm_fp8_.as<uint8_t>();
+            fa.x_sc = hc_norm_sc_.as<float>();
+            TS_RETURN_IF_ERROR(blocks::fp8_gemm(s, fa));
+          } else
+#endif
+          {
+            TS_RETURN_IF_ERROR(
+                run_lin(hc.down_inject, hc_norm_.as<uint16_t>(), hc_dim_, hc_down_.data(), DType::kBF16, ld_down_use));
+          }
+        }
       } else {
 #if defined(TWOSTROKE_HAVE_HIP)
-        if (packed_hc_ && do_inject && T == 4096) {
+        if (!use_prequant_fp8 && packed_hc_ && do_inject && T == 4096) {
           TS_RETURN_IF_ERROR(blocks::try_fp8_hc_down_inject_4096(
               s, hc.down, hc.inject, hc_norm_.as<uint16_t>(), hc_down_.as<uint16_t>(),
               hc_inj_.as<uint16_t>(), ld_inj_, joined));
         }
 #endif
         if (!joined) {
-          TS_RETURN_IF_ERROR(
-              run_lin(hc.down, hc_norm_.as<uint16_t>(), hc_dim_, hc_down_.data(), DType::kBF16, ld_down_use));
-          if (do_inject)
-            TS_RETURN_IF_ERROR(run_lin(hc.inject, hc_norm_.as<uint16_t>(), hc_dim_, hc_inj_.data(), DType::kBF16, ld_inj_));
+#if defined(TWOSTROKE_HAVE_HIP)
+          if (use_prequant_fp8 && hc.down.format == blocks::MatrixFormat::kFP8) {
+            blocks::Fp8Args fa;
+            fa.w = hc.down;
+            fa.x = hc_norm_.as<uint16_t>();
+            fa.ldx = hc_dim_;
+            fa.tokens = T;
+            fa.y = hc_down_.data();
+            fa.y_type = DType::kBF16;
+            fa.ldy = ld_down_use;
+            fa.x_fp8 = hc_norm_fp8_.as<uint8_t>();
+            fa.x_sc = hc_norm_sc_.as<float>();
+            TS_RETURN_IF_ERROR(blocks::fp8_gemm(s, fa));
+          } else
+#endif
+          {
+            TS_RETURN_IF_ERROR(
+                run_lin(hc.down, hc_norm_.as<uint16_t>(), hc_dim_, hc_down_.data(), DType::kBF16, ld_down_use));
+          }
+          if (do_inject) {
+#if defined(TWOSTROKE_HAVE_HIP)
+            if (use_prequant_fp8 && hc.inject.format == blocks::MatrixFormat::kFP8) {
+              blocks::Fp8Args fa;
+              fa.w = hc.inject;
+              fa.x = hc_norm_.as<uint16_t>();
+              fa.ldx = hc_dim_;
+              fa.tokens = T;
+              fa.y = hc_inj_.data();
+              fa.y_type = DType::kBF16;
+              fa.ldy = ld_inj_;
+              fa.x_fp8 = hc_norm_fp8_.as<uint8_t>();
+              fa.x_sc = hc_norm_sc_.as<float>();
+              TS_RETURN_IF_ERROR(blocks::fp8_gemm(s, fa));
+            } else
+#endif
+            {
+              TS_RETURN_IF_ERROR(
+                  run_lin(hc.inject, hc_norm_.as<uint16_t>(), hc_dim_, hc_inj_.data(), DType::kBF16, ld_inj_));
+            }
+          }
         }
         if (do_inject) {
           active_inj = hc_inj_.as<uint16_t>();
           active_ld_inj = ld_inj_;
         }
       }
-      if (use_fused_up_mix_bf16) {
-        return blocks::qwen4_hc_silu_up_mix(s, hc_norm_.as<uint16_t>(), hc_down_.as<uint16_t>(), ld_down_use,
-                                            static_cast<const uint16_t*>(hc.up.data), mixed_out, ld_mixed, T,
-                                            m_.hc_count, m_.width, m_.hc_lowrank);
+      if (use_fused_up_mix) {
+        bool launched = false;
+        TS_RETURN_IF_ERROR(blocks::fused_hc_silu_up_mix(s, hc_norm_.as<uint16_t>(), hc_down_.as<uint16_t>(), ld_down_use,
+                                                        hc.up, mixed_out, ld_mixed, T, m_.hc_count, m_.width,
+                                                        m_.hc_lowrank, launched));
+        if (launched) return Status::ok();
       }
-      if (use_fused_up_mix_fp8) {
-        return blocks::qwen4_hc_silu_up_mix_fp8(s, hc_norm_.as<uint16_t>(), hc_down_.as<uint16_t>(), ld_down_use,
-                                                hc.up, mixed_out, ld_mixed, T, m_.hc_count, m_.width, m_.hc_lowrank);
+#if defined(TWOSTROKE_HAVE_HIP)
+      if (T >= 32 && m_.hc_count == 4 && m_.width == 2048 && m_.hc_lowrank == 256 &&
+          blocks::can_fuse(blocks::FusionOp::kHcUpMixPrefill, hc.up, arch) &&
+          hc.up.n == 8192 && hc.up.k == 256 && ld_mixed >= 2048 && dev_->info().arch == "gfx1201") {
+        bool launched = false;
+        if (hc.up.format == blocks::MatrixFormat::kFP8 && use_prequant_fp8 &&
+            hc_norm_fp8_.valid() && hc_norm_sc_.valid()) {
+          TS_RETURN_IF_ERROR(blocks::fused_hc_up_mix_prefill(
+              s, hc.up, hc_down_.as<uint16_t>(), ld_down_use, nullptr, mixed_out, ld_mixed, T, launched,
+              nullptr, nullptr, hc_norm_fp8_.as<uint8_t>(), hc_norm_sc_.as<float>()));
+        } else if (hc.up.format == blocks::MatrixFormat::kFP8 && T >= 64 &&
+                   hc_norm_fp8_.valid() && hc_norm_sc_.valid()) {
+          TS_RETURN_IF_ERROR(blocks::qwen4_silu_scale_fp8_quant_gfx12(
+              s, hc_down_.as<uint16_t>(), ld_down_use, T, m_.hc_lowrank, 1.0f / static_cast<float>(m_.hc_count),
+              hc_norm_fp8_.as<uint8_t>(), hc_norm_sc_.as<float>()));
+          TS_RETURN_IF_ERROR(blocks::fused_hc_up_mix_prefill(
+              s, hc.up, hc_down_.as<uint16_t>(), ld_down_use, hc_norm_.as<uint16_t>(), mixed_out, ld_mixed, T,
+              launched, hc_norm_fp8_.as<uint8_t>(), hc_norm_sc_.as<float>()));
+        } else {
+          TS_RETURN_IF_ERROR(blocks::fused_hc_up_mix_prefill(
+              s, hc.up, hc_down_.as<uint16_t>(), ld_down_use, hc_norm_.as<uint16_t>(), mixed_out, ld_mixed, T,
+              launched));
+        }
+        if (launched) return Status::ok();
       }
-      TS_RETURN_IF_ERROR(blocks::qwen4_silu_scale_inplace(s, hc_down_.as<uint16_t>(), T * m_.hc_lowrank,
-                                                          1.0f / static_cast<float>(m_.hc_count)));
+#endif
+#if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)
+      if (ld_down_use != m_.hc_lowrank) {
+        TS_RETURN_IF_ERROR(blocks::qwen4_silu_scale_strided(s, hc_down_.as<uint16_t>(), T, m_.hc_lowrank, ld_down_use,
+                                                            1.0f / static_cast<float>(m_.hc_count)));
+      } else
+#endif
+      {
+        TS_RETURN_IF_ERROR(blocks::qwen4_silu_scale_inplace(s, hc_down_.as<uint16_t>(), T * m_.hc_lowrank,
+                                                            1.0f / static_cast<float>(m_.hc_count)));
+      }
 #if defined(TWOSTROKE_HAVE_HIP)
       if (packed_hc_ && T == 4096 && hc.up.format == blocks::MatrixFormat::kFP8 && hc.up.n == 8192 &&
           hc.up.k == 256 && ld_mixed >= 2048) {
@@ -1702,13 +2005,14 @@ class Qwen4MoeForward final : public lm::ForwardModel {
                                           mixed_out, ld_mixed);
       }
 #endif
-      TS_RETURN_IF_ERROR(run_lin(hc.up, hc_down_.as<uint16_t>(), m_.hc_lowrank, hc_up_.data(), DType::kBF16, hc_dim_));
+      TS_RETURN_IF_ERROR(run_lin(hc.up, hc_down_.as<uint16_t>(), ld_down_use, hc_up_.data(), DType::kBF16, hc_dim_));
       return blocks::qwen4_hc_mix_streams(s, hc_norm_.as<uint16_t>(), hc_up_.as<uint16_t>(), mixed_out, ld_mixed, T,
                                           m_.hc_count, m_.width);
     };
 
     bool hc_norm_ready = false;
     auto run_hc_inject = [&](const uint16_t* next_norm, const HcWeights* next) -> Status {
+      hc_norm_fp8_ready = false;
 #if defined(TWOSTROKE_HAVE_HIP)
       prefetched_hc = nullptr;
 #else
@@ -1717,7 +2021,26 @@ class Qwen4MoeForward final : public lm::ForwardModel {
       if (next_norm) {
         hc_norm_ready = true;
 #if defined(TWOSTROKE_HAVE_HIP)
-        if (packed_hc_ && T == 1 && next && next->hc_norm == next_norm &&
+        if (T >= 32 && hc_norm_fp8_.valid() && hc_norm_sc_.valid()) {
+          // Skip BF16 hc_norm_ write when the next run_hc_mix is guaranteed to consume hc_norm_fp8_ + hc_norm_sc_
+          // for both down/inject (try_launch_fp8_wmma_gfx12) and up+mix (fp8_hc_up_mix_gfx12<true>).
+          const bool next_fp8_ready =
+              next && next->hc_norm == next_norm && m_.hc_count == 4 && m_.width == 2048 && m_.hc_lowrank == 256 &&
+              ld_ >= 2048 && (ld_ & 7) == 0 && dev_->info().arch == "gfx1201" &&
+              next->down.format == blocks::MatrixFormat::kFP8 &&
+              (next->down_inject.data == nullptr || next->down_inject.format == blocks::MatrixFormat::kFP8) &&
+              (next->inject.data == nullptr || next->inject.format == blocks::MatrixFormat::kFP8) &&
+              next->up.format == blocks::MatrixFormat::kFP8 && next->up.n == 8192 && next->up.k == 256 &&
+              ((reinterpret_cast<uintptr_t>(hyper_.data()) | reinterpret_cast<uintptr_t>(sub_out_.data()) |
+                reinterpret_cast<uintptr_t>(next_norm) | reinterpret_cast<uintptr_t>(hc_norm_fp8_.data())) &
+               15u) == 0u;
+          return blocks::qwen4_hc_inject_rmsnorm(
+              s, hyper_.as<uint16_t>(), sub_out_.as<uint16_t>(), ld_, active_inj, active_ld_inj, next_norm,
+              next_fp8_ready ? nullptr : hc_norm_.as<uint16_t>(), T, m_.hc_count, m_.width,
+              static_cast<float>(m_.rms_eps), 1.0f, nullptr, prefetched_hc, hc_norm_fp8_.as<uint8_t>(),
+              hc_norm_sc_.as<float>(), &hc_norm_fp8_ready);
+        }
+        if (packed_hc_ && T == 1 && next && next->hc_norm == next_norm && next->down_inject.data != nullptr &&
             next->up.format == blocks::MatrixFormat::kFP8 && next->up.n == 8192 && next->up.k == 256 &&
             next->up.data && !(reinterpret_cast<uintptr_t>(next->up.data) & 15u)) {
           return blocks::qwen4_hc_inject_rmsnorm(s, hyper_.as<uint16_t>(), sub_out_.as<uint16_t>(), ld_, active_inj,
@@ -1750,7 +2073,15 @@ class Qwen4MoeForward final : public lm::ForwardModel {
         const int seq = a.host_row_seq[0];
         const int npast = a.host_row_npast[0];
         const int ntok = a.host_row_ntok[0];
-        if (seq >= 0 && seq < static_cast<int>(qsa_valid_pos_.size()) && npast >= 0 && ntok > 0) {
+        const int qsa_min_pos =
+#if defined(TWOSTROKE_HAVE_METAL)
+            8192;
+#else
+            0;
+#endif
+        if (seq >= 0 && seq < static_cast<int>(qsa_valid_pos_.size()) && npast >= 0 && ntok > 0 &&
+            (npast + ntok) <= qsa_max_blocks_ * m_.indexer_compress_ratio &&
+            (npast + ntok) > qsa_min_pos) {
           const size_t su = static_cast<size_t>(seq);
           if (npast < qsa_valid_pos_[su]) qsa_valid_pos_[su] = 0;
           if (npast == 0 || npast == qsa_valid_pos_[su]) {
@@ -1777,7 +2108,7 @@ class Qwen4MoeForward final : public lm::ForwardModel {
     const bool trim_final = a.logits && a.step.row_logit && a.step.rows > 0 && a.step.rows < T;
     // Bound in-flight HSA AQL queue depth during long HIP prefills to avoid silent queue stalls on USB4/RDNA4.
     auto finish_layer = [&](size_t l) -> Status {
-      if (is_hip_ && !a.step.decode && !a.save_steps && ((l + 1) % 4 == 0))
+      if (is_hip_ && !a.step.decode && !a.save_steps && ((l + 1) % 20 == 0))
         return s.synchronize();
       return Status::ok();
     };
@@ -1789,6 +2120,7 @@ class Qwen4MoeForward final : public lm::ForwardModel {
       // Optional PLE block (layer 1 in Qwen4-35B-A3B).
       if (ly.ple.present && m_.ngram_table) {
         hc_norm_ready = false;
+        hc_norm_fp8_ready = false;
         TS_RETURN_IF_ERROR(run_lin(ly.ple.key_proj, ple_emb_.as<uint16_t>(), m_.ple_embed_dim, ple_key_.data(),
                                    DType::kBF16, hc_dim_));
         TS_RETURN_IF_ERROR(blocks::qwen4_grouped_rmsnorm(s, ple_key_.as<uint16_t>(), ly.ple.norm_key,
@@ -1815,6 +2147,50 @@ class Qwen4MoeForward final : public lm::ForwardModel {
       // MTP consumes hyper_ after the last MLP. Otherwise the final KV or GDN update is sufficient.
       const bool last_state = state_only && !m_.mtp.present && l + 1 == m_.layers.size();
       TS_RETURN_IF_ERROR(run_hc_mix(ly.attn_hc, h_.as<uint16_t>(), ld_, !last_state, hc_norm_ready));
+      bool attn_hc_fused = false;
+      bool mlp_hc_fused = false;
+#if defined(TWOSTROKE_HAVE_HIP)
+      auto try_fused_out_hc = [&](const blocks::MatrixDesc& out_w) -> Status {
+        if ((T == 1 || T == 4) && (dev_->info().arch == "gfx1201" || dev_->info().arch == "gfx1151") &&
+            blocks::can_fuse(blocks::FusionOp::kOutHcInjectRmsnorm, out_w, arch) &&
+            out_w.n == 2048 && out_w.k == 4096 &&
+            ly.mlp_hc.hc_norm != nullptr && active_inj != nullptr && active_ld_inj >= 4 &&
+            m_.hc_count == 4 && m_.width == 2048) {
+          blocks::Fp8Args out_fa;
+          out_fa.w = out_w;
+          out_fa.x = att_.as<uint16_t>();
+          out_fa.ldx = ld_att_;
+          out_fa.tokens = T;
+          out_fa.y = sub_out_.data();
+          out_fa.y_type = DType::kBF16;
+          out_fa.ldy = ld_;
+          if (T == 1 && packed_hc_ && ly.mlp_hc.down_inject.data != nullptr &&
+              blocks::can_fuse_pair(blocks::FusionOp::kOutHcInjectMix, out_w, ly.mlp_hc.down_inject, arch) &&
+              blocks::can_fuse_pair(blocks::FusionOp::kOutHcInjectMix, out_w, ly.mlp_hc.up, arch) &&
+              ly.mlp_hc.up.n == 8192 && ly.mlp_hc.up.k == 256) {
+            blocks::Fp8Args mlp_down;
+            mlp_down.w = ly.mlp_hc.down_inject;
+            mlp_down.x = hc_norm_.as<uint16_t>();
+            mlp_down.ldx = hc_dim_;
+            mlp_down.tokens = 1;
+            mlp_down.y = hc_down_.data();
+            mlp_down.y_type = DType::kBF16;
+            mlp_down.ldy = ld_lowrank_;
+            TS_RETURN_IF_ERROR(blocks::fused_out_hc_inject_mix(
+                s, out_fa, hyper_.as<uint16_t>(), active_inj, ly.mlp_hc.hc_norm,
+                hc_norm_.as<uint16_t>(), static_cast<float>(m_.rms_eps), 1.0f,
+                mlp_down, ly.mlp_hc.up, h_.as<uint16_t>(), ld_, mlp_hc_fused));
+            if (mlp_hc_fused) attn_hc_fused = true;
+          }
+          if (!mlp_hc_fused) {
+            TS_RETURN_IF_ERROR(blocks::fused_out_hc_inject_rmsnorm(
+                s, out_fa, hyper_.as<uint16_t>(), active_inj, ly.mlp_hc.hc_norm,
+                hc_norm_.as<uint16_t>(), static_cast<float>(m_.rms_eps), 1.0f, attn_hc_fused, active_ld_inj));
+          }
+        }
+        return Status::ok();
+      };
+#endif
       if (ly.is_linear) {
         uint16_t* gdn_z_ptr = gdn_z_.as<uint16_t>();
         int gdn_z_ld = ld_gdn_v_;
@@ -1822,7 +2198,8 @@ class Qwen4MoeForward final : public lm::ForwardModel {
         if (ly.in_proj_qkvz.data) {
 #if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)
           const bool fuse = (T == 1 && (fuse_gdn_proj_ & 1)) || (T == 3 && (fuse_gdn_proj_ & 2));
-          if (fuse && ly.in_proj_ab.data) {
+          if (fuse && ly.in_proj_ab.data &&
+              blocks::can_fuse(blocks::FusionOp::kGdnProj, ly.in_proj_qkvz, arch)) {
             blocks::Fp8Args qkvz;
             qkvz.w = ly.in_proj_qkvz;
             qkvz.x = h_.as<uint16_t>();
@@ -1830,8 +2207,24 @@ class Qwen4MoeForward final : public lm::ForwardModel {
             qkvz.tokens = T;
             qkvz.y = gdn_qkv_.data();
             qkvz.ldy = ld_gdn_qkv_;
-            TS_RETURN_IF_ERROR(blocks::try_fp8_gdn_proj(s, qkvz, ly.in_proj_ab, gdn_a_.as<uint16_t>(),
-                                                       ld_gdn_ab_, projected));
+            TS_RETURN_IF_ERROR(blocks::fused_gdn_proj(s, qkvz, ly.in_proj_ab, gdn_a_.as<uint16_t>(),
+                                                      ld_gdn_ab_, projected));
+          }
+#endif
+#if defined(TWOSTROKE_HAVE_HIP)
+          if (!projected && T == 4 && (dev_->info().arch == "gfx1201" || dev_->info().arch == "gfx1151") &&
+              ly.in_proj_ab.data &&
+              blocks::can_fuse(blocks::FusionOp::kBf16PairedGemv, ly.in_proj_qkvz, arch)) {
+            blocks::Fp8Args qkvz;
+            qkvz.w = ly.in_proj_qkvz;
+            qkvz.x = h_.as<uint16_t>();
+            qkvz.ldx = ld_;
+            qkvz.tokens = T;
+            qkvz.y = gdn_qkv_.data();
+            qkvz.y_type = DType::kBF16;
+            qkvz.ldy = ld_gdn_qkv_;
+            TS_RETURN_IF_ERROR(blocks::fused_bf16_paired_gemv(s, qkvz, ly.in_proj_ab, gdn_a_.as<uint16_t>(),
+                                                              ld_gdn_ab_, projected));
           }
 #endif
           if (!projected) {
@@ -1884,7 +2277,12 @@ class Qwen4MoeForward final : public lm::ForwardModel {
         if (!out_projected) {
           TS_RETURN_IF_ERROR(blocks::gdn_forward(s, ga).with_context("qwen4 gdn"));
           if (last_state) return finish_layer(l);
-          TS_RETURN_IF_ERROR(run_lin(ly.out_proj, att_.as<uint16_t>(), ld_att_, sub_out_.data(), DType::kBF16, ld_, &hc_up_));
+#if defined(TWOSTROKE_HAVE_HIP)
+          TS_RETURN_IF_ERROR(try_fused_out_hc(ly.out_proj));
+#endif
+          if (!attn_hc_fused) {
+            TS_RETURN_IF_ERROR(run_lin(ly.out_proj, att_.as<uint16_t>(), ld_att_, sub_out_.data(), DType::kBF16, ld_, &hc_up_));
+          }
         }
       } else {
         uint16_t* qkv = qkv_.as<uint16_t>();
@@ -1955,33 +2353,58 @@ class Qwen4MoeForward final : public lm::ForwardModel {
         } else
 #endif
         {
-          TS_RETURN_IF_ERROR(run_lin(ly.o, att_.as<uint16_t>(), ld_att_, sub_out_.data(), DType::kBF16, ld_, &hc_up_));
+#if defined(TWOSTROKE_HAVE_HIP)
+          TS_RETURN_IF_ERROR(try_fused_out_hc(ly.o));
+#endif
+          if (!attn_hc_fused) {
+            TS_RETURN_IF_ERROR(run_lin(ly.o, att_.as<uint16_t>(), ld_att_, sub_out_.data(), DType::kBF16, ld_, &hc_up_));
+          }
         }
       }
-      TS_RETURN_IF_ERROR(run_hc_inject(ly.mlp_hc.hc_norm, &ly.mlp_hc));
+      if (attn_hc_fused) {
+        hc_norm_ready = true;
+        hc_norm_fp8_ready = false;
+#if defined(TWOSTROKE_HAVE_HIP)
+        prefetched_hc = nullptr;
+#endif
+      } else {
+        TS_RETURN_IF_ERROR(run_hc_inject(ly.mlp_hc.hc_norm, &ly.mlp_hc));
+      }
 
       // 2b. MLP Hyper-Connection + Sparse MoE + Shared Expert + Inject.
-      TS_RETURN_IF_ERROR(run_hc_mix(ly.mlp_hc, h_.as<uint16_t>(), ld_, true, hc_norm_ready));
+      if (mlp_hc_fused) {
+        active_inj = hc_down_.as<uint16_t>() + m_.hc_lowrank;
+        active_ld_inj = ld_lowrank_;
+      } else {
+        TS_RETURN_IF_ERROR(run_hc_mix(ly.mlp_hc, h_.as<uint16_t>(), ld_, true, hc_norm_ready));
+      }
 
       // Shared expert MLP + shared expert gate + router.
       blocks::SwigluArgs sg;
       sg.gate = ly.shared_gate; sg.up = ly.shared_up;
       sg.h = h_.as<uint16_t>(); sg.ldh = ld_; sg.tokens = T;
       sg.y = shared_mlp_.as<uint16_t>(); sg.ldy = ld_shared_ffn_;
-      const bool shared_step = (T == 1 && fuse_shared_gate_router_) || (T == 3 && fuse_shared_gate_router_t3_);
+      const bool shared_step = (T == 1 && fuse_shared_gate_router_) || (T == 3 && fuse_shared_gate_router_t3_) ||
+                               (T == 4 && fuse_shared_gate_router_t4_);
       const bool joint = shared_step && !(ld_ & 7) && ld_router_ >= 257 &&
 #if defined(TWOSTROKE_HAVE_METAL)
                          sg.gate.scales && sg.up.scales && sg.ldh >= 2048 && !(sg.ldh & 15) && sg.ldy >= 512 &&
                          !((reinterpret_cast<uintptr_t>(sg.h) | reinterpret_cast<uintptr_t>(sg.gate.data) |
                             reinterpret_cast<uintptr_t>(sg.up.data) | reinterpret_cast<uintptr_t>(ly.router_sgate.data)) & 15u) &&
 #endif
-                         sg.gate.format == blocks::MatrixFormat::kFP8 &&
-                         sg.up.format == blocks::MatrixFormat::kFP8 && sg.gate.n == 512 && sg.gate.k == 2048 &&
+                         blocks::can_fuse_pair(blocks::FusionOp::kSharedGateRouter, sg.gate, sg.up, arch) &&
+                         sg.gate.n == 512 && sg.gate.k == 2048 &&
                          sg.up.n == 512 && sg.up.k == 2048 && ly.router_sgate.data &&
                          ly.router_sgate.format == blocks::MatrixFormat::kBF16 && ly.router_sgate.n == 257 &&
                          ly.router_sgate.k == 2048;
-#if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA) || defined(TWOSTROKE_HAVE_METAL)
-      if (joint) {
+      const bool fuse = fuse_router_down_ && blocks::fp8_router_down_tokens(T, arch) &&
+                        blocks::can_fuse(blocks::FusionOp::kRouterDown, ly.shared_down, arch) &&
+                        ly.shared_down.n == 2048 && ly.shared_down.k == 512;
+      bool sh_rtr_down_fused = false;
+#if defined(TWOSTROKE_HAVE_HIP)
+      if ((T == 1 || T == 4) && (dev_->info().arch == "gfx1201" || dev_->info().arch == "gfx1151") && joint && fuse &&
+          blocks::can_fuse_pair(blocks::FusionOp::kSharedGateRouterDown, sg.gate, ly.shared_down, arch) &&
+          ly.gate_up.format != blocks::MoeExpertFormat::kNVFP4) {
         blocks::Fp8Args glu;
         glu.w = sg.gate;
         glu.w_up = sg.up;
@@ -1991,16 +2414,40 @@ class Qwen4MoeForward final : public lm::ForwardModel {
         glu.tokens = sg.tokens;
         glu.y = sg.y;
         glu.ldy = sg.ldy;
-        TS_RETURN_IF_ERROR(blocks::fp8_shared_gate_router(s, glu, static_cast<const uint16_t*>(ly.router_sgate.data),
-                                                         router_logits_.as<uint16_t>(), ld_router_));
-      } else
-#endif
-      {
-        TS_RETURN_IF_ERROR(blocks::swiglu(s, sg).with_context("qwen4 shared swiglu"));
+        blocks::Fp8Args down;
+        down.w = ly.shared_down;
+        down.tokens = T;
+        down.x = shared_mlp_.as<uint16_t>();
+        down.ldx = ld_shared_ffn_;
+        down.y = shared_out_.data();
+        down.ldy = ld_;
+        TS_RETURN_IF_ERROR(blocks::fused_shared_gate_router_down(
+            s, glu, static_cast<const uint16_t*>(ly.router_sgate.data),
+            router_logits_.as<uint16_t>(), ld_router_, down,
+            topk_ids_.as<int32_t>(), topk_weights_.as<float>(),
+            m_.norm_topk_prob, sh_rtr_down_fused));
       }
-      const bool fuse = fuse_router_down_ && blocks::fp8_router_down_tokens(T, dev_->info().arch.c_str()) &&
-                        ly.shared_down.format == blocks::MatrixFormat::kFP8 && ly.shared_down.n == 2048 &&
-                        ly.shared_down.k == 512;
+#endif
+      if (!sh_rtr_down_fused) {
+#if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA) || defined(TWOSTROKE_HAVE_METAL)
+        if (joint) {
+          blocks::Fp8Args glu;
+          glu.w = sg.gate;
+          glu.w_up = sg.up;
+          glu.glu = true;
+          glu.x = sg.h;
+          glu.ldx = sg.ldh;
+          glu.tokens = sg.tokens;
+          glu.y = sg.y;
+          glu.ldy = sg.ldy;
+          TS_RETURN_IF_ERROR(blocks::fp8_shared_gate_router(s, glu, static_cast<const uint16_t*>(ly.router_sgate.data),
+                                                           router_logits_.as<uint16_t>(), ld_router_));
+        } else
+#endif
+        {
+          TS_RETURN_IF_ERROR(blocks::swiglu(s, sg).with_context("qwen4 shared swiglu"));
+        }
+      }
       if (!fuse) {
         TS_RETURN_IF_ERROR(run_lin(ly.shared_down, shared_mlp_.as<uint16_t>(), ld_shared_ffn_, shared_out_.data(),
                                    DType::kBF16, ld_, &hc_up_));
@@ -2008,9 +2455,17 @@ class Qwen4MoeForward final : public lm::ForwardModel {
 
       const uint16_t* sgate_ptr = shared_gate_.as<uint16_t>();
       int sgate_ld = ld_sgate_;
-      if (ly.router_sgate.data && T <= 8) {
+      if (ly.router_sgate.data) {
         if (!joint) {
-          if (ly.router_sgate.format == blocks::MatrixFormat::kBF16 && (ly.router_sgate.k & 7) == 0 && (ld_ & 7) == 0) {
+          const bool router_prefill_gfx12 =
+#if defined(TWOSTROKE_HAVE_HIP)
+              (T >= 64 && ly.router_sgate.n == 257 && ly.router_sgate.k == 2048 &&
+               dev_->info().arch.rfind("gfx12", 0) == 0);
+#else
+              false;
+#endif
+          if ((T <= 8 || router_prefill_gfx12) && ly.router_sgate.format == blocks::MatrixFormat::kBF16 &&
+              (ly.router_sgate.k & 7) == 0 && (ld_ & 7) == 0) {
             TS_RETURN_IF_ERROR(blocks::qwen4_router_sgate_bf16(
                 s, static_cast<const uint16_t*>(ly.router_sgate.data), h_.as<uint16_t>(), ld_,
                 router_logits_.as<uint16_t>(), ld_router_, T, ly.router_sgate.n, ly.router_sgate.k));
@@ -2031,50 +2486,52 @@ class Qwen4MoeForward final : public lm::ForwardModel {
       bool gate_done = false;
 #if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)
       float* clear_accum = nullptr;
-      if (fuse) {
+#endif
+      if (!sh_rtr_down_fused) {
+#if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)
+        if (fuse) {
 #if defined(TWOSTROKE_HAVE_CUDA)
-        if (dev_->info().arch == "sm_120" && T == 3 && ly.gate_up.format == blocks::MoeExpertFormat::kNVFP4 &&
-            ly.down.format == blocks::MoeExpertFormat::kNVFP4 && ly.down.k == 512 && ly.down.n == 2048 &&
-            ly.down.num_experts == 256 && moe_down_accum_.size() >= 3 * 2048 * sizeof(float) &&
-            !(reinterpret_cast<uintptr_t>(moe_scratch_.down_accum) & 15u))
-          clear_accum = moe_scratch_.down_accum;
+          if (dev_->info().arch == "sm_120" && T == 3 && ly.gate_up.format == blocks::MoeExpertFormat::kNVFP4 &&
+              ly.down.format == blocks::MoeExpertFormat::kNVFP4 && ly.down.k == 512 && ly.down.n == 2048 &&
+              ly.down.num_experts == 256 && moe_down_accum_.size() >= 3 * 2048 * sizeof(float) &&
+              !(reinterpret_cast<uintptr_t>(moe_scratch_.down_accum) & 15u))
+            clear_accum = moe_scratch_.down_accum;
 #endif
-        blocks::Fp8Args down;
-        down.w = ly.shared_down;
-        down.tokens = T;
-        down.x = shared_mlp_.as<uint16_t>();
-        down.ldx = ld_shared_ffn_;
-        down.y = shared_out_.data();
-        down.ldy = ld_;
+          blocks::Fp8Args down;
+          down.w = ly.shared_down;
+          down.tokens = T;
+          down.x = shared_mlp_.as<uint16_t>();
+          down.ldx = ld_shared_ffn_;
+          down.y = shared_out_.data();
+          down.ldy = ld_;
 #if defined(TWOSTROKE_HAVE_HIP)
-        if (T == 4 && m_.moe_ffn == 512 && a.save_steps && a.save_max_steps == 3 && !a.step.decode && a.step.rows == 1) {
-          TS_RETURN_IF_ERROR(blocks::try_moe_verify_router_gate(
-              s, down, router_logits_.as<uint16_t>(), ld_router_, topk_ids_.as<int32_t>(), topk_weights_.as<float>(),
-              m_.norm_topk_prob, h_.as<uint16_t>(), ld_, ly.gate_up, moe_act_.as<uint16_t>(), moe_scratch_, gate_done));
-        }
-        // HC injection has consumed sub_out_. The next writer is moe_down_combine on this stream.
-        if (T == 1 && ld_ >= 2048 && !(ld_ & 7) && sub_out_.size() >= 2048 * sizeof(uint16_t)) {
-          TS_RETURN_IF_ERROR(blocks::try_moe_router_gate(
-              s, down, router_logits_.as<uint16_t>(), ld_router_, topk_ids_.as<int32_t>(), topk_weights_.as<float>(),
-              m_.norm_topk_prob, h_.as<uint16_t>(), ly.gate_up, moe_act_.as<uint16_t>(), sub_out_.as<uint16_t>(),
-              gate_done));
-        }
+          if (down.w.format == blocks::MatrixFormat::kFP8 &&
+              T == 4 && m_.moe_ffn == 512 && a.save_steps && a.save_max_steps == 3 && !a.step.decode && a.step.rows == 1) {
+            TS_RETURN_IF_ERROR(blocks::try_moe_verify_router_gate(
+                s, down, router_logits_.as<uint16_t>(), ld_router_, topk_ids_.as<int32_t>(), topk_weights_.as<float>(),
+                m_.norm_topk_prob, h_.as<uint16_t>(), ld_, ly.gate_up, moe_act_.as<uint16_t>(), moe_scratch_, gate_done));
+          }
+          // HC injection has consumed sub_out_. The next writer is moe_down_combine on this stream.
+          if (down.w.format == blocks::MatrixFormat::kFP8 &&
+              T == 1 && ld_ >= 2048 && !(ld_ & 7) && sub_out_.size() >= 2048 * sizeof(uint16_t)) {
+            TS_RETURN_IF_ERROR(blocks::try_moe_router_gate(
+                s, down, router_logits_.as<uint16_t>(), ld_router_, topk_ids_.as<int32_t>(), topk_weights_.as<float>(),
+                m_.norm_topk_prob, h_.as<uint16_t>(), ly.gate_up, moe_act_.as<uint16_t>(), sub_out_.as<uint16_t>(),
+                gate_done));
+          }
 #endif
-        if (!gate_done) {
-          TS_RETURN_IF_ERROR(blocks::fp8_router_down(s, down, router_logits_.as<uint16_t>(), ld_router_,
-                                                     topk_ids_.as<int32_t>(), topk_weights_.as<float>(),
-                                                     m_.norm_topk_prob, clear_accum));
-        }
-      } else
+          if (!gate_done) {
+            TS_RETURN_IF_ERROR(blocks::fp8_router_down(s, down, router_logits_.as<uint16_t>(), ld_router_,
+                                                       topk_ids_.as<int32_t>(), topk_weights_.as<float>(),
+                                                       m_.norm_topk_prob, clear_accum));
+          }
+        } else
 #endif
-      {
-        TS_RETURN_IF_ERROR(blocks::moe_topk(s, router_logits_.as<uint16_t>(), ld_router_, topk_ids_.as<int32_t>(),
-                                                  topk_weights_.as<float>(), T, m_.num_experts, m_.top_k,
-                                                  m_.norm_topk_prob));
-      }
-      if (!gate_done) {
-        TS_RETURN_IF_ERROR(blocks::moe_gate_up_silu(s, h_.as<uint16_t>(), ld_, ly.gate_up, topk_ids_.as<int32_t>(),
-                                                  moe_act_.as<uint16_t>(), T, m_.top_k, &moe_scratch_));
+        {
+          TS_RETURN_IF_ERROR(blocks::moe_topk(s, router_logits_.as<uint16_t>(), ld_router_, topk_ids_.as<int32_t>(),
+                                                    topk_weights_.as<float>(), T, m_.num_experts, m_.top_k,
+                                                    m_.norm_topk_prob));
+        }
       }
       const uint16_t* next_norm = nullptr;
       if (l + 1 < m_.layers.size()) {
@@ -2084,25 +2541,77 @@ class Qwen4MoeForward final : public lm::ForwardModel {
       }
 #if defined(TWOSTROKE_HAVE_CUDA)
       bool deferred_finalize = false;
-      const bool request_finalize =
-          dev_->info().arch == "sm_120" && T == 3 && next_norm && m_.hc_count == 4 && m_.width == 2048 &&
-          active_inj && active_ld_inj >= 4 && hyper_.valid() && hc_norm_.valid() && sub_out_.valid() &&
-          shared_out_.valid() && moe_scratch_.down_accum && sgate_ptr && sgate_ld > 0 &&
-          !((reinterpret_cast<uintptr_t>(active_inj) | reinterpret_cast<uintptr_t>(sgate_ptr)) & 1u) &&
-          hyper_.size() >= 3 * 4 * 2048 * sizeof(uint16_t) && hc_norm_.size() >= 3 * 4 * 2048 * sizeof(uint16_t) &&
-          shared_out_.size() >= 3 * static_cast<size_t>(ld_) * sizeof(uint16_t) &&
-          moe_down_accum_.size() >= 3 * 2048 * sizeof(float) &&
-          !((reinterpret_cast<uintptr_t>(next_norm) | reinterpret_cast<uintptr_t>(hyper_.data()) |
-             reinterpret_cast<uintptr_t>(hc_norm_.data())) & 15u);
 #endif
-      TS_RETURN_IF_ERROR(blocks::moe_down_combine(
-          s, moe_act_.as<uint16_t>(), ly.down, topk_ids_.as<int32_t>(), topk_weights_.as<float>(),
-          shared_out_.as<uint16_t>(), ld_, sgate_ptr, sgate_ld, sub_out_.as<uint16_t>(), ld_, T, m_.top_k,
-#if defined(TWOSTROKE_HAVE_CUDA)
-          &moe_scratch_, request_finalize ? &deferred_finalize : nullptr, clear_accum));
+      bool octane_hc_fused = false;
+      if (!gate_done && ly.gate_up.format == blocks::MoeExpertFormat::kOctane &&
+          ly.down.format == blocks::MoeExpertFormat::kOctane) {
+#if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)
+        blocks::OctaneHcInjectArgs hc_inj{};
+        const blocks::OctaneHcInjectArgs* hc_inj_ptr = nullptr;
+        const bool t1_hc_fuse =
+#if defined(TWOSTROKE_HAVE_HIP)
+            (T == 1 && dev_->info().arch.rfind("gfx12", 0) == 0 && m_.top_k <= 32 &&
+             ly.gate_up.k == 2048 && ly.gate_up.n <= 2048 && (ly.gate_up.n & (ly.gate_up.n - 1)) == 0 &&
+             ly.down.k <= 2048 && (ly.down.k & (ly.down.k - 1)) == 0);
+#elif defined(TWOSTROKE_HAVE_CUDA)
+            (T == 1 && m_.top_k <= 32 &&
+             ly.gate_up.k == 2048 && ly.gate_up.n <= 2048 && (ly.gate_up.n & (ly.gate_up.n - 1)) == 0 &&
+             ly.down.k <= 2048 && (ly.down.k & (ly.down.k - 1)) == 0);
 #else
-          &moe_scratch_));
+            false;
 #endif
+        if (((T >= 2 && T <= 8) || t1_hc_fuse) && next_norm != nullptr && m_.hc_count == 4 && m_.width == 2048 &&
+            ly.down.n == 2048 &&
+            active_inj != nullptr && active_ld_inj >= 4 && hyper_.valid() && hc_norm_.valid() &&
+            ((reinterpret_cast<uintptr_t>(hyper_.data()) | reinterpret_cast<uintptr_t>(next_norm) |
+              reinterpret_cast<uintptr_t>(hc_norm_.data())) & 15u) == 0u &&
+            (!shared_out_.valid() ||
+             ((reinterpret_cast<uintptr_t>(shared_out_.data()) & 15u) == 0u && (ld_ & 7) == 0))) {
+          hc_inj.hyper = hyper_.as<uint16_t>();
+          hc_inj.inject_logits = active_inj;
+          hc_inj.ld_inj = active_ld_inj;
+          hc_inj.next_gain = next_norm;
+          hc_inj.hc_norm_out = hc_norm_.as<uint16_t>();
+          hc_inj.eps = static_cast<float>(m_.rms_eps);
+          hc_inj.gain_bias = 1.0f;
+          hc_inj_ptr = &hc_inj;
+          octane_hc_fused = true;
+        }
+        TS_RETURN_IF_ERROR(blocks::octane_moe_ffn(
+            s, h_.as<uint16_t>(), ld_, ly.gate_up, ly.down, topk_ids_.as<int32_t>(), topk_weights_.as<float>(),
+            shared_out_.as<uint16_t>(), ld_, sgate_ptr, sgate_ld, sub_out_.as<uint16_t>(), ld_, T, m_.top_k,
+            hc_inj_ptr));
+#else
+        TS_RETURN_IF_ERROR(blocks::octane_moe_ffn(
+            s, h_.as<uint16_t>(), ld_, ly.gate_up, ly.down, topk_ids_.as<int32_t>(), topk_weights_.as<float>(),
+            shared_out_.as<uint16_t>(), ld_, sgate_ptr, sgate_ld, sub_out_.as<uint16_t>(), ld_, T, m_.top_k));
+#endif
+      } else {
+        if (!gate_done) {
+          TS_RETURN_IF_ERROR(blocks::moe_gate_up_silu(s, h_.as<uint16_t>(), ld_, ly.gate_up, topk_ids_.as<int32_t>(),
+                                                    moe_act_.as<uint16_t>(), T, m_.top_k, &moe_scratch_));
+        }
+#if defined(TWOSTROKE_HAVE_CUDA)
+        const bool request_finalize =
+            dev_->info().arch == "sm_120" && T == 3 && next_norm && m_.hc_count == 4 && m_.width == 2048 &&
+            active_inj && active_ld_inj >= 4 && hyper_.valid() && hc_norm_.valid() && sub_out_.valid() &&
+            shared_out_.valid() && moe_scratch_.down_accum && sgate_ptr && sgate_ld > 0 &&
+            !((reinterpret_cast<uintptr_t>(active_inj) | reinterpret_cast<uintptr_t>(sgate_ptr)) & 1u) &&
+            hyper_.size() >= 3 * 4 * 2048 * sizeof(uint16_t) && hc_norm_.size() >= 3 * 4 * 2048 * sizeof(uint16_t) &&
+            shared_out_.size() >= 3 * static_cast<size_t>(ld_) * sizeof(uint16_t) &&
+            moe_down_accum_.size() >= 3 * 2048 * sizeof(float) &&
+            !((reinterpret_cast<uintptr_t>(next_norm) | reinterpret_cast<uintptr_t>(hyper_.data()) |
+               reinterpret_cast<uintptr_t>(hc_norm_.data())) & 15u);
+#endif
+        TS_RETURN_IF_ERROR(blocks::moe_down_combine(
+            s, moe_act_.as<uint16_t>(), ly.down, topk_ids_.as<int32_t>(), topk_weights_.as<float>(),
+            shared_out_.as<uint16_t>(), ld_, sgate_ptr, sgate_ld, sub_out_.as<uint16_t>(), ld_, T, m_.top_k,
+#if defined(TWOSTROKE_HAVE_CUDA)
+            &moe_scratch_, request_finalize ? &deferred_finalize : nullptr, clear_accum));
+#else
+            &moe_scratch_));
+#endif
+      }
 #if defined(TWOSTROKE_HAVE_CUDA)
       if (deferred_finalize) {
         TS_RETURN_IF_ERROR(blocks::qwen4_moe_finalize_hc(
@@ -2111,10 +2620,21 @@ class Qwen4MoeForward final : public lm::ForwardModel {
         hc_norm_ready = true;
       } else
 #endif
-      {
+      if (octane_hc_fused) {
+        hc_norm_ready = true;
+        hc_norm_fp8_ready = false;
+#if defined(TWOSTROKE_HAVE_HIP)
+        prefetched_hc = nullptr;
+#endif
+      } else {
         const HcWeights* next = nullptr;
-        if (next_norm && l + 1 < m_.layers.size() && !(state_only && !m_.mtp.present && l + 2 == m_.layers.size()))
-          next = &m_.layers[l + 1].attn_hc;
+        if (next_norm) {
+          if (l + 1 < m_.layers.size()) {
+            if (!(state_only && !m_.mtp.present && l + 2 == m_.layers.size())) next = &m_.layers[l + 1].attn_hc;
+          } else {
+            next = &m_.final_mixer;
+          }
+        }
         TS_RETURN_IF_ERROR(run_hc_inject(next_norm, next));
       }
       TS_RETURN_IF_ERROR(finish_layer(l));
@@ -2127,11 +2647,17 @@ class Qwen4MoeForward final : public lm::ForwardModel {
     if (trim_final) {
       const int B = a.step.rows;
       if (B > limits_.max_rows) return invalid_argument("qwen4: head of %d rows", B);
+#if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)
+      TS_RETURN_IF_ERROR(blocks::qwen4_gather_grouped_rmsnorm(
+          s, hyper_.as<uint16_t>(), a.step.row_logit, limits_.max_tokens, m_.final_mixer.hc_norm,
+          hc_norm_.as<uint16_t>(), B, m_.hc_count, m_.width, static_cast<float>(m_.rms_eps), 1.0f));
+#else
       TS_RETURN_IF_ERROR(blocks::qwen4_gather_bf16_rows(s, hyper_.as<uint16_t>(), a.step.row_logit,
                                                         hc_up_.as<uint16_t>(), B, hc_dim_, limits_.max_tokens));
       TS_RETURN_IF_ERROR(blocks::qwen4_grouped_rmsnorm(s, hc_up_.as<uint16_t>(), m_.final_mixer.hc_norm,
                                                        hc_norm_.as<uint16_t>(), B, m_.hc_count, m_.width,
                                                        static_cast<float>(m_.rms_eps), 1.0f));
+#endif
       blocks::LinearArgs ld_args;
       ld_args.w = m_.final_mixer.down;
       ld_args.x = hc_norm_.as<uint16_t>();
@@ -2142,21 +2668,15 @@ class Qwen4MoeForward final : public lm::ForwardModel {
       ld_args.ldy = m_.hc_lowrank;
       ld_args.residual = nullptr;
       TS_RETURN_IF_ERROR(blocks::linear(s, ld_args));
-      const bool use_fused_final_bf16 =
-          (m_.final_mixer.up.format == blocks::MatrixFormat::kBF16 && B <= 8 && m_.hc_lowrank <= 512);
-      const bool use_fused_final_fp8 =
-          (m_.final_mixer.up.format == blocks::MatrixFormat::kFP8 && B <= 8 && m_.hc_lowrank <= 512);
-      if (use_fused_final_bf16) {
-        TS_RETURN_IF_ERROR(blocks::qwen4_hc_silu_up_mix(s, hc_norm_.as<uint16_t>(), hc_down_.as<uint16_t>(),
-                                                        m_.hc_lowrank,
-                                                        static_cast<const uint16_t*>(m_.final_mixer.up.data),
-                                                        head_h_.as<uint16_t>(), ld_, B, m_.hc_count, m_.width,
-                                                        m_.hc_lowrank));
-      } else if (use_fused_final_fp8) {
-        TS_RETURN_IF_ERROR(blocks::qwen4_hc_silu_up_mix_fp8(s, hc_norm_.as<uint16_t>(), hc_down_.as<uint16_t>(),
-                                                            m_.hc_lowrank, m_.final_mixer.up, head_h_.as<uint16_t>(),
-                                                            ld_, B, m_.hc_count, m_.width, m_.hc_lowrank));
-      } else {
+      bool final_up_mix_fused = false;
+      if (B <= 8 && m_.hc_lowrank <= 512 &&
+          blocks::can_fuse(blocks::FusionOp::kHcSiluUpMix, m_.final_mixer.up, arch)) {
+        TS_RETURN_IF_ERROR(blocks::fused_hc_silu_up_mix(s, hc_norm_.as<uint16_t>(), hc_down_.as<uint16_t>(),
+                                                        m_.hc_lowrank, m_.final_mixer.up, head_h_.as<uint16_t>(),
+                                                        ld_, B, m_.hc_count, m_.width, m_.hc_lowrank,
+                                                        final_up_mix_fused));
+      }
+      if (!final_up_mix_fused) {
         TS_RETURN_IF_ERROR(blocks::qwen4_silu_scale_inplace(s, hc_down_.as<uint16_t>(), B * m_.hc_lowrank,
                                                             1.0f / static_cast<float>(m_.hc_count)));
         blocks::LinearArgs lu_args;
@@ -2183,7 +2703,8 @@ class Qwen4MoeForward final : public lm::ForwardModel {
       la.y_type = DType::kF32;
       la.ldy = ld_logits_;
       la.residual = nullptr;
-      return blocks::linear(s, la).with_context("qwen4 lm_head");
+      TS_RETURN_IF_ERROR(blocks::linear(s, la).with_context("qwen4 lm_head"));
+      return Status::ok();
     }
 
     TS_RETURN_IF_ERROR(run_hc_mix(m_.final_mixer, x_.as<uint16_t>(), ld_, false, hc_norm_ready));
@@ -2284,26 +2805,30 @@ class Qwen4MoeForward final : public lm::ForwardModel {
                                                      static_cast<float>(m_.rms_eps), 1.0f));
     TS_RETURN_IF_ERROR(run_lin_n(m_.mtp.fc_hidden, hc_norm_.as<uint16_t>(), m_.width, hc_up_.data(), DType::kBF16,
                                  m_.width, T * m_.hc_count));
-    TS_RETURN_IF_ERROR(blocks::qwen4_hc_add_broadcast(s, hc_up_.as<uint16_t>(), sub_out_.as<uint16_t>(), ld_, T,
-                                                      m_.hc_count, m_.width));
-
     // 3. MTP attention mixer and KV projection for future drafts.
+    const char* arch = dev_->info().arch.c_str();
     const Qwen4Layer& ly = m_.mtp.layer;
     const HcWeights& hc = ly.attn_hc;
+#if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)
+    TS_RETURN_IF_ERROR(blocks::qwen4_hc_add_broadcast_rmsnorm(
+        s, hc_up_.as<uint16_t>(), sub_out_.as<uint16_t>(), ld_, hc.hc_norm, hc_norm_.as<uint16_t>(), T, m_.hc_count,
+        m_.width, static_cast<float>(m_.rms_eps), 1.0f));
+#else
+    TS_RETURN_IF_ERROR(blocks::qwen4_hc_add_broadcast(s, hc_up_.as<uint16_t>(), sub_out_.as<uint16_t>(), ld_, T,
+                                                      m_.hc_count, m_.width));
     TS_RETURN_IF_ERROR(blocks::qwen4_grouped_rmsnorm(s, hc_up_.as<uint16_t>(), hc.hc_norm, hc_norm_.as<uint16_t>(), T,
                                                      m_.hc_count, m_.width, static_cast<float>(m_.rms_eps), 1.0f));
+#endif
     TS_RETURN_IF_ERROR(run_lin_n(hc.down, hc_norm_.as<uint16_t>(), hc_dim_, hc_down_.data(), DType::kBF16,
                                  m_.hc_lowrank, T));
-    if (hc.up.format == blocks::MatrixFormat::kBF16 && T <= 8 && m_.hc_lowrank <= 512) {
-      TS_RETURN_IF_ERROR(blocks::qwen4_hc_silu_up_mix(s, hc_norm_.as<uint16_t>(), hc_down_.as<uint16_t>(),
-                                                      m_.hc_lowrank, static_cast<const uint16_t*>(hc.up.data),
-                                                      h_.as<uint16_t>(), ld_, T, m_.hc_count, m_.width,
-                                                      m_.hc_lowrank));
-    } else if (hc.up.format == blocks::MatrixFormat::kFP8 && T <= 8 && m_.hc_lowrank <= 512) {
-      TS_RETURN_IF_ERROR(blocks::qwen4_hc_silu_up_mix_fp8(s, hc_norm_.as<uint16_t>(), hc_down_.as<uint16_t>(),
-                                                          m_.hc_lowrank, hc.up, h_.as<uint16_t>(), ld_, T, m_.hc_count,
-                                                          m_.width, m_.hc_lowrank));
-    } else {
+    bool up_mix_fused = false;
+    if (T <= 8 && m_.hc_lowrank <= 512 &&
+        blocks::can_fuse(blocks::FusionOp::kHcSiluUpMix, hc.up, arch)) {
+      TS_RETURN_IF_ERROR(blocks::fused_hc_silu_up_mix(s, hc_norm_.as<uint16_t>(), hc_down_.as<uint16_t>(),
+                                                      m_.hc_lowrank, hc.up, h_.as<uint16_t>(), ld_, T, m_.hc_count,
+                                                      m_.width, m_.hc_lowrank, up_mix_fused));
+    }
+    if (!up_mix_fused) {
       TS_RETURN_IF_ERROR(blocks::qwen4_silu_scale_inplace(s, hc_down_.as<uint16_t>(), T * m_.hc_lowrank,
                                                           1.0f / static_cast<float>(m_.hc_count)));
       TS_RETURN_IF_ERROR(run_lin_n(hc.up, hc_down_.as<uint16_t>(), m_.hc_lowrank, hc_up_.data(), DType::kBF16, hc_dim_,
@@ -2361,21 +2886,57 @@ class Qwen4MoeForward final : public lm::ForwardModel {
                                  ld_, B));
 
     // 2. Gather 4-stream prev hidden (from last_hyper_[row_seq[b]] on draft 0, else previous mtp_hyper_)
-    //    -> grouped RMSNorm -> fc_hidden per stream -> broadcast-add mtp_e_proj_.
+    //    -> grouped RMSNorm -> fc_hidden per stream -> broadcast-add mtp_e_proj_ (+ attn hc_norm).
     if (a.use_last_hidden) {
+#if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)
+      TS_RETURN_IF_ERROR(blocks::qwen4_gather_grouped_rmsnorm(
+          s, last_hyper_.as<uint16_t>(), a.step.row_seq, limits_.max_seqs, m_.mtp.pre_fc_norm_hidden,
+          hc_norm_.as<uint16_t>(), B, m_.hc_count, m_.width, static_cast<float>(m_.rms_eps), 1.0f));
+#else
       TS_RETURN_IF_ERROR(blocks::qwen4_gather_bf16_rows(s, last_hyper_.as<uint16_t>(), a.step.row_seq,
                                                         mtp_hyper_.as<uint16_t>(), B, hc_dim_, limits_.max_seqs));
+      TS_RETURN_IF_ERROR(blocks::qwen4_grouped_rmsnorm(s, mtp_hyper_.as<uint16_t>(), m_.mtp.pre_fc_norm_hidden,
+                                                       hc_norm_.as<uint16_t>(), B, m_.hc_count, m_.width,
+                                                       static_cast<float>(m_.rms_eps), 1.0f));
+#endif
+    } else {
+      TS_RETURN_IF_ERROR(blocks::qwen4_grouped_rmsnorm(s, mtp_hyper_.as<uint16_t>(), m_.mtp.pre_fc_norm_hidden,
+                                                       hc_norm_.as<uint16_t>(), B, m_.hc_count, m_.width,
+                                                       static_cast<float>(m_.rms_eps), 1.0f));
     }
-    TS_RETURN_IF_ERROR(blocks::qwen4_grouped_rmsnorm(s, mtp_hyper_.as<uint16_t>(), m_.mtp.pre_fc_norm_hidden,
-                                                     hc_norm_.as<uint16_t>(), B, m_.hc_count, m_.width,
-                                                     static_cast<float>(m_.rms_eps), 1.0f));
     TS_RETURN_IF_ERROR(run_lin_n(m_.mtp.fc_hidden, hc_norm_.as<uint16_t>(), m_.width, mtp_hyper_.data(), DType::kBF16,
                                  m_.width, B * m_.hc_count));
-    TS_RETURN_IF_ERROR(blocks::qwen4_hc_add_broadcast(s, mtp_hyper_.as<uint16_t>(), mtp_e_proj_.as<uint16_t>(), ld_, B,
-                                                      m_.hc_count, m_.width));
 
+    const char* arch = dev_->info().arch.c_str();
+    const Qwen4Layer& ly = m_.mtp.layer;
     const uint16_t* active_inj = hc_inj_.as<uint16_t>();
     int active_ld_inj = ld_inj_;
+#if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)
+    const void* prefetched_hc = nullptr;
+#endif
+    bool mtp_norm_ready = false;
+#if defined(TWOSTROKE_HAVE_HIP)
+    if (packed_hc_ && B == 1 && ly.attn_hc.down_inject.data != nullptr &&
+        ly.attn_hc.up.format == blocks::MatrixFormat::kFP8 && ly.attn_hc.up.n == 8192 && ly.attn_hc.up.k == 256 &&
+        ly.attn_hc.up.data && !(reinterpret_cast<uintptr_t>(ly.attn_hc.up.data) & 15u)) {
+      TS_RETURN_IF_ERROR(blocks::qwen4_hc_add_broadcast_rmsnorm(
+          s, mtp_hyper_.as<uint16_t>(), mtp_e_proj_.as<uint16_t>(), ld_, ly.attn_hc.hc_norm, hc_norm_.as<uint16_t>(), B,
+          m_.hc_count, m_.width, static_cast<float>(m_.rms_eps), 1.0f, &ly.attn_hc.down_inject, prefetched_hc));
+    } else {
+      TS_RETURN_IF_ERROR(blocks::qwen4_hc_add_broadcast_rmsnorm(
+          s, mtp_hyper_.as<uint16_t>(), mtp_e_proj_.as<uint16_t>(), ld_, ly.attn_hc.hc_norm, hc_norm_.as<uint16_t>(), B,
+          m_.hc_count, m_.width, static_cast<float>(m_.rms_eps), 1.0f));
+    }
+    mtp_norm_ready = true;
+#elif defined(TWOSTROKE_HAVE_CUDA)
+    TS_RETURN_IF_ERROR(blocks::qwen4_hc_add_broadcast_rmsnorm(
+        s, mtp_hyper_.as<uint16_t>(), mtp_e_proj_.as<uint16_t>(), ld_, ly.attn_hc.hc_norm, hc_norm_.as<uint16_t>(), B,
+        m_.hc_count, m_.width, static_cast<float>(m_.rms_eps), 1.0f));
+    mtp_norm_ready = true;
+#else
+    TS_RETURN_IF_ERROR(blocks::qwen4_hc_add_broadcast(s, mtp_hyper_.as<uint16_t>(), mtp_e_proj_.as<uint16_t>(), ld_, B,
+                                                      m_.hc_count, m_.width));
+#endif
     auto run_hc_mtp = [&](const HcWeights& hc, uint16_t* mixed_out, int ld_mixed, bool do_inject,
                           bool skip_norm) -> Status {
       if (!skip_norm) {
@@ -2383,17 +2944,32 @@ class Qwen4MoeForward final : public lm::ForwardModel {
                                                          hc_norm_.as<uint16_t>(), B, m_.hc_count, m_.width,
                                                          static_cast<float>(m_.rms_eps), 1.0f));
       }
-      const bool use_fused_up_mix_bf16 = (hc.up.format == blocks::MatrixFormat::kBF16 && B <= 8 && m_.hc_lowrank <= 512);
-      const bool use_fused_up_mix_fp8 = (hc.up.format == blocks::MatrixFormat::kFP8 && B <= 8 && m_.hc_lowrank <= 512);
-      const bool use_fused_up_mix = use_fused_up_mix_bf16 || use_fused_up_mix_fp8;
+      const bool use_fused_up_mix =
+          (B <= 8 && m_.hc_lowrank <= 512 && blocks::can_fuse(blocks::FusionOp::kHcSiluUpMix, hc.up, arch));
       const bool use_down_inject =
-          do_inject && (hc.down_inject.data != nullptr) && (use_fused_up_mix ? (B <= 3) : (B == 1));
+          do_inject && (hc.down_inject.data != nullptr) && (use_fused_up_mix ? (B <= 4) : (B == 1));
       const int ld_down_use = use_down_inject ? ld_lowrank_ : m_.hc_lowrank;
       if (use_down_inject) {
-        TS_RETURN_IF_ERROR(run_lin_n(hc.down_inject, hc_norm_.as<uint16_t>(), hc_dim_, hc_down_.data(), DType::kBF16,
-                                     ld_down_use, B));
         active_inj = hc_down_.as<uint16_t>() + m_.hc_lowrank;
         active_ld_inj = ld_down_use;
+#if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)
+        if (blocks::can_fuse_pair(blocks::FusionOp::kHcPackedMix, hc.down_inject, hc.up, arch) &&
+            m_.hc_lowrank <= 512 && ((B == 1 && packed_hc_) || (B == 3 && packed_hc_t3_))) {
+          blocks::Fp8Args down;
+          down.w = hc.down_inject;
+          down.x = hc_norm_.as<uint16_t>();
+          down.ldx = hc_dim_;
+          down.tokens = B;
+          down.y = hc_down_.data();
+          down.ldy = ld_down_use;
+          bool launched = false;
+          TS_RETURN_IF_ERROR(blocks::fused_hc_packed_mix(s, down, hc.up, mixed_out, ld_mixed, launched,
+                                                         prefetched_hc));
+          if (launched) return Status::ok();
+        }
+#endif
+        TS_RETURN_IF_ERROR(run_lin_n(hc.down_inject, hc_norm_.as<uint16_t>(), hc_dim_, hc_down_.data(), DType::kBF16,
+                                     ld_down_use, B));
       } else {
         TS_RETURN_IF_ERROR(run_lin_n(hc.down, hc_norm_.as<uint16_t>(), hc_dim_, hc_down_.data(), DType::kBF16,
                                      ld_down_use, B));
@@ -2404,14 +2980,12 @@ class Qwen4MoeForward final : public lm::ForwardModel {
           active_ld_inj = ld_inj_;
         }
       }
-      if (use_fused_up_mix_bf16) {
-        return blocks::qwen4_hc_silu_up_mix(s, hc_norm_.as<uint16_t>(), hc_down_.as<uint16_t>(), ld_down_use,
-                                            static_cast<const uint16_t*>(hc.up.data), mixed_out, ld_mixed, B,
-                                            m_.hc_count, m_.width, m_.hc_lowrank);
-      }
-      if (use_fused_up_mix_fp8) {
-        return blocks::qwen4_hc_silu_up_mix_fp8(s, hc_norm_.as<uint16_t>(), hc_down_.as<uint16_t>(), ld_down_use,
-                                                hc.up, mixed_out, ld_mixed, B, m_.hc_count, m_.width, m_.hc_lowrank);
+      if (use_fused_up_mix) {
+        bool launched = false;
+        TS_RETURN_IF_ERROR(blocks::fused_hc_silu_up_mix(s, hc_norm_.as<uint16_t>(), hc_down_.as<uint16_t>(), ld_down_use,
+                                                        hc.up, mixed_out, ld_mixed, B, m_.hc_count, m_.width,
+                                                        m_.hc_lowrank, launched));
+        if (launched) return Status::ok();
       }
       TS_RETURN_IF_ERROR(blocks::qwen4_silu_scale_inplace(s, hc_down_.as<uint16_t>(), B * m_.hc_lowrank,
                                                           1.0f / static_cast<float>(m_.hc_count)));
@@ -2421,10 +2995,24 @@ class Qwen4MoeForward final : public lm::ForwardModel {
                                           m_.hc_count, m_.width);
     };
 
-    bool mtp_norm_ready = false;
-    auto run_hc_inject_mtp = [&](const uint16_t* next_norm) -> Status {
+    auto run_hc_inject_mtp = [&](const uint16_t* next_norm, const HcWeights* next = nullptr) -> Status {
+#if defined(TWOSTROKE_HAVE_HIP)
+      prefetched_hc = nullptr;
+#else
+      (void)next;
+#endif
       if (next_norm) {
         mtp_norm_ready = true;
+#if defined(TWOSTROKE_HAVE_HIP)
+        if (packed_hc_ && B == 1 && next && next->hc_norm == next_norm &&
+            next->up.format == blocks::MatrixFormat::kFP8 && next->up.n == 8192 && next->up.k == 256 &&
+            next->up.data && !(reinterpret_cast<uintptr_t>(next->up.data) & 15u)) {
+          return blocks::qwen4_hc_inject_rmsnorm(s, mtp_hyper_.as<uint16_t>(), sub_out_.as<uint16_t>(), ld_, active_inj,
+                                                 active_ld_inj, next_norm, hc_norm_.as<uint16_t>(), B, m_.hc_count,
+                                                 m_.width, static_cast<float>(m_.rms_eps), 1.0f,
+                                                 &next->down_inject, prefetched_hc);
+        }
+#endif
         return blocks::qwen4_hc_inject_rmsnorm(s, mtp_hyper_.as<uint16_t>(), sub_out_.as<uint16_t>(), ld_, active_inj,
                                                active_ld_inj, next_norm, hc_norm_.as<uint16_t>(), B, m_.hc_count,
                                                m_.width, static_cast<float>(m_.rms_eps), 1.0f);
@@ -2435,8 +3023,7 @@ class Qwen4MoeForward final : public lm::ForwardModel {
     };
 
     // 3. Run 1-layer MTP block (Full Attention on extra KV layer + Sparse MoE + Shared Expert).
-    const Qwen4Layer& ly = m_.mtp.layer;
-    TS_RETURN_IF_ERROR(run_hc_mtp(ly.attn_hc, h_.as<uint16_t>(), ld_, true, false));
+    TS_RETURN_IF_ERROR(run_hc_mtp(ly.attn_hc, h_.as<uint16_t>(), ld_, true, mtp_norm_ready));
     uint16_t* qkv = qkv_.as<uint16_t>();
     const int q_out = ly.q.n;
     const int q_dim = m_.attention.out_width();
@@ -2455,27 +3042,122 @@ class Qwen4MoeForward final : public lm::ForwardModel {
     at.out = att_.as<uint16_t>(); at.out_ld = ld_att_;
     TS_RETURN_IF_ERROR(attention_->run(s, at).with_context("qwen4 mtp attn"));
     TS_RETURN_IF_ERROR(blocks::apply_silu_gate(s, att_.as<uint16_t>(), ld_att_, qkv + q_dim, ld_qkv_, B, q_dim));
-    TS_RETURN_IF_ERROR(run_lin_n(ly.o, att_.as<uint16_t>(), ld_att_, sub_out_.data(), DType::kBF16, ld_, B));
-    TS_RETURN_IF_ERROR(run_hc_inject_mtp(ly.mlp_hc.hc_norm));
+    bool mtp_attn_hc_fused = false;
+#if defined(TWOSTROKE_HAVE_HIP)
+    if ((B == 1 || B == 4) && (dev_->info().arch == "gfx1201" || dev_->info().arch == "gfx1151") &&
+        blocks::can_fuse(blocks::FusionOp::kOutHcInjectRmsnorm, ly.o, arch) &&
+        ly.o.n == 2048 && ly.o.k == 4096 &&
+        ly.mlp_hc.hc_norm != nullptr && active_inj != nullptr && active_ld_inj >= 4 &&
+        m_.hc_count == 4 && m_.width == 2048) {
+      blocks::Fp8Args out_fa;
+      out_fa.w = ly.o;
+      out_fa.x = att_.as<uint16_t>();
+      out_fa.ldx = ld_att_;
+      out_fa.tokens = B;
+      out_fa.y = sub_out_.data();
+      out_fa.y_type = DType::kBF16;
+      out_fa.ldy = ld_;
+      TS_RETURN_IF_ERROR(blocks::fused_out_hc_inject_rmsnorm(
+          s, out_fa, mtp_hyper_.as<uint16_t>(), active_inj, ly.mlp_hc.hc_norm,
+          hc_norm_.as<uint16_t>(), static_cast<float>(m_.rms_eps), 1.0f, mtp_attn_hc_fused, active_ld_inj));
+    }
+#endif
+    if (mtp_attn_hc_fused) {
+      mtp_norm_ready = true;
+#if defined(TWOSTROKE_HAVE_HIP)
+      prefetched_hc = nullptr;
+#endif
+    } else {
+      TS_RETURN_IF_ERROR(run_lin_n(ly.o, att_.as<uint16_t>(), ld_att_, sub_out_.data(), DType::kBF16, ld_, B));
+      TS_RETURN_IF_ERROR(run_hc_inject_mtp(ly.mlp_hc.hc_norm, &ly.mlp_hc));
+    }
 
     TS_RETURN_IF_ERROR(run_hc_mtp(ly.mlp_hc, h_.as<uint16_t>(), ld_, true, mtp_norm_ready));
     blocks::SwigluArgs sg;
     sg.gate = ly.shared_gate; sg.up = ly.shared_up;
     sg.h = h_.as<uint16_t>(); sg.ldh = ld_; sg.tokens = B;
     sg.y = shared_mlp_.as<uint16_t>(); sg.ldy = ld_shared_ffn_;
-    TS_RETURN_IF_ERROR(blocks::swiglu(s, sg).with_context("qwen4 mtp shared swiglu"));
-    TS_RETURN_IF_ERROR(run_lin_n(ly.shared_down, shared_mlp_.as<uint16_t>(), ld_shared_ffn_, shared_out_.data(),
-                                 DType::kBF16, ld_, B));
+    const bool mtp_shared_step = (B == 1 && fuse_shared_gate_router_) || (B == 3 && fuse_shared_gate_router_t3_) ||
+                                 (B == 4 && fuse_shared_gate_router_t4_);
+    const bool mtp_joint = mtp_shared_step && !(ld_ & 7) && ld_router_ >= 257 &&
+#if defined(TWOSTROKE_HAVE_METAL)
+                           sg.gate.scales && sg.up.scales && sg.ldh >= 2048 && !(sg.ldh & 15) && sg.ldy >= 512 &&
+                           !((reinterpret_cast<uintptr_t>(sg.h) | reinterpret_cast<uintptr_t>(sg.gate.data) |
+                              reinterpret_cast<uintptr_t>(sg.up.data) | reinterpret_cast<uintptr_t>(ly.router_sgate.data)) & 15u) &&
+#endif
+                           blocks::can_fuse_pair(blocks::FusionOp::kSharedGateRouter, sg.gate, sg.up, arch) &&
+                           sg.gate.n == 512 && sg.gate.k == 2048 &&
+                           sg.up.n == 512 && sg.up.k == 2048 && ly.router_sgate.data &&
+                           ly.router_sgate.format == blocks::MatrixFormat::kBF16 && ly.router_sgate.n == 257 &&
+                           ly.router_sgate.k == 2048;
+    const bool mtp_fuse_rd = fuse_router_down_ && blocks::fp8_router_down_tokens(B, arch) &&
+                             blocks::can_fuse(blocks::FusionOp::kRouterDown, ly.shared_down, arch) &&
+                             ly.shared_down.n == 2048 && ly.shared_down.k == 512;
+    bool mtp_sh_rtr_down_fused = false;
+#if defined(TWOSTROKE_HAVE_HIP)
+    if ((B == 1 || B == 4) && (dev_->info().arch == "gfx1201" || dev_->info().arch == "gfx1151") && mtp_joint &&
+        mtp_fuse_rd &&
+        blocks::can_fuse_pair(blocks::FusionOp::kSharedGateRouterDown, sg.gate, ly.shared_down, arch) &&
+        ly.gate_up.format != blocks::MoeExpertFormat::kNVFP4) {
+      blocks::Fp8Args glu;
+      glu.w = sg.gate;
+      glu.w_up = sg.up;
+      glu.glu = true;
+      glu.x = sg.h;
+      glu.ldx = sg.ldh;
+      glu.tokens = sg.tokens;
+      glu.y = sg.y;
+      glu.ldy = sg.ldy;
+      blocks::Fp8Args down;
+      down.w = ly.shared_down;
+      down.tokens = B;
+      down.x = shared_mlp_.as<uint16_t>();
+      down.ldx = ld_shared_ffn_;
+      down.y = shared_out_.data();
+      down.ldy = ld_;
+      TS_RETURN_IF_ERROR(blocks::fused_shared_gate_router_down(
+          s, glu, static_cast<const uint16_t*>(ly.router_sgate.data),
+          router_logits_.as<uint16_t>(), ld_router_, down,
+          topk_ids_.as<int32_t>(), topk_weights_.as<float>(),
+          m_.norm_topk_prob, mtp_sh_rtr_down_fused));
+    }
+#endif
+    if (!mtp_sh_rtr_down_fused) {
+#if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA) || defined(TWOSTROKE_HAVE_METAL)
+      if (mtp_joint) {
+        blocks::Fp8Args glu;
+        glu.w = sg.gate;
+        glu.w_up = sg.up;
+        glu.glu = true;
+        glu.x = sg.h;
+        glu.ldx = sg.ldh;
+        glu.tokens = sg.tokens;
+        glu.y = sg.y;
+        glu.ldy = sg.ldy;
+        TS_RETURN_IF_ERROR(blocks::fp8_shared_gate_router(s, glu, static_cast<const uint16_t*>(ly.router_sgate.data),
+                                                         router_logits_.as<uint16_t>(), ld_router_));
+      } else
+#endif
+      {
+        TS_RETURN_IF_ERROR(blocks::swiglu(s, sg).with_context("qwen4 mtp shared swiglu"));
+      }
+    }
+    if (!mtp_fuse_rd) {
+      TS_RETURN_IF_ERROR(run_lin_n(ly.shared_down, shared_mlp_.as<uint16_t>(), ld_shared_ffn_, shared_out_.data(),
+                                   DType::kBF16, ld_, B));
+    }
     const uint16_t* sgate_ptr = shared_gate_.as<uint16_t>();
     int sgate_ld = ld_sgate_;
     if (ly.router_sgate.data && B <= 8) {
-      if (ly.router_sgate.format == blocks::MatrixFormat::kBF16 && (ly.router_sgate.k & 7) == 0 && (ld_ & 7) == 0) {
-        TS_RETURN_IF_ERROR(blocks::qwen4_router_sgate_bf16(
-            s, static_cast<const uint16_t*>(ly.router_sgate.data), h_.as<uint16_t>(), ld_,
-            router_logits_.as<uint16_t>(), ld_router_, B, ly.router_sgate.n, ly.router_sgate.k));
-      } else {
-        TS_RETURN_IF_ERROR(
-            run_lin_n(ly.router_sgate, h_.as<uint16_t>(), ld_, router_logits_.data(), DType::kBF16, ld_router_, B));
+      if (!mtp_joint) {
+        if (ly.router_sgate.format == blocks::MatrixFormat::kBF16 && (ly.router_sgate.k & 7) == 0 && (ld_ & 7) == 0) {
+          TS_RETURN_IF_ERROR(blocks::qwen4_router_sgate_bf16(
+              s, static_cast<const uint16_t*>(ly.router_sgate.data), h_.as<uint16_t>(), ld_,
+              router_logits_.as<uint16_t>(), ld_router_, B, ly.router_sgate.n, ly.router_sgate.k));
+        } else {
+          TS_RETURN_IF_ERROR(
+              run_lin_n(ly.router_sgate, h_.as<uint16_t>(), ld_, router_logits_.data(), DType::kBF16, ld_router_, B));
+        }
       }
       sgate_ptr = router_logits_.as<uint16_t>() + m_.num_experts;
       sgate_ld = ld_router_;
@@ -2484,24 +3166,96 @@ class Qwen4MoeForward final : public lm::ForwardModel {
                                    ld_sgate_, B));
       TS_RETURN_IF_ERROR(run_lin_n(ly.router, h_.as<uint16_t>(), ld_, router_logits_.data(), DType::kBF16, ld_router_, B));
     }
-    TS_RETURN_IF_ERROR(blocks::moe_topk(s, router_logits_.as<uint16_t>(), ld_router_, topk_ids_.as<int32_t>(),
-                                              topk_weights_.as<float>(), B, m_.num_experts, m_.top_k,
-                                              m_.norm_topk_prob));
-    TS_RETURN_IF_ERROR(blocks::moe_gate_up_silu(s, h_.as<uint16_t>(), ld_, ly.gate_up, topk_ids_.as<int32_t>(),
-                                                      moe_act_.as<uint16_t>(), B, m_.top_k, &moe_scratch_));
-    TS_RETURN_IF_ERROR(blocks::moe_down_combine(
-        s, moe_act_.as<uint16_t>(), ly.down, topk_ids_.as<int32_t>(), topk_weights_.as<float>(),
-        shared_out_.as<uint16_t>(), ld_, sgate_ptr, sgate_ld, sub_out_.as<uint16_t>(), ld_, B, m_.top_k,
-        &moe_scratch_));
-    TS_RETURN_IF_ERROR(run_hc_inject_mtp(m_.mtp.final_mixer.hc_norm));
+    if (!mtp_sh_rtr_down_fused) {
+#if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)
+      if (mtp_fuse_rd) {
+        blocks::Fp8Args down;
+        down.w = ly.shared_down;
+        down.tokens = B;
+        down.x = shared_mlp_.as<uint16_t>();
+        down.ldx = ld_shared_ffn_;
+        down.y = shared_out_.data();
+        down.ldy = ld_;
+        TS_RETURN_IF_ERROR(blocks::fp8_router_down(s, down, router_logits_.as<uint16_t>(), ld_router_,
+                                                   topk_ids_.as<int32_t>(), topk_weights_.as<float>(),
+                                                   m_.norm_topk_prob, nullptr));
+      } else
+#endif
+      {
+        TS_RETURN_IF_ERROR(blocks::moe_topk(s, router_logits_.as<uint16_t>(), ld_router_, topk_ids_.as<int32_t>(),
+                                                  topk_weights_.as<float>(), B, m_.num_experts, m_.top_k,
+                                                  m_.norm_topk_prob));
+      }
+    }
+    bool mtp_octane_hc_fused = false;
+    if (ly.gate_up.format == blocks::MoeExpertFormat::kOctane &&
+        ly.down.format == blocks::MoeExpertFormat::kOctane) {
+#if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)
+      blocks::OctaneHcInjectArgs hc_inj{};
+      const blocks::OctaneHcInjectArgs* hc_inj_ptr = nullptr;
+      const uint16_t* final_norm = m_.mtp.final_mixer.hc_norm;
+      const bool mtp_t1_hc_fuse =
+#if defined(TWOSTROKE_HAVE_HIP)
+          (B == 1 && dev_->info().arch.rfind("gfx12", 0) == 0 && m_.top_k <= 32 &&
+           ly.gate_up.k == 2048 && ly.gate_up.n <= 2048 && (ly.gate_up.n & (ly.gate_up.n - 1)) == 0 &&
+           ly.down.k <= 2048 && (ly.down.k & (ly.down.k - 1)) == 0);
+#elif defined(TWOSTROKE_HAVE_CUDA)
+          (B == 1 && m_.top_k <= 32 &&
+           ly.gate_up.k == 2048 && ly.gate_up.n <= 2048 && (ly.gate_up.n & (ly.gate_up.n - 1)) == 0 &&
+           ly.down.k <= 2048 && (ly.down.k & (ly.down.k - 1)) == 0);
+#else
+          false;
+#endif
+      if (((B >= 2 && B <= 6) || mtp_t1_hc_fuse) && final_norm != nullptr && m_.hc_count == 4 && m_.width == 2048 &&
+          ly.down.n == 2048 &&
+          active_inj != nullptr && active_ld_inj >= 4 && mtp_hyper_.valid() && hc_norm_.valid() &&
+          ((reinterpret_cast<uintptr_t>(mtp_hyper_.data()) | reinterpret_cast<uintptr_t>(final_norm) |
+            reinterpret_cast<uintptr_t>(hc_norm_.data())) & 15u) == 0u &&
+          (!shared_out_.valid() ||
+           ((reinterpret_cast<uintptr_t>(shared_out_.data()) & 15u) == 0u && (ld_ & 7) == 0))) {
+        hc_inj.hyper = mtp_hyper_.as<uint16_t>();
+        hc_inj.inject_logits = active_inj;
+        hc_inj.ld_inj = active_ld_inj;
+        hc_inj.next_gain = final_norm;
+        hc_inj.hc_norm_out = hc_norm_.as<uint16_t>();
+        hc_inj.eps = static_cast<float>(m_.rms_eps);
+        hc_inj.gain_bias = 1.0f;
+        hc_inj_ptr = &hc_inj;
+        mtp_octane_hc_fused = true;
+      }
+      TS_RETURN_IF_ERROR(blocks::octane_moe_ffn(
+          s, h_.as<uint16_t>(), ld_, ly.gate_up, ly.down, topk_ids_.as<int32_t>(), topk_weights_.as<float>(),
+          shared_out_.as<uint16_t>(), ld_, sgate_ptr, sgate_ld, sub_out_.as<uint16_t>(), ld_, B, m_.top_k,
+          hc_inj_ptr));
+#else
+      TS_RETURN_IF_ERROR(blocks::octane_moe_ffn(
+          s, h_.as<uint16_t>(), ld_, ly.gate_up, ly.down, topk_ids_.as<int32_t>(), topk_weights_.as<float>(),
+          shared_out_.as<uint16_t>(), ld_, sgate_ptr, sgate_ld, sub_out_.as<uint16_t>(), ld_, B, m_.top_k));
+#endif
+    } else {
+      TS_RETURN_IF_ERROR(blocks::moe_gate_up_silu(s, h_.as<uint16_t>(), ld_, ly.gate_up, topk_ids_.as<int32_t>(),
+                                                        moe_act_.as<uint16_t>(), B, m_.top_k, &moe_scratch_));
+      TS_RETURN_IF_ERROR(blocks::moe_down_combine(
+          s, moe_act_.as<uint16_t>(), ly.down, topk_ids_.as<int32_t>(), topk_weights_.as<float>(),
+          shared_out_.as<uint16_t>(), ld_, sgate_ptr, sgate_ld, sub_out_.as<uint16_t>(), ld_, B, m_.top_k,
+          &moe_scratch_));
+    }
+    if (mtp_octane_hc_fused) {
+      mtp_norm_ready = true;
+#if defined(TWOSTROKE_HAVE_HIP)
+      prefetched_hc = nullptr;
+#endif
+    } else {
+      TS_RETURN_IF_ERROR(run_hc_inject_mtp(m_.mtp.final_mixer.hc_norm));
+    }
 
     // 4. Final MTP hyper_connection_mixer -> shared lm_head -> optional argmax.
-    // For greedy draft argmax (a.out_id != nullptr), slice m_.head to the first draft_head_rows_
-    // contiguous BPE rows (highest-frequency tokens) to shrink draft lm_head footprint.
-    // For stochastic sampled mode (a.out_id == nullptr), keep full m_.head_rows so StepCore's
-    // sampler reads complete logits across [0, sample_rows).
+    // Slice m_.head to the first draft_head_rows_ contiguous BPE rows (highest-frequency tokens)
+    // in both greedy and stochastic modes; StepCore reads draft_vocab() == draft_head_rows_ and
+    // samples/couples over [0, draft_vocab) cleanly.
     TS_RETURN_IF_ERROR(run_hc_mtp(m_.mtp.final_mixer, mtp_e_.as<uint16_t>(), ld_, false, mtp_norm_ready));
-    const int draft_rows = (a.out_id != nullptr) ? draft_head_rows_ : m_.head_rows;
+    const int draft_rows =
+        (draft_head_rows_ > 0 && draft_head_rows_ < m_.head_rows) ? draft_head_rows_ : m_.head_rows;
     blocks::LinearArgs la;
     la.w = m_.head;
     la.w.n = draft_rows;
@@ -2528,7 +3282,18 @@ class Qwen4MoeForward final : public lm::ForwardModel {
     la.y_type = DType::kF32;
     la.ldy = ld_logits_;
     la.residual = nullptr;
-    TS_RETURN_IF_ERROR(blocks::linear(s, la).with_context("qwen4 mtp lm_head"));
+#if defined(TWOSTROKE_HAVE_HIP)
+    if (B == 1 && draft_rows == m_.head_rows && head_planes_.valid() &&
+        !(reinterpret_cast<uintptr_t>(mtp_e_.data()) & 15u)) {
+      const auto& packed = m_.packed_head;
+      TS_RETURN_IF_ERROR(blocks::fp8_head7(s, mtp_e_.as<uint16_t>(), head_planes_.data(), packed.tiles.data(),
+                                           packed.packets.data(), packed.overflow.as<uint16_t>(),
+                                           static_cast<const float*>(la.w.scales), a.logits, true));
+    } else
+#endif
+    {
+      TS_RETURN_IF_ERROR(blocks::linear(s, la).with_context("qwen4 mtp lm_head"));
+    }
     if (a.out_id) {
       const int argmax_rows = std::min(m_.sample_rows, draft_rows);
       TS_RETURN_IF_ERROR(blocks::argmax_f32_rows(s, a.logits, B, ld_logits_, argmax_rows, a.out_id));
@@ -2550,6 +3315,7 @@ class Qwen4MoeForward final : public lm::ForwardModel {
   bool fuse_router_down_ = false;
   bool fuse_shared_gate_router_ = false;
   bool fuse_shared_gate_router_t3_ = false;
+  bool fuse_shared_gate_router_t4_ = false;
   lm::Limits limits_;
   int ld_ = 0, hc_dim_ = 0, ld_hc_ = 0, ld_lowrank_ = 0, ld_inj_ = 0;
   int ld_qkv_ = 0, ld_qsa_qk_ = 0, ld_att_ = 0, ld_gdn_qkv_ = 0, ld_gdn_v_ = 0, ld_gdn_ab_ = 0;
@@ -2565,6 +3331,7 @@ class Qwen4MoeForward final : public lm::ForwardModel {
   size_t qsa_layer_k_elems_ = 0, qsa_layer_ring_elems_ = 0;
   std::vector<int> qsa_valid_pos_;
 #if defined(TWOSTROKE_HAVE_HIP)
+  backend::Buffer hc_norm_fp8_, hc_norm_sc_;
   backend::Buffer head_planes_;
   bool prefetch_attn_ = false;
 #endif
@@ -2972,13 +3739,15 @@ Family qwen4_moe_family(Qwen3BlockOptions o) {
       }
 #if defined(TWOSTROKE_HAVE_HIP)
       // Preserve the raw head for prefill and verification. Reserve room for KV and capture.
-      if (device.info().arch == "gfx1151" && !o.all_logits && md.head_rows == 248080 && md.width == 2048 &&
+      if ((device.info().arch == "gfx1151" || device.info().arch == "gfx1201") && !o.all_logits &&
+          md.head_rows == 248080 && md.width == 2048 &&
           md.head.format == blocks::MatrixFormat::kFP8 && md.head.scales && !tl.find("lm_head.weight_packed")) {
         size_t free_bytes = 0, total_bytes = 0;
         const auto* w = tl.find("lm_head.weight");
-        if (w && device.memory_usage(&free_bytes, &total_bytes).is_ok() && free_bytes >= (size_t{9} << 30)) {
+        const size_t min_free = (device.info().arch == "gfx1151") ? (size_t{9} << 30) : (size_t{16} << 30);
+        if (w && device.memory_usage(&free_bytes, &total_bytes).is_ok() && free_bytes >= min_free) {
           TS_RETURN_IF_ERROR(pack_head7(device, *stream, *w, md.packed_head));
-          TS_LOG_INFO("qwen4: lossless FP8 head ready for gfx1151");
+          TS_LOG_INFO("qwen4: lossless FP8 head ready for %s", device.info().arch.c_str());
         }
       }
 #endif

@@ -26,13 +26,16 @@ namespace {
 
 constexpr const char* kAllowUntestedFlag = "allow-untested-model";
 constexpr const char* kAllowTemplateFlag = "allow-unknown-template";
+constexpr const char* kDefaultReasoningBudgetMessage =
+    "\nI have used my reasoning budget, so I will commit to my best answer and write the final response now.\n";
 
 const char* const kFlags[] = {
     "model", "device", "host", "port", "api-key-file", "max-seqs", "max-context", "served-model-name", "kv-dtype", "kv-gb",
-    "ngram-offload",
+    "ngram-offload", "no-powerband",
     "default-max-tokens", "prefill-budget", "prefill-chunk", "max-queued", "prefix-cache", "prefix-cache-headroom", "prefix-cache-ttl", "warm-graphs",
     "max-connections", "max-body", "constrained", "tenant-header", "tenant-from-user", "single-tenant", "default-reasoning",
     "default-reasoning-effort", "default-reasoning-budget", "max-reasoning-budget", "reasoning-answer-reserve",
+    "reasoning-budget-message",
     "reasoning-none", "reasoning-off", "reasoning-conflicts", "debug-log", "debug-log-file", kAllowUntestedFlag,
     kAllowTemplateFlag, "default-temperature", "default-top-p", "default-top-k", "default-min-p", "default-presence-penalty",
     "default-frequency-penalty", "default-repetition-penalty", "spec", "spec-tokens", "spec-max-batch", "spec-default", "spec-truncated",
@@ -168,7 +171,8 @@ Result<std::unique_ptr<FolderPlan>> plan_folder(const Config& cfg, const std::ve
   // ---- flags that need no model
   TS_ASSIGN_OR_RETURN(p.create.allow_untested, cfg.get_bool(kAllowUntestedFlag, false));
   TS_ASSIGN_OR_RETURN(const bool allow_template, cfg.get_bool(kAllowTemplateFlag, false));
-  TS_ASSIGN_OR_RETURN(p.create.kv_type, lm::parse_kv_type(cfg.get_string("kv-dtype", "fp16")));
+  p.kv_dtype_explicit = cfg.get("kv-dtype").has_value();
+  TS_ASSIGN_OR_RETURN(p.create.kv_type, lm::parse_kv_type(cfg.get_string("kv-dtype", "turbo4")));
   {
     const std::string no = cfg.get_string("ngram-offload", "auto");
     if (no == "auto") p.create.ngram_offload = family::NgramOffload::kAuto;
@@ -176,6 +180,9 @@ Result<std::unique_ptr<FolderPlan>> plan_folder(const Config& cfg, const std::ve
     else if (no == "ram") p.create.ngram_offload = family::NgramOffload::kRam;
     else if (no == "disk") p.create.ngram_offload = family::NgramOffload::kDisk;
     else return invalid_argument("--ngram-offload must be auto, gpu, ram, or disk, got '%s'", weights::shown(no).c_str());
+  }
+  if (const auto np = cfg.get("no-powerband"); np.has_value()) {
+    TS_RETURN_IF_ERROR(family::apply_no_powerband(*np, &p.create.powerband));
   }
   lm::CoreOptions& co = p.engine.core;
   sched::SchedulerOptions& so = p.engine.scheduler;
@@ -257,6 +264,12 @@ Result<std::unique_ptr<FolderPlan>> plan_folder(const Config& cfg, const std::ve
   // ---- the model, its tokenizer, its chat format
   {
     auto m = family::open_model(dir, p.create);
+    if (!m.is_ok() && !p.kv_dtype_explicit && p.create.kv_type == lm::KvType::kTurboQuant &&
+        m.status().code() == StatusCode::kUnimplemented &&
+        m.status().message().find("turboquant") != std::string::npos) {
+      p.create.kv_type = lm::KvType::kFp16;
+      m = family::open_model(dir, p.create);
+    }
     if (!m.is_ok())
       return m.status().code() == StatusCode::kUnimplemented && !p.create.allow_untested &&
                      m.status().message().find("allow_untested") != std::string::npos
@@ -276,7 +289,16 @@ Result<std::unique_ptr<FolderPlan>> plan_folder(const Config& cfg, const std::ve
     p.tokenizer = std::shared_ptr<const text::Tokenizer>(std::move(t).value());
   }
   p.create.tokenizer_ids = static_cast<int>(p.tokenizer->vocab_size());
-  TS_ASSIGN_OR_RETURN(p.about, p.family->describe(p.model->model, p.create));
+  {
+    auto desc = p.family->describe(p.model->model, p.create);
+    if (!desc.is_ok() && !p.kv_dtype_explicit && p.create.kv_type == lm::KvType::kTurboQuant &&
+        desc.status().code() == StatusCode::kUnimplemented &&
+        desc.status().message().find("turboquant") != std::string::npos) {
+      p.create.kv_type = lm::KvType::kFp16;
+      desc = p.family->describe(p.model->model, p.create);
+    }
+    TS_ASSIGN_OR_RETURN(p.about, std::move(desc));
+  }
   const family::ModelSpec& spec = p.about.spec;
   const family::ServeSpec& serve = p.about.serve;
   const text::ChatFormat* own = chat_by_name(serve.chat_format);
@@ -307,6 +329,23 @@ Result<std::unique_ptr<FolderPlan>> plan_folder(const Config& cfg, const std::ve
   info.vocab_size = spec.sample_rows;
   info.reply = (serve.reply.think_open >= 0 && !serve.reply.forced_close.empty()) ? serve.reply : p.chat->reply_format();
   info.reply.end_of_turn = serve.stop_ids;  // the model's own end ids
+  const std::string budget_msg = cfg.get_string("reasoning-budget-message", kDefaultReasoningBudgetMessage);
+  if (!budget_msg.empty() && info.reply.think_close >= 0) {
+    text::EncodeOptions eopt;
+    eopt.allow_special = false;
+    eopt.continuation = true;
+    std::vector<text::TokenId> ids = p.tokenizer->encode(budget_msg, eopt);
+    bool valid = !ids.empty();
+    for (text::TokenId id : ids) {
+      if (id < 0 || id >= info.vocab_size || id == info.reply.think_open || id == info.reply.think_close ||
+          info.reply.is_end_of_turn(id) ||
+          (info.reply.kind == engine::ReplyFormat::Kind::kSegments && info.reply.is_control(id))) {
+        valid = false;
+        break;
+      }
+    }
+    if (valid) info.reply.budget_close_prefix = std::move(ids);
+  }
   info.end_of_turn = serve.stop_ids[0];
   info.content_thinking = info.reply.think_open;
   if (constrained) {
@@ -367,6 +406,9 @@ Result<std::unique_ptr<FolderServer>> FolderServer::start(std::unique_ptr<Folder
   for (const std::string& l : p.report) TS_LOG_INFO("2stroke-serve: %s", l.c_str());
   server::log_reasoning_policy(p.server.reasoning, p.about.serve.profile ? *p.about.serve.profile : engine::ModelProfile());
   Timer load;
+  if (!p.kv_dtype_explicit && p.create.kv_type == lm::KvType::kTurboQuant && device.info().arch == "host") {
+    p.create.kv_type = lm::KvType::kFp16;
+  }
   auto m = p.family->create(device, *p.model, p.create);
   if (!m.is_ok())
     return m.status().message().find("allow_untested") != std::string::npos ? m.status().with_context(std::string("--") + kAllowUntestedFlag + " serves it")
@@ -382,8 +424,10 @@ Result<std::unique_ptr<FolderServer>> FolderServer::start(std::unique_ptr<Folder
         have_live ? (live_free < (size_t{2} << 30)) : (di.free_memory > 0 && di.free_memory < (size_t{2} << 30));
     const bool ample_vram =
         have_live ? (live_free >= (size_t{6} << 30)) : (di.free_memory == 0 || di.free_memory >= (size_t{6} << 30));
-    if (total_mem >= (size_t{48} << 30) && ample_vram && chunk < 4096) {
-      chunk = 4096;
+    if (((total_mem >= (size_t{48} << 30) && ample_vram) ||
+         (total_mem >= (size_t{30} << 30) && have_live && live_free >= (size_t{8} << 30))) &&
+        chunk < 6144) {
+      chunk = 6144;
     } else if (tight_vram) {
       if (have_live && live_free < (size_t{512} << 20)) {
         if (chunk > 1024) chunk = 1024;
@@ -460,7 +504,7 @@ FolderServer::~FolderServer() { stop(0); }
 
 const char* folder_usage() {
   return "  a model folder takes: --model --device --host --port --api-key-file --max-seqs --max-context --served-model-name\n"
-         "  --kv-dtype --kv-gb --ngram-offload=auto|gpu|ram|disk --default-max-tokens --prefill-budget --prefill-chunk --max-queued --prefix-cache\n"
+         "  --kv-dtype --kv-gb --ngram-offload=auto|gpu|ram|disk --no-powerband[=ngram,...] --default-max-tokens --prefill-budget --prefill-chunk --max-queued --prefix-cache\n"
          "  --prefix-cache-headroom --prefix-cache-ttl --warm-graphs --max-connections --max-body --constrained --tenant-header --tenant-from-user\n"
          "  --single-tenant --debug-log --debug-log-file, the reasoning flags, --allow-untested-model,\n"
          "  --allow-unknown-template, and --default-{temperature,top-p,top-k,min-p,presence-penalty,frequency-penalty,\n"

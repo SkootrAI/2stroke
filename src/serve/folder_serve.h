@@ -40,6 +40,7 @@ struct FolderPlan {
   lm::LmEngineOptions engine;
   server::ApiServerOptions server;
   bool spec_auto = false;           // resolve --spec-tokens=auto from device info in start()
+  bool kv_dtype_explicit = false;   // true if --kv-dtype was explicitly passed by the caller
   std::vector<std::string> report;  // startup lines: the model, its formats, the defaults in force
 };
 

@@ -93,7 +93,9 @@ StepCore::StepCore(backend::Device& device, LmModel model, const CoreOptions& op
 
 StepCore::~StepCore() {
   // Queued work may still use the buffers and graphs.
+  if (commit_stream_) (void)commit_stream_->synchronize();
   if (stream_) (void)stream_->synchronize();
+  commit_pending_ = false;
   graphs_.clear();
   spec_graphs_.clear();
   mtp_sync_graphs_.clear();
@@ -310,11 +312,57 @@ Status StepCore::init() {
 // Only a synchronize tells that queued work failed; after that nothing on this stream can be trusted.
 Status StepCore::sync() {
   Status s = stream_->synchronize();
+  if (commit_pending_ && commit_stream_) {
+    Status cs = commit_stream_->synchronize();
+    commit_pending_ = false;
+    if (s.is_ok()) s = cs;
+  }
   if (!s.is_ok() && lost_.is_ok()) {
     lost_ = s.with_context("the device is lost");
     TS_LOG_ERROR("lm: %s", lost_.to_string().c_str());
   }
   return s;
+}
+
+bool StepCore::ensure_commit_stream() {
+  if (commit_async_disabled_) return false;
+  if (commit_stream_ && ev_commit_done_) return true;
+  auto cs = dev_.create_stream();
+  if (!cs.is_ok()) {
+    commit_async_disabled_ = true;
+    return false;
+  }
+  auto ev = dev_.create_event(false);
+  if (!ev.is_ok()) {
+    commit_async_disabled_ = true;
+    return false;
+  }
+  commit_stream_ = std::move(cs).value();
+  ev_commit_done_ = std::move(ev).value();
+  return true;
+}
+
+Status StepCore::finish_async_commit() {
+  Status rs = ev_commit_done_->record(*commit_stream_);
+  if (!rs.is_ok()) {
+    commit_async_disabled_ = true;
+    return commit_stream_->synchronize();
+  }
+  commit_pending_ = true;
+  return Status::ok();
+}
+
+Status StepCore::wait_pending_commit() {
+  if (!commit_pending_) return Status::ok();
+  Status s = ev_commit_done_->wait_on(*stream_);
+  if (!s.is_ok()) {
+    commit_async_disabled_ = true;
+    Status sy = commit_stream_->synchronize();
+    commit_pending_ = false;
+    return sy;
+  }
+  commit_pending_ = false;
+  return Status::ok();
 }
 
 Status StepCore::check(int seq) const {
@@ -632,6 +680,7 @@ Status StepCore::run_prefill(int seq, const int32_t* ids, int n, bool want_logit
     // Every prompt id counts for the repetition penalty, in whatever slices it comes.
     if (st.params.repetition_penalty != 1.0f) TS_RETURN_IF_ERROR(model_.sampler->add_prompt(s, seq, a.step.input_ids, T));
     TS_RETURN_IF_ERROR(model_.forward->prepare_step(s, a));
+    TS_RETURN_IF_ERROR(wait_pending_commit());
     TS_RETURN_IF_ERROR(model_.forward->forward(s, a));
     if (native_mtp && (sample || mtp_poff == 1))
       TS_RETURN_IF_ERROR(model_.forward->commit_verify_hidden(s, seq, T - 1));
@@ -764,6 +813,7 @@ Status StepCore::run_decode(const std::vector<int>& seqs, const std::vector<bool
       TS_RETURN_IF_ERROR(model_.forward->mtp_sync_kv(*stream_, ma, seqs[0]));
     }
   }
+  TS_RETURN_IF_ERROR(wait_pending_commit());
   if (opt_.graphs && model_.forward->supports_graphs()) {
     TS_ASSIGN_OR_RETURN(backend::Graph * g, graph(dec_rows_, kvb));
     TS_RETURN_IF_ERROR(model_.forward->prepare_step(*stream_, prep_args));
@@ -1176,6 +1226,7 @@ Status StepCore::run_speculate(int seq, int k, const std::vector<int32_t>& stop_
       ForwardArgs fa = forward_args(pf_, 1, ntok, false, kvb, false);
       TS_RETURN_IF_ERROR(model_.forward->prepare_step(s, fa));
     }
+    TS_RETURN_IF_ERROR(wait_pending_commit());
     if (opt_.graphs && model_.forward->supports_graphs()) {
       TS_ASSIGN_OR_RETURN(backend::Graph * vg, spec_verify_graph(k_eff, kvb, greedy));
       TS_RETURN_IF_ERROR(vg->launch(s));
@@ -1198,17 +1249,21 @@ Status StepCore::run_speculate(int seq, int k, const std::vector<int32_t>& stop_
     for (int j = 0; j < k_eff; ++j) pf_.h_ids[1 + j] = h_draft[j];
     ForwardArgs fa = forward_args(pf_, 1, ntok, false, kvb, false);
     TS_RETURN_IF_ERROR(model_.forward->prepare_step(s, fa));
+    TS_RETURN_IF_ERROR(wait_pending_commit());
     if (opt_.graphs && model_.forward->supports_graphs()) {
       TS_ASSIGN_OR_RETURN(backend::Graph * vg, spec_verify_graph(k_eff, kvb, greedy));
       TS_RETURN_IF_ERROR(vg->launch(s));
     } else {
       TS_RETURN_IF_ERROR(enqueue_spec_verify(k_eff, kvb, greedy));
     }
-  } else if (opt_.graphs && model_.forward->supports_graphs()) {
-    TS_ASSIGN_OR_RETURN(backend::Graph * g, spec_graph(k_eff, kvb, greedy));
-    TS_RETURN_IF_ERROR(g->launch(s));
   } else {
-    TS_RETURN_IF_ERROR(enqueue_speculate(k_eff, kvb, greedy));
+    TS_RETURN_IF_ERROR(wait_pending_commit());
+    if (opt_.graphs && model_.forward->supports_graphs()) {
+      TS_ASSIGN_OR_RETURN(backend::Graph * g, spec_graph(k_eff, kvb, greedy));
+      TS_RETURN_IF_ERROR(g->launch(s));
+    } else {
+      TS_RETURN_IF_ERROR(enqueue_speculate(k_eff, kvb, greedy));
+    }
   }
 
   // 4. Greedy / Gumbel-coupled stochastic verification (all sampled on GPU; one tiny sync per round).
@@ -1261,14 +1316,27 @@ Status StepCore::run_speculate(int seq, int k, const std::vector<int32_t>& stop_
         model_.sampler->set_rng_step(s, seq, h_spec_rng_.as<uint64_t>()[static_cast<size_t>(seq)] + static_cast<uint64_t>(m)));
   }
   if (spec_fixed_.valid() && fixed_.valid()) {
+    TS_RETURN_IF_ERROR(wait_pending_commit());
+    // Overlap fixed-state commit on commit_stream_ with commit_verify_hidden + mtp_sync_kv on *stream_.
+    // sync() above already completed spec_fixed_ on the GPU.
+    const bool use_async_commit = ensure_commit_stream();
+    backend::Stream& commit_s = use_async_commit ? *commit_stream_ : s;
+    bool launched_commit = false;
     if (model_.forward->uses_gdn_replay()) {
       const int seq_arr[1] = {seq};
       const int m_arr[1] = {m};
-      TS_RETURN_IF_ERROR(model_.forward->commit_fixed_states(s, fixed_.data(), fixed_view_.stride, spec_fixed_.data(),
-                                                             fixed_view_.stride, k_eff, seq_arr, m_arr, 1));
+      TS_RETURN_IF_ERROR(model_.forward->commit_fixed_states(commit_s, fixed_.data(), fixed_view_.stride,
+                                                             spec_fixed_.data(), fixed_view_.stride, k_eff, seq_arr,
+                                                             m_arr, 1));
+      launched_commit = true;
     } else if (m - 1 < k_eff) {
       TS_RETURN_IF_ERROR(dev_.copy_device_async(fixed_, static_cast<size_t>(seq) * fixed_view_.stride, spec_fixed_,
-                                                static_cast<size_t>(m - 1) * fixed_view_.stride, fixed_view_.stride, s));
+                                                static_cast<size_t>(m - 1) * fixed_view_.stride, fixed_view_.stride,
+                                                commit_s));
+      launched_commit = true;
+    }
+    if (use_async_commit && launched_commit) {
+      TS_RETURN_IF_ERROR(finish_async_commit());
     }
   }
   if (!has_block) {
@@ -1699,17 +1767,21 @@ Status StepCore::run_speculate_batch(const std::vector<int>& seqs, int k, const 
     }
     ForwardArgs fa = forward_args(pf_, B, ntok_tot, false, kvb, false);
     TS_RETURN_IF_ERROR(model_.forward->prepare_step(s, fa));
+    TS_RETURN_IF_ERROR(wait_pending_commit());
     if (opt_.graphs && model_.forward->supports_graphs()) {
       TS_ASSIGN_OR_RETURN(backend::Graph * vg, batch_verify_graph(B, k, kvb, all_greedy));
       TS_RETURN_IF_ERROR(vg->launch(s));
     } else {
       TS_RETURN_IF_ERROR(enqueue_batch_verify(B, k, kvb, all_greedy));
     }
-  } else if (opt_.graphs && model_.forward->supports_graphs()) {
-    TS_ASSIGN_OR_RETURN(backend::Graph * g, verify_graph(B, k, kvb, all_greedy));
-    TS_RETURN_IF_ERROR(g->launch(s));
   } else {
-    TS_RETURN_IF_ERROR(enqueue_verify_batch(B, k, kvb, all_greedy));
+    TS_RETURN_IF_ERROR(wait_pending_commit());
+    if (opt_.graphs && model_.forward->supports_graphs()) {
+      TS_ASSIGN_OR_RETURN(backend::Graph * g, verify_graph(B, k, kvb, all_greedy));
+      TS_RETURN_IF_ERROR(g->launch(s));
+    } else {
+      TS_RETURN_IF_ERROR(enqueue_verify_batch(B, k, kvb, all_greedy));
+    }
   }
 
   const size_t S = static_cast<size_t>(opt_.max_seqs);
@@ -1814,6 +1886,17 @@ Status StepCore::run_speculate_batch(const std::vector<int>& seqs, int k, const 
     h_last_.as<int32_t>()[static_cast<size_t>(sq)] = st.last_id;
     any_last_update = true;
   }
+  if (use_replay && any_replay) {
+    TS_RETURN_IF_ERROR(wait_pending_commit());
+    const bool use_async_commit = ensure_commit_stream();
+    backend::Stream& commit_s = use_async_commit ? *commit_stream_ : s;
+    TS_RETURN_IF_ERROR(model_.forward->commit_fixed_states(commit_s, fixed_.data(), fixed_view_.stride,
+                                                           spec_fixed_.data(), fixed_view_.stride, k, replay_seqs,
+                                                           replay_m, B));
+    if (use_async_commit) {
+      TS_RETURN_IF_ERROR(finish_async_commit());
+    }
+  }
   if (any_mtp_sync) {
     mtp_sync_.h_tok0[B] = sync_tokens;
     TS_RETURN_IF_ERROR(upload_metadata(mtp_sync_, mtp_sync_.h_ids + sync_tokens));
@@ -1822,10 +1905,6 @@ Status StepCore::run_speculate_batch(const std::vector<int>& seqs, int k, const 
   }
   if (any_last_update) {
     TS_RETURN_IF_ERROR(dev_.copy_to_device_async(last_err_, 0, h_last_.data(), S * 4, s));
-  }
-  if (use_replay && any_replay) {
-    TS_RETURN_IF_ERROR(model_.forward->commit_fixed_states(s, fixed_.data(), fixed_view_.stride, spec_fixed_.data(),
-                                                           fixed_view_.stride, k, replay_seqs, replay_m, B));
   }
   return Status::ok();
 }
@@ -1931,6 +2010,9 @@ void StepCore::maybe_recycle_stream() {
     } else {
       // The step itself is complete and its tokens are good. A lost device shows at the next synchronize.
       TS_LOG_WARN("lm: replacing the stream failed (%s); it is tried again later", r.to_string().c_str());
+    }
+    if (commit_stream_ && !commit_pending_) {
+      (void)commit_stream_->recycle();
     }
   }
 }

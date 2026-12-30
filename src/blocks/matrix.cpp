@@ -10,6 +10,8 @@ const char* matrix_format_name(MatrixFormat f) {
     case MatrixFormat::kBF16: return "bf16";
     case MatrixFormat::kNVFP4: return "nvfp4";
     case MatrixFormat::kFP8: return "fp8";
+    case MatrixFormat::kOctane: return "octane";
+    case MatrixFormat::kQ8_0: return "q8_0";
   }
   return "?";
 }
@@ -20,6 +22,8 @@ size_t MatrixDesc::bytes() const {
     case MatrixFormat::kBF16: return e * 2;
     case MatrixFormat::kNVFP4: return e / 2 + e / 16;
     case MatrixFormat::kFP8: return e;
+    case MatrixFormat::kOctane: return e / 2 + 32;
+    case MatrixFormat::kQ8_0: return (e / 32) * 34;
   }
   return 0;
 }
@@ -90,6 +94,18 @@ Status check_matrix_shape(const MatrixDesc& m, const char* what) {
       if (m.ld != 0 && m.ld != m.k) return invalid_argument("%s: an fp8 matrix has no gaps (ld %d, inputs %d)", what, m.ld, m.k);
       if (m.scales) return Status::ok();  // per-row FP32 scales [n] on device
       return check_segments(m, what);
+    case MatrixFormat::kOctane:
+      if (m.n % 16 != 0 || m.k % 16 != 0)
+        return invalid_argument("%s: an octane matrix needs outputs and inputs in multiples of 16 (found %d x %d)", what, m.n, m.k);
+      if (m.ld != 0) return invalid_argument("%s: an octane matrix has no leading dimension", what);
+      if (!m.scales) return invalid_argument("%s: an octane matrix needs its 32-byte metadata", what);
+      return Status::ok();
+    case MatrixFormat::kQ8_0:
+      if (m.k % 32 != 0)
+        return invalid_argument("%s: a q8_0 matrix needs inputs in multiples of 32 (found %d x %d)", what, m.n, m.k);
+      if (m.ld != 0) return invalid_argument("%s: a q8_0 matrix has no leading dimension", what);
+      if (m.num_segments != 0) return invalid_argument("%s: a q8_0 matrix has no scale segments", what);
+      return Status::ok();
   }
   return invalid_argument("%s: unknown number format %d", what, static_cast<int>(m.format));
 }

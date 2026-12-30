@@ -80,6 +80,7 @@ class ReasoningTracker {
                    ReplyFormat format = inkling_reply_format(), ReplyStart start = ReplyStart::kFormat)
       : format_(std::move(format)), hard_off_(hard_off), budget_(budget > 0 ? budget : 0),
         tool_names_(std::move(tool_names)), guard_(hard_off_ && !is_inline()) {
+    init_close_seq();
     begin(start);
   }
   static ReasoningTracker for_spec(const ReasoningSpec& s, ReplyFormat format = inkling_reply_format()) {
@@ -104,7 +105,7 @@ class ReasoningTracker {
     if (state_ == State::kDone) return st;
     if (pending_ > 0) {
       st.kind = ReasoningStep::Kind::kForce;
-      st.force = format_.forced_close[format_.forced_close.size() - pending_];
+      st.force = close_seq_[close_seq_.size() - pending_];
       return st;
     }
     if (!guard_) return st;
@@ -208,9 +209,9 @@ class ReasoningTracker {
         } else if (state_ == State::kThinkBody) {
           ++body_;
           last_body_ = true;
-          if (budget_ > 0 && !budget_hit_ && body_ >= budget_) {
-            budget_hit_ = true;  // forced close: 200010, 200001, then the header guard
-            pending_ = format_.forced_close.size();
+          if (budget_ > 0 && !budget_hit_ && body_ >= budget_ - close_lead()) {
+            budget_hit_ = true;  // forced close: optional wrap-up prefix, 200010, 200001, then the header guard
+            pending_ = close_seq_.size();
             guard_ = true;
           }
         }
@@ -243,6 +244,26 @@ class ReasoningTracker {
 
   bool is_inline() const { return format_.kind == ReplyFormat::Kind::kInlineThink; }
 
+  void init_close_seq() {
+    close_seq_.clear();
+    close_prefix_len_ = 0;
+    if (!hard_off_ && budget_ > 0 && !format_.budget_close_prefix.empty()) {
+      const auto bare_at = std::find(format_.forced_close.begin(), format_.forced_close.end(), format_.think_close);
+      const int bare_lead =
+          (is_inline() && bare_at != format_.forced_close.end())
+              ? static_cast<int>(bare_at - format_.forced_close.begin())
+              : 0;
+      const int prefix_len = static_cast<int>(format_.budget_close_prefix.size());
+      // Only prepend the graceful wrap-up phrase when the budget leaves room for actual thinking first.
+      if (budget_ > prefix_len + bare_lead + 8) {
+        close_seq_.reserve(format_.budget_close_prefix.size() + format_.forced_close.size());
+        close_seq_.insert(close_seq_.end(), format_.budget_close_prefix.begin(), format_.budget_close_prefix.end());
+        close_prefix_len_ = prefix_len;
+      }
+    }
+    close_seq_.insert(close_seq_.end(), format_.forced_close.begin(), format_.forced_close.end());
+  }
+
   void begin(ReplyStart start) {
     if (!is_inline()) return;  // a segment reply has one start
     if (start == ReplyStart::kAnswer) state_ = State::kOtherBody;
@@ -250,16 +271,16 @@ class ReasoningTracker {
     thought_ = start != ReplyStart::kFormat;
     if (hard_off_ && state_ == State::kThinkBody) {  // no thinking wanted, but the prompt opened it: close at once
       budget_hit_ = true;
-      pending_ = format_.forced_close.size();
+      pending_ = close_seq_.size();
     }
     check_budget();
   }
 
-  // kInlineThink: forced ids before think_close; they are thinking-body tokens too.
+  // Forced ids before think_close; they are thinking-body tokens too.
   int close_lead() const {
-    if (!is_inline()) return 0;
-    const auto at = std::find(format_.forced_close.begin(), format_.forced_close.end(), format_.think_close);
-    return static_cast<int>(at - format_.forced_close.begin());
+    if (!is_inline()) return close_prefix_len_;
+    const auto at = std::find(close_seq_.begin(), close_seq_.end(), format_.think_close);
+    return (at != close_seq_.end()) ? static_cast<int>(at - close_seq_.begin()) : 0;
   }
 
   // kInlineThink: forces the close when only its own body tokens fit in the budget.
@@ -267,7 +288,7 @@ class ReasoningTracker {
     if (state_ != State::kThinkBody || budget_ <= 0 || budget_hit_) return;
     if (budget_ - close_lead() > body_) return;
     budget_hit_ = true;
-    pending_ = format_.forced_close.size();
+    pending_ = close_seq_.size();
   }
 
   void advance_inline(TokenId id) {
@@ -300,6 +321,8 @@ class ReasoningTracker {
   }
 
   ReplyFormat format_ = inkling_reply_format();
+  std::vector<TokenId> close_seq_;
+  int close_prefix_len_ = 0;
   bool hard_off_ = false;
   int budget_ = 0;
   std::vector<std::vector<TokenId>> tool_names_;  // the declared tool names, as ids

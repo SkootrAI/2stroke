@@ -1,10 +1,14 @@
 #include "blocks/linear.h"
 
+#include <cstring>
+
 #include "blocks/decode_copies.h"
 #include "blocks/fp8.h"
 #include "blocks/gdn.h"
 #include "blocks/gemm_bf16.h"
 #include "blocks/nvfp4.h"
+#include "blocks/octane_ops.h"
+#include "blocks/q8_0.h"
 
 namespace ts {
 namespace blocks {
@@ -74,6 +78,39 @@ Status linear(backend::Stream& s, const LinearArgs& a) {
     const bool decode = a.path == LinearPath::kGemv ||
                         (a.path == LinearPath::kAuto && a.tokens <= nvfp4_auto_gemv_max(device_arch(s)));
     return decode ? nvfp4_gemv(s, v) : nvfp4_gemm(s, v);
+  }
+  if (a.w.format == MatrixFormat::kOctane) {
+    return octane_linear(s, a);
+  }
+  if (a.w.format == MatrixFormat::kQ8_0) {
+#if defined(TWOSTROKE_HAVE_HIP) || defined(TWOSTROKE_HAVE_CUDA)
+    const char* arch = device_arch(s);
+    const bool decode = a.path == LinearPath::kGemv ||
+                        (a.path == LinearPath::kAuto && a.tokens <= decode_auto_tokens(arch));
+#if defined(TWOSTROKE_HAVE_HIP)
+    const bool q8_fast_arch = std::strcmp(arch, "gfx1201") == 0 || std::strcmp(arch, "gfx1151") == 0;
+#else
+    const bool q8_fast_arch = true;
+#endif
+    if (a.w.scales != nullptr && decode && a.tokens <= kFp8GemvMax && q8_fast_arch) {
+      Fp8Args f;
+      f.w = a.w;
+      f.x = a.x;
+      f.ldx = a.ldx;
+      f.tokens = a.tokens;
+      f.y = a.y;
+      f.y_type = a.y_type;
+      f.ldy = a.ldy;
+      f.residual = a.residual;
+      f.ld_residual = a.ld_residual;
+      f.sq_relu_clamp = a.sq_relu_clamp;
+#if defined(TWOSTROKE_HAVE_HIP)
+      f.fp8_prefill_scratch = a.fp8_prefill_scratch;
+#endif
+      return fp8_gemv(s, f);
+    }
+#endif
+    return q8_0_linear(s, a);
   }
   if (a.w.format == MatrixFormat::kFP8) {
     Fp8Args f;

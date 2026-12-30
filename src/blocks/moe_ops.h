@@ -18,6 +18,7 @@ enum class MoeExpertFormat : int {
   kNVFP4 = 1,        // per-expert T16 packed codes + T16 E4M3 scales + per-expert F32 global scale S[num_experts]
   kFP8Block128 = 2,  // per-expert F8_E4M3 [E, N, K] + F32 block scales [E, N/128, K/128]
   kNF4_G64 = 3,      // per-expert row-major NF4 packed codes [E, N, K/2] + E4M3 per-64 scales [E, N, K/64] + F32 S[E]
+  kOctane = 4,       // per-expert Octane Tile-16x16 2D-WHT L=12 bitstream + OctaneExpertMeta[E]
 };
 
 struct MoeExpertsDesc {

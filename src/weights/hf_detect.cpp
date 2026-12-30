@@ -20,8 +20,8 @@ constexpr const char* kFamilies =
     "inkling2 (Inkling2LoopForConditionalGeneration, model_type \"inkling2_loop\")";
 constexpr uint32_t kSupportedFormats = format_bit(NumberFormat::kBF16) | format_bit(NumberFormat::kF32) |
                                        format_bit(NumberFormat::kNVFP4) | format_bit(NumberFormat::kFP8) |
-                                       format_bit(NumberFormat::kQ8_0);
-constexpr const char* kSupportedFormatNames = "BF16, F32, NVFP4, FP8, Q8_0";
+                                       format_bit(NumberFormat::kQ8_0) | format_bit(NumberFormat::kOctane);
+constexpr const char* kSupportedFormatNames = "BF16, F32, NVFP4, FP8, Q8_0, Octane";
 
 std::string shown_value(const json::Value& v) { return shown(json::serialize(v), 80); }
 
@@ -771,6 +771,10 @@ class Qwen3Planner {
                              shown(m_.quant.excluded[i]).c_str());
     if (m_.quant.present && !(m_.formats & format_bit(NumberFormat::kNVFP4)))
       return invalid_argument("the quantization config says NVFP4, but no matrix is stored as NVFP4");
+    if (const size_t lut_idx = t_.index_of("octane.lut1024"); lut_idx != TensorList::npos) {
+      used_[lut_idx] = true;
+      m_.plan.skipped.push_back(&t_.all()[lut_idx]);
+    }
     return no_leftovers();
   }
 
@@ -1969,10 +1973,11 @@ constexpr HfTestedRun k8bRuns[] = {{kBf16Nvfp4, Nvfp4Layout::kModelOpt, "gfx1201
                                   {kBf16Nvfp4, Nvfp4Layout::kCompressedTensors, "gfx1201"},
                                   {kBf16Nvfp4, Nvfp4Layout::kCompressedTensors, "gfx1151"}};
 constexpr uint32_t kBf16Nvfp4Fp8 = format_bit(NumberFormat::kBF16) | format_bit(NumberFormat::kNVFP4) |
-                                   format_bit(NumberFormat::kFP8) | format_bit(NumberFormat::kQ8_0);
+                                   format_bit(NumberFormat::kFP8) | format_bit(NumberFormat::kQ8_0) |
+                                   format_bit(NumberFormat::kOctane);
 constexpr HfProfile kProfiles[] = {
-    {"qwen3-8b", {4096, 36, 32, 8, 128, 12288, 151936, 40960, 1e-6, 1e6, false, 151643, 151645}, format_bit(NumberFormat::kBF16), k8bRuns, sizeof(k8bRuns) / sizeof(k8bRuns[0])},
-    {"qwen3-0.6b", {1024, 28, 16, 8, 128, 3072, 151936, 40960, 1e-6, 1e6, true, 151643, 151645}, format_bit(NumberFormat::kBF16)},
+    {"qwen3-8b", {4096, 36, 32, 8, 128, 12288, 151936, 40960, 1e-6, 1e6, false, 151643, 151645}, format_bit(NumberFormat::kBF16) | format_bit(NumberFormat::kOctane), k8bRuns, sizeof(k8bRuns) / sizeof(k8bRuns[0])},
+    {"qwen3-0.6b", {1024, 28, 16, 8, 128, 3072, 151936, 40960, 1e-6, 1e6, true, 151643, 151645}, format_bit(NumberFormat::kBF16) | format_bit(NumberFormat::kOctane)},
     {"qwen3.8-27b", {5120, 64, 24, 4, 256, 17408, 248320, 262144, 1e-6, 1e7, false, 248044, 248044}, kBf16Nvfp4Fp8},
     {"qwen4-35b-a3b", {2048, 40, 16, 2, 256, 512, 248320, 1048576, 1e-6, 1e7, false, 248044, 248044}, kBf16Nvfp4Fp8 | format_bit(NumberFormat::kF32)},
     {"minicpm5-15b-a2.5b", {2048, 28, 32, 2, 128, 8192, 130560, 524288, 1e-6, 5e6, false, 0, 1}, kBf16Nvfp4Fp8 | format_bit(NumberFormat::kF32) | format_bit(NumberFormat::kQ8_0)},
@@ -1994,6 +1999,28 @@ Result<MatrixFormat> describe_matrix(const TensorList& tensors, const std::strin
   f.global_scale = tensors.find(base + ".weight_scale_2");
   f.input_scale = tensors.find(base + ".input_scale");
   const StTensor* packed = tensors.find(base + ".weight_packed");
+  const StTensor* octane = tensors.find(base + ".octane");
+  const StTensor* octane_meta = tensors.find(base + ".octane_meta");
+
+  if (octane || octane_meta) {
+    if (!octane || !octane_meta || f.values || packed)
+      return unimplemented("matrix '%s': incomplete or conflicting Octane tensors", shown(base).c_str());
+    if (octane->dtype != StDType::kU8 || octane->shape.size() != 3 ||
+        octane->shape[0] <= 0 || octane->shape[1] <= 0 || octane->shape[2] <= 0 || (octane->shape[2] % 8) != 0)
+      return unimplemented("matrix '%s': invalid Octane bitstream %s", shown(base).c_str(), octane->describe().c_str());
+    if (octane_meta->dtype != StDType::kU8 || octane_meta->shape != std::vector<int64_t>{1, 32})
+      return unimplemented("matrix '%s': invalid Octane metadata %s", shown(base).c_str(), octane_meta->describe().c_str());
+    f.kind = NumberFormat::kOctane;
+    f.out = octane->shape[0] * 16;
+    f.in = octane->shape[1] * 16;
+    f.values = octane;
+    f.scales = octane_meta;
+    if (used) {
+      (*used)[tensors.index_of(octane->name)] = true;
+      (*used)[tensors.index_of(octane_meta->name)] = true;
+    }
+    return f;
+  }
 
   // Every tensor whose name starts with "base.", for the messages. The KV scales belong to the cache, not the matrix.
   auto found = [&] {
@@ -2133,8 +2160,11 @@ Result<HfModel> detect_hf_model(std::string_view config, std::string_view quant,
       if (t.dtype == StDType::kBF16) m.formats |= format_bit(NumberFormat::kBF16);
       else if (t.dtype == StDType::kF32) m.vector_formats |= format_bit(NumberFormat::kF32);
       else if (t.dtype == StDType::kI8) m.formats |= format_bit(NumberFormat::kQ8_0);
-      else if (t.dtype == StDType::kU8) m.formats |= format_bit(NumberFormat::kNVFP4);
-      else if (t.dtype == StDType::kF8E4M3) m.formats |= format_bit(NumberFormat::kFP8);
+      else if (t.dtype == StDType::kU8) {
+        const bool is_oct = (t.name.size() >= 7 && t.name.compare(t.name.size() - 7, 7, ".octane") == 0) ||
+                            (t.name.size() >= 12 && t.name.compare(t.name.size() - 12, 12, ".octane_meta") == 0);
+        m.formats |= format_bit(is_oct ? NumberFormat::kOctane : NumberFormat::kNVFP4);
+      } else if (t.dtype == StDType::kF8E4M3) m.formats |= format_bit(NumberFormat::kFP8);
     }
     m.hybrid.has_mtp = (tensors.find("mtp.fc_embedding.weight") != nullptr &&
                         tensors.find("mtp.layers.0.self_attn.q_proj.weight") != nullptr);
@@ -2147,8 +2177,11 @@ Result<HfModel> detect_hf_model(std::string_view config, std::string_view quant,
       if (t.dtype == StDType::kBF16) m.formats |= format_bit(NumberFormat::kBF16);
       else if (t.dtype == StDType::kF32) m.vector_formats |= format_bit(NumberFormat::kF32);
       else if (t.dtype == StDType::kI8) m.formats |= format_bit(NumberFormat::kQ8_0);
-      else if (t.dtype == StDType::kU8) m.formats |= format_bit(NumberFormat::kNVFP4);
-      else if (t.dtype == StDType::kF8E4M3) m.formats |= format_bit(NumberFormat::kFP8);
+      else if (t.dtype == StDType::kU8) {
+        const bool is_oct = (t.name.size() >= 7 && t.name.compare(t.name.size() - 7, 7, ".octane") == 0) ||
+                            (t.name.size() >= 12 && t.name.compare(t.name.size() - 12, 12, ".octane_meta") == 0);
+        m.formats |= format_bit(is_oct ? NumberFormat::kOctane : NumberFormat::kNVFP4);
+      } else if (t.dtype == StDType::kF8E4M3) m.formats |= format_bit(NumberFormat::kFP8);
     }
     m.minicpm5_moe.has_dspark = (tensors.find("dspark.fc.weight") != nullptr ||
                                  tensors.find("dspark.fc.weight_scale") != nullptr);

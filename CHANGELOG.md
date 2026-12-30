@@ -1,5 +1,17 @@
 # Changelog
 
+## v2026.12.30
+
+### Highlights
+
+- **Octane 4.0 support across AMD ROCm, Apple Silicon (Metal), and NVIDIA CUDA:** Added full native inference support for [Qwen4-35B-A3B-Octane-4.0](https://huggingface.co/SkootrAI/Qwen4-35B-A3B-Octane-4.0) (variable-rate ~4.0 bpw MoE experts, 8-bit `Q8_0` dense layers, 6-bit `INT6` PLE n-gram offload, bundled vision tower, and 1-layer native MTP speculative drafter; verified at `96.17%` QuantMark fidelity / `0.03903` KL vs BF16 with strict FP32 accumulation).
+- **Cross-backend Octane 4.0 & `Q8_0` kernel optimizations:**
+  - **NVIDIA CUDA (`sm_120`, `sm_121`):** RTX PRO 6000 Blackwell reaches `19,428 tok/s` `pp4096` (`19,523 tok/s` at 16K QSA), `229.8 tok/s` plain decode, up to `327.0 tok/s` `--spec`, and `467.6 / 533.7 tok/s` `4s / 8s`; DGX Spark GB10 reaches `5,210 tok/s` `pp4096` (`5,228 tok/s` at 32K QSA), `65.9 tok/s` plain, up to `96.0 tok/s` `--spec`, and `160.6 / 223.4 tok/s` `4s / 8s`.
+  - **AMD ROCm (`gfx1201`, `gfx1151`):** Radeon AI PRO R9700 reaches `8,245 tok/s` `pp4096`, `125.3 tok/s` plain decode, up to `172.0 tok/s` `--spec`, and `286.4 / 319.7 tok/s` `4s / 8s`; Strix Halo iGPU reaches `1,558 tok/s` `pp4096`, `51.4 tok/s` plain, up to `77.5 tok/s` `--spec`, and `131.3 / 154.1 tok/s` `4s / 8s`.
+  - **Apple Silicon (Metal):** M1 Ultra reaches `731 / 912 / 801 tok/s` prefill (`pp512 / 2048 / 4096`), `73.5 tok/s` plain decode, up to `98.8 tok/s` `--spec`, and `145.4 / 173.3 tok/s` `4s / 8s`.
+- **Memory-aware QSA sparse prefill sizing:** Automatically caps the Qwen4 QSA block index cache to 64K tokens (`~648 MiB`) on 32 GB discrete GPUs (preventing startup out-of-memory errors) and skips QSA allocation when unified-memory headroom is tight on 64 GB Macs (preventing macOS swap thrashing), while retaining the full 1M QSA cache on 96-128 GB systems.
+- **API & reasoning improvements:** Added prompt logprobs (`echo=true`, `logprobs`) support in `/v1/completions` for external evaluation harnesses, and added a default graceful reasoning-budget wrap-up message (`--reasoning-budget-message`).
+
 ## v2026.12.21
 
 ### Highlights

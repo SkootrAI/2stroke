@@ -80,6 +80,7 @@ Qwen4 only loads draft weights and reserves the extra KV layer when speculation 
 | `--default-reasoning-budget` | `0` | integer `>= 0` | Default max thinking tokens (`0` = unlimited) |
 | `--max-reasoning-budget` | `0` | integer `>= 0` | Server-side ceiling on per-request thinking budget (`0` = unlimited) |
 | `--reasoning-answer-reserve` | `1024` | integer `>= 0` | Tokens reserved for the final answer after closing a thinking block |
+| `--reasoning-budget-message` | built-in wrap-up sentence | string (`""` disables) | Text forced before the closing thinking tag when a reasoning budget is hit (ignored for tiny budgets or thinking off) |
 | `--reasoning-off` | `auto` | `auto \| true-zero` | How disabled reasoning suppresses thinking tags |
 | `--reasoning-conflicts` | `lenient` | `lenient \| strict` | How conflicting reasoning fields in a request are handled |
 | `--default-temperature` | model config | float `>= 0` | Default sampling temperature |
@@ -123,7 +124,7 @@ Supported on `/v1/chat/completions`:
 | `chat_template_kwargs` | `{enable_thinking, reasoning_effort, thinking_budget, preserve_thinking}` |
 | `include_reasoning` | `false` omits `reasoning_content` from the response |
 
-When a reasoning budget is reached, 2stroke closes the thinking block cleanly and continues generating the final answer, JSON object, or tool call.
+When a reasoning budget is reached, 2stroke injects the wrap-up message (configurable via `--reasoning-budget-message`, enabled by default), closes the thinking block cleanly, and continues generating the final answer, JSON object, or tool call.
 
 ## Operations
 

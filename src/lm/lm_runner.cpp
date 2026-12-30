@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <thread>
 
 #include "core/device_error.h"
 
@@ -121,6 +122,86 @@ Status LmRunner::prefill(int seq, const engine::TokenId* ids, int n, bool last, 
   // The word is sticky, so it also covers the earlier slices of this prompt.
   if (last) token(t, 0, top, out);
   return Status::ok();
+}
+
+Status LmRunner::score_prompt_logprobs(int seq, const engine::TokenId* ids, int n, int top_logprobs,
+                                       std::vector<engine::PromptTokenLogprob>* out) {
+  out->clear();
+  if (n <= 1) return Status::ok();
+  std::vector<int> positions(static_cast<size_t>(n - 1));
+  std::iota(positions.begin(), positions.end(), 0);
+  out->resize(static_cast<size_t>(n - 1));
+  const int vocab = core_->shape().sample_rows;
+  const int top = std::min(std::max(top_logprobs, 0), vocab);
+  std::vector<float> batch_buf;
+  auto fn = [&](backend::Stream& stream, const float* /*logits*/, int ld, const std::vector<int>& group) -> Status {
+    const int B = static_cast<int>(group.size());
+    batch_buf.resize(static_cast<size_t>(B) * static_cast<size_t>(vocab));
+    const size_t row_bytes = static_cast<size_t>(vocab) * sizeof(float);
+    for (int b = 0; b < B; ++b) {
+      TS_RETURN_IF_ERROR(core_->device().copy_to_host_async(
+          batch_buf.data() + static_cast<size_t>(b) * static_cast<size_t>(vocab),
+          core_->logits(), static_cast<size_t>(b) * static_cast<size_t>(ld) * sizeof(float), row_bytes, stream));
+    }
+    TS_RETURN_IF_ERROR(stream.synchronize());
+    auto process_row = [&](int b) {
+      const float* x = batch_buf.data() + static_cast<size_t>(b) * static_cast<size_t>(vocab);
+      const int pos = group[static_cast<size_t>(b)];
+      const engine::TokenId target = ids[pos + 1];
+      float mx = -INFINITY;
+      // Single pass for max + top-K (avoids 248K index allocation & partial_sort)
+      std::pair<float, int> topk[24];
+      int filled = 0;
+      for (int i = 0; i < vocab; ++i) {
+        const float v = std::isfinite(x[i]) ? x[i] : -INFINITY;
+        if (v > mx) mx = v;
+        if (top > 0) {
+          if (filled < top) {
+            int j = filled++;
+            while (j > 0 && (v > topk[j - 1].first || (v == topk[j - 1].first && i < topk[j - 1].second))) {
+              topk[j] = topk[j - 1];
+              --j;
+            }
+            topk[j] = {v, i};
+          } else if (v > topk[top - 1].first) {
+            int j = top - 1;
+            while (j > 0 && (v > topk[j - 1].first || (v == topk[j - 1].first && i < topk[j - 1].second))) {
+              topk[j] = topk[j - 1];
+              --j;
+            }
+            topk[j] = {v, i};
+          }
+        }
+      }
+      double sum = 0.0;
+      for (int i = 0; i < vocab; ++i)
+        if (std::isfinite(x[i])) sum += std::exp(static_cast<double>(x[i]) - mx);
+      const double lse = mx + std::log(sum);
+      engine::PromptTokenLogprob& dst = (*out)[static_cast<size_t>(pos)];
+      const float tv = (target >= 0 && target < vocab && std::isfinite(x[target])) ? x[target] : -INFINITY;
+      dst.logprob = std::isfinite(tv) ? static_cast<float>(tv - lse) : -INFINITY;
+      dst.top_logprobs.resize(static_cast<size_t>(filled));
+      for (int k = 0; k < filled; ++k) {
+        const float v = topk[k].first;
+        dst.top_logprobs[static_cast<size_t>(k)] = {topk[k].second, std::isfinite(v) ? static_cast<float>(v - lse) : -INFINITY};
+      }
+    };
+    const int nthreads = std::min(B, std::max(1, static_cast<int>(std::thread::hardware_concurrency())));
+    if (nthreads <= 1) {
+      for (int b = 0; b < B; ++b) process_row(b);
+    } else {
+      std::vector<std::thread> workers;
+      workers.reserve(static_cast<size_t>(nthreads));
+      for (int t = 0; t < nthreads; ++t) {
+        workers.emplace_back([&, t]() {
+          for (int b = t; b < B; b += nthreads) process_row(b);
+        });
+      }
+      for (auto& w : workers) w.join();
+    }
+    return Status::ok();
+  };
+  return core_->score_prompt(seq, ids, n, positions, fn);
 }
 
 Status LmRunner::decode(const std::vector<int>& seqs, const std::vector<int>& top, std::vector<sched::SampledToken>* out) {

@@ -17,10 +17,31 @@ Cross-vendor measurements taken through `2stroke serve` (`/v1/chat/completions`,
 
 | Hardware | Prefill (`512 / 2048 / 4096`) | Decode `1s` (plain) | Decode `1s` (`--spec`) | Decode `4s / 8s` (agg) |
 |---|---:|---:|---:|---:|
-| **AMD Strix Halo iGPU** (`gfx1151`) | `1,485 / 1,643 / 1,868` | `45.9` | `55.2-61.2` | `113.2 / 152.6` |
+| **AMD Strix Halo iGPU** (`gfx1151`) | `1,512 / 1,831 / 1,786` | `45.5` | `54.3-57.9` | `131.1 / 193.9` |
 | **Apple M1 Ultra** (Metal) | `537 / 521 / 512` | `64.3` | `56.5-66.2` | `152.4 / 218.0` |
-| **NVIDIA DGX Spark** (`GB10`, `sm_121`) | `2,066 / 3,821 / 3,893` | `51.4` | `57.7-70.0` | `131.6 / 164.8` |
-| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`) | `9,823 / 16,804 / 16,693` | `194.2` | `230.7-304.2` | `592.6 / 832.7` |
+| **NVIDIA DGX Spark** (`GB10`, `sm_121`) | `1,736 / 3,548 / 3,945` | `46.3` | `54.6-57.1` | `131.8 / 188.8` |
+| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`) | `9,211 / 15,063 / 16,412` | `195.4` | `250.2-273.9` | `571.2 / 893.8` |
+
+---
+
+## [Qwen4-35B-A3B-Octane-4.0](https://huggingface.co/SkootrAI/Qwen4-35B-A3B-Octane-4.0) (Skootr Octane Premix, `turbo4` KV)
+
+Skootr Refinery Octane 4.0 build (`96.17%` QuantMark vs BF16).
+
+| Hardware | Prefill (`512 / 2048 / 4096`) | Decode `1s` (plain) | Decode `1s` (`--spec`) | Decode `4s / 8s` (agg) |
+|---|---:|---:|---:|---:|
+| **AMD Radeon AI PRO R9700** (`gfx1201`) | `4,649 / 7,794 / 8,245` | `125.3` | `162.4-172.0` | `286.4 / 319.7` |
+| **AMD Strix Halo iGPU** (`gfx1151`) | `1,172 / 1,501 / 1,558` | `51.4` | `62.6-77.5` | `131.3 / 154.1` |
+| **Apple M1 Ultra** (Metal) | `731 / 912 / 801` | `73.5` | `95.2-98.8` | `145.4 / 173.3` |
+| **NVIDIA DGX Spark** (`GB10`, `sm_121`) | `3,596 / 4,805 / 5,210` | `65.9` | `80.8-96.0` | `160.6 / 223.4` |
+| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`) | `10,724 / 18,748 / 19,428` | `229.8` | `253.8-327.0` | `467.6 / 533.7` |
+
+### Long-context QSA sparse prefill (`Qwen4-35B-A3B-Octane-4.0`)
+
+| Hardware | `pp4096` | `pp16384` (QSA) | `pp32768` (QSA) |
+|---|---:|---:|---:|
+| **NVIDIA DGX Spark** (`GB10`, `sm_121`) | `5,210` | `5,214` | `5,228` |
+| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`) | `19,428` | `19,523` | `19,416` |
 
 ---
 
@@ -54,11 +75,11 @@ Native Block-4 Sparse Attention (`TS_QWEN4_QSA=1`, default on CUDA and ROCm), ve
 
 | Hardware | Prefill (`512 / 2048 / 4096`) | Decode `1s` (plain) | Decode `1s` (`--spec`) | Decode `4s / 8s` (agg) |
 |---|---:|---:|---:|---:|
-| **AMD Radeon AI PRO R9700** (`gfx1201`) | `3,553 / 4,647 / 4,233` | `112.7` | `97.6-107.7` | `253.5 / 350.3` |
-| **AMD Strix Halo iGPU** (`gfx1151`) | `1,347 / 1,745 / 1,630` | `45.2` | `39.2-44.4` | `101.4 / 125.3` |
-| **Apple M1 Ultra** (Metal) | `602 / 698 / 641` | `47.6` | `39.1-49.9` | `85.2 / 108.3` |
-| **NVIDIA DGX Spark** (`GB10`, `sm_121`) | `2,762 / 3,512 / 3,541` | `53.2` | `44.2-103.6` | `113.0 / 158.1` |
-| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`) | `8,297 / 13,583 / 14,054` | `180.3` | `136.8-323.5` | `389.0 / 509.4` |
+| **AMD Radeon AI PRO R9700** (`gfx1201`) | `3,580 / 4,528 / 4,627` | `113.4` | `111.3-111.7` | `275.1 / 409.4` |
+| **AMD Strix Halo iGPU** (`gfx1151`) | `1,341 / 1,718 / 1,707` | `45.5` | `44.7-44.7` | `98.1 / 169.1` |
+| **Apple M1 Ultra** (Metal) | `613 / 657 / 626` | `47.9` | `50.8-51.1` | `100.9 / 134.7` |
+| **NVIDIA DGX Spark** (`GB10`, `sm_121`) | `2,397 / 3,257 / 3,369` | `51.7` | `49.8-50.7` | `122.8 / 188.7` |
+| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`) | `9,130 / 13,830 / 13,595` | `184.2` | `180.6-181.1` | `411.4 / 574.7` |
 
 ---
 

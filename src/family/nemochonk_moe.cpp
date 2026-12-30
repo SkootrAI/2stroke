@@ -2,10 +2,12 @@
 // Wide Residual (3 streams) + Gated Delta Product (GDP) + NoPE MQA Attention +
 // Shortcut Latent MXFP4 MoE + Multi-Token Prediction (depth=3) + Pixtral Vision Encoder.
 #include "family/nemochonk_moe.h"
+#include "family/powerband_ngram.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -1233,13 +1235,15 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
  public:
   NemoChonkMoeForward(NemoChonkModelData model, backend::Buffer plan_image, UploadedImage extra_image,
                       backend::Buffer host_moe_image, std::unique_ptr<lm::Attention> attention,
-                      std::unique_ptr<blocks::PixtralVisionEncoder> vision = nullptr)
+                      std::unique_ptr<blocks::PixtralVisionEncoder> vision = nullptr,
+                      PowerbandNgram powerband_ngram = PowerbandNgram{})
       : m_(std::move(model)),
         plan_image_(std::move(plan_image)),
         extra_image_(std::move(extra_image)),
         host_moe_image_(std::move(host_moe_image)),
         attention_(std::move(attention)),
-        vision_(std::move(vision)) {
+        vision_(std::move(vision)),
+        powerband_ngram_(std::move(powerband_ngram)) {
     ld_ = up64(m_.width);
     ld_qkv_ = up64(m_.attention.qkv_width());
     ld_att_ = up64(std::max(m_.attention.out_width(), m_.gdp_o_dim));
@@ -1304,7 +1308,11 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
 
   lm::ModelShape shape() const override { return {m_.embed_rows, m_.sample_rows, ld_logits_}; }
   blocks::StateLayout state() const override { return m_.state; }
-  bool supports_graphs() const override { return m_.host_moe_layers == 0 && !m_.host_embedding; }
+  bool supports_graphs() const override {
+    const char* po = std::getenv("TWOSTROKE_POWERBAND_PREFILL_ONLY");
+    const bool prefill_only = (po && po[0] == '1');
+    return m_.host_moe_layers == 0 && !m_.host_embedding && (!powerband_ngram_.active() || prefill_only);
+  }
   bool has_mtp() const override { return m_.mtp.present; }
   int max_draft() const override { return m_.mtp.present ? m_.mtp_depth : 0; }
   int draft_vocab() const override { return draft_vocab_; }
@@ -2011,6 +2019,20 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
 
       bool h_sc_ready = false;
       for (size_t li = 0; li < m_.layers.size(); ++li) {
+        const char* po_env = std::getenv("TWOSTROKE_POWERBAND_PREFILL_ONLY");
+        const bool pb_prefill_only = (po_env && po_env[0] == '1');
+        if (powerband_ngram_.active() && static_cast<int>(li) == powerband_ngram_.inject_layer() &&
+            (!pb_prefill_only || !a.step.decode) &&
+            a.host_input_ids && a.host_row_seq && a.host_row_ntok && a.host_row_tok0 && a.step.rows > 0) {
+          const size_t h_elems = static_cast<size_t>(T) * static_cast<size_t>(ld_);
+          const size_t h_bytes = h_elems * sizeof(uint16_t);
+          if (powerband_h_host_.size() < h_elems) powerband_h_host_.resize(h_elems);
+          TS_RETURN_IF_ERROR(dev_->copy_to_host_async(powerband_h_host_.data(), h_, 0, h_bytes, s));
+          TS_RETURN_IF_ERROR(s.synchronize());
+          powerband_ngram_.apply_host_bf16(powerband_h_host_.data(), ld_, T, a.host_input_ids, a.host_row_seq,
+                                           a.host_row_ntok, a.host_row_tok0, a.step.rows);
+          TS_RETURN_IF_ERROR(dev_->copy_to_device_async(h_, 0, powerband_h_host_.data(), h_bytes, s));
+        }
         const NemoLayer& ly = m_.layers[li];
         const bool is_last = (li + 1 == m_.layers.size());
         const auto next_read = is_last ? std::pair<const uint16_t*, const uint16_t*>{m_.final_read_logit, m_.final_norm}
@@ -2995,6 +3017,8 @@ class NemoChonkMoeForward final : public lm::ForwardModel {
 
   backend::Buffer host_embed_stage_buf_;
   std::vector<uint16_t> host_embed_stage_;
+  PowerbandNgram powerband_ngram_;
+  std::vector<uint16_t> powerband_h_host_;
 
   bool host_moe_cache_enabled_ = false;
   int host_moe_slots_ = 0;
@@ -3774,6 +3798,9 @@ Family nemochonk_moe_family(Qwen3BlockOptions o) {
     }
 #endif
 
+    PowerbandNgram powerband_ngram;
+    TS_RETURN_IF_ERROR(powerband_ngram.load(tl, s.width, options.ngram_offload, options.powerband.ngram));
+
     lm::LmModel m;
     m.id = s.name;
     m.max_context = s.max_context;
@@ -3782,7 +3809,7 @@ Family nemochonk_moe_family(Qwen3BlockOptions o) {
     m.kv_auto_limit = s.kv_auto_limit;
     m.forward = std::make_unique<NemoChonkMoeForward>(std::move(md), std::move(plan_image), std::move(extra_image),
                                                       std::move(host_moe_image), std::move(attention),
-                                                      std::move(vision));
+                                                      std::move(vision), std::move(powerband_ngram));
     m.sampler = std::move(sampler);
     m.ops = std::make_unique<lm::BlockOps>();
     return m;

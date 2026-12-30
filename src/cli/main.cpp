@@ -1242,8 +1242,8 @@ void print_help() {
       "or a Hugging Face repo/URL (auto-pulled and converted to .2sw).\n\n"
       "Common serve/chat flags:\n"
       "  --device=N  --host=127.0.0.1  --port=8080  --kv-dtype=fp16|turbo4|int4|nvfp4|int8-pair\n"
-      "  --ngram-offload=auto|gpu|ram|disk  --max-context=N  --max-seqs=N  --spec-tokens=auto|K|S:B\n"
-      "  --no-ui  --api-key-file=PATH\n",
+      "  --ngram-offload=auto|gpu|ram|disk  --no-powerband[=ngram,...]  --max-context=N  --max-seqs=N\n"
+      "  --spec-tokens=auto|K|S:B  --no-ui  --api-key-file=PATH\n",
       ts::kVersion, hf_org().c_str());
 }
 

@@ -53,9 +53,10 @@ struct SamplingParams {
   std::vector<std::pair<TokenId, float>> logit_bias;
   std::vector<TokenId> stop_ids;  // in addition to the model's end-of-turn token
   bool ignore_eos = false;        // do not stop on the model's end-of-turn token (benchmarks)
-  int max_tokens = 256;           // generated tokens, > 0
+  int max_tokens = 256;           // generated tokens, > 0 (or 0 with echo_prompt_logprobs)
   bool logprobs = false;
   int top_logprobs = 0;           // 0..20, requires logprobs
+  bool echo_prompt_logprobs = false;  // /v1/completions echo+logprobs prompt scoring
   // Speculative decoding: -1 = the engine's default, 0 = off, 1 = on. Only an engine
   // started with a draft length uses it, and requests it cannot speculate exactly in v1 (penalties,
   // logit_bias, constraints, logprobs, images; truncated sampling unless the engine allows it) decode plainly
@@ -178,6 +179,11 @@ struct Usage {
   bool reasoning_budget_hit = false;
 };
 
+struct PromptTokenLogprob {
+  float logprob = 0.0f;                 // log-probability of prompt[t] given prompt[0..t-1]
+  std::vector<TokenLogprob> top_logprobs;  // top-K alternatives at position t-1, best first
+};
+
 struct Event {
   enum class Type { kToken, kFinished, kError };
   Type type = Type::kToken;
@@ -192,6 +198,7 @@ struct Event {
   FinishReason finish_reason = FinishReason::kStop;
   TokenId stop_token = -1;  // the stop id that ended generation (kStop), else -1
   Usage usage;
+  std::vector<PromptTokenLogprob> prompt_logprobs;  // length prompt.size()-1 when echo_prompt_logprobs
 
   // kError
   Status error;

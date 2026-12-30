@@ -168,7 +168,7 @@ bool parse_sampling(const json::Value& body, const MappingLimits& limits, bool c
   int64_t max_tokens = 0;
   bool given = false;
   if (chat && !f.integer("max_completion_tokens", &max_tokens, 1, 1 << 30, &given)) return false;
-  if (!given && !f.integer("max_tokens", &max_tokens, 1, 1 << 30, &given)) return false;
+  if (!given && !f.integer("max_tokens", &max_tokens, chat ? 1 : 0, 1 << 30, &given)) return false;
   if (given) {
     p.max_tokens = static_cast<int>(max_tokens);
     out->max_tokens_given = true;
@@ -987,14 +987,18 @@ bool parse_completion_request(const json::Value& body, const MappingLimits& limi
   if (!parse_sampling(body, limits, /*chat=*/false, &out->sampling, error)) return false;
   if (!parse_stream_fields(body, &out->stream, &out->include_usage, error)) return false;
   if (!f.boolean("echo", &out->echo)) return false;
+  bool add_special = false;
+  if (!f.boolean("add_special_tokens", &add_special)) return false;
   int64_t lp = -1;
   bool lp_given = false;
-  if (!f.integer("logprobs", &lp, 0, 5, &lp_given)) return false;
+  if (!f.integer("logprobs", &lp, 0, 20, &lp_given)) return false;
   if (lp_given) {
     out->logprobs = static_cast<int>(lp);
     out->sampling.params.logprobs = true;
     out->sampling.params.top_logprobs = static_cast<int>(lp);
   }
+  if (out->sampling.params.max_tokens == 0 && !(out->echo && out->logprobs >= 0))
+    return f.fail("max_tokens", "max_tokens must be >= 1 unless echo and logprobs are requested");
   int64_t best_of = 1;
   if (!f.integer("best_of", &best_of, 1, 1 << 20)) return false;
   if (best_of != 1) return f.fail("best_of", "only best_of=1 is supported");

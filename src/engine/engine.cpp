@@ -94,7 +94,8 @@ Status validate_sampling(const SamplingParams& p) {
     return invalid_argument("frequency_penalty must be in [-2, 2], got %g", p.frequency_penalty);
   if (!finite(p.repetition_penalty) || p.repetition_penalty <= 0.0f || p.repetition_penalty > 10.0f)
     return invalid_argument("repetition_penalty must be in (0, 10], got %g", p.repetition_penalty);
-  if (p.max_tokens <= 0) return invalid_argument("max_tokens must be > 0, got %d", p.max_tokens);
+  if (p.max_tokens < 0 || (p.max_tokens == 0 && !p.echo_prompt_logprobs))
+    return invalid_argument("max_tokens must be > 0, got %d", p.max_tokens);
   if (p.top_logprobs < 0 || p.top_logprobs > 20)
     return invalid_argument("top_logprobs must be in [0, 20], got %d", p.top_logprobs);
   if (p.top_logprobs > 0 && !p.logprobs) return invalid_argument("top_logprobs requires logprobs");

@@ -174,6 +174,7 @@ struct Scheduler::Impl {
     bool banned = false;             // set_thinking_ban(seq, true) is on
     bool ban_by_mask = false;        // the runner cannot ban: think_open is masked out instead
     int delivered = 0;
+    std::vector<engine::PromptTokenLogprob> prompt_logprobs;
     Clock::time_point t_submit, t_sched, t_first;
     bool scheduled = false, got_first = false;
   };
@@ -303,7 +304,8 @@ struct Scheduler::Impl {
     // A hard-off row whose ban is a mask is masked for its whole life, and verify takes no masks.
     req->spec = spec_eligible(req->r, opt) && !(hard_off && req->ban_by_mask);
     // The cache key, on the caller's thread (hashing the pixels of a large image takes a while).
-    req->cacheable = opt.prefix_cache && (!req->r.tenant.empty() || opt.single_tenant);
+    req->cacheable = opt.prefix_cache && (!req->r.tenant.empty() || opt.single_tenant) &&
+                     !req->r.sampling.echo_prompt_logprobs;
     if (req->cacheable) {
       req->key.tenant = req->r.tenant;
       req->key.model = opt.info.id;
@@ -439,6 +441,7 @@ struct Scheduler::Impl {
     e.finish_reason = reason;
     e.stop_token = stop_token;
     e.usage = usage_of(q, now);
+    e.prompt_logprobs = std::move(q.prompt_logprobs);
     TS_LOG_REQUEST("scheduler: request %llu (%s) %s: prompt %d (cached %d), %d tokens, ttft %.1f ms, %.1f tok/s, "
                  "%d speculative rounds, %d accepted",
                  static_cast<unsigned long long>(q.id), q.r.tag.c_str(), engine::finish_reason_name(reason),
@@ -747,6 +750,22 @@ struct Scheduler::Impl {
       if (q.done || q.decoding) continue;
       if (budget <= 0) break;
       const int plen = static_cast<int>(q.r.prompt.size());
+      if (q.r.sampling.echo_prompt_logprobs) {
+        Status s = runner->score_prompt_logprobs(q.seq, q.r.prompt.data(), plen, q.top_lp, &q.prompt_logprobs);
+        if (!s.is_ok()) {
+          fail(q, s.with_context("prompt logprobs"));
+          continue;
+        }
+        {
+          std::lock_guard<std::mutex> lock(stats_mu);
+          prefill_rate.add(Clock::now(), plen);
+        }
+        q.fed = plen;
+        budget -= plen;
+        q.decoding = true;
+        finish(q, FinishReason::kLength, -1);
+        continue;
+      }
       int n = std::min(plen - q.fed, budget);
       // The repetition penalty's prompt history is seeded from the first prefill call only, so such
       // requests prefill their whole prompt in one call.
@@ -1083,6 +1102,10 @@ struct Scheduler::Impl {
                   running.end());
   }
 };
+
+Status ModelRunner::score_prompt_logprobs(int, const TokenId*, int, int, std::vector<engine::PromptTokenLogprob>*) {
+  return unimplemented("this runner does not support prompt logprobs");
+}
 
 Scheduler::Scheduler(std::unique_ptr<ModelRunner> runner, SchedulerOptions options)
     : impl_(new Impl(std::move(runner), std::move(options))) {}

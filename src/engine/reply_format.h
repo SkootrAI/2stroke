@@ -42,8 +42,9 @@ struct ReplyFormat {
   bool stop_on_all_ends = false;         // text completions stop on every end_of_turn id too (else chat only)
   TokenId think_open = -1;               // opens thinking; what a thinking ban bans
   TokenId think_close = -1;              // ends a thinking body
-  std::vector<TokenId> forced_close;     // the samples a budget forces, in order
-  int framing_tokens = 0;                // tokens a budgeted reply spends to open and close its thinking
+  std::vector<TokenId> forced_close;         // the samples a budget forces, in order
+  std::vector<TokenId> budget_close_prefix;  // optional graceful wrap-up tokens prepended before forced_close on budget hit
+  int framing_tokens = 0;                    // tokens a budgeted reply spends to open and close its thinking
 
   // kSegments.
   TokenId first_control = -1;            // ids in [first_control, control_end) are control ids
@@ -65,7 +66,7 @@ struct ReplyFormat {
   TokenId max_id() const {
     TokenId m = std::max(
         {think_open, think_close, message_model, content_text, invoke_tool_json, tool_open, tool_args, tool_close});
-    for (const std::vector<TokenId>* v : {&end_of_turn, &forced_close, &content_types})
+    for (const std::vector<TokenId>* v : {&end_of_turn, &forced_close, &budget_close_prefix, &content_types})
       for (TokenId id : *v) m = std::max(m, id);
     return m;
   }

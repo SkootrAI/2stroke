@@ -134,6 +134,9 @@ class ModelRunner {
   // Appends n ids. When `last`, samples the token after them into *out (with logprobs when
   // top_logprobs >= 0: the log-probability and that many alternatives).
   virtual Status prefill(int seq, const TokenId* ids, int n, bool last, int top_logprobs, SampledToken* out) = 0;
+  // Scores every prompt transition (positions 0..n-2 predicting ids[1..n-1]) without sampling.
+  virtual Status score_prompt_logprobs(int seq, const TokenId* ids, int n, int top_logprobs,
+                                       std::vector<engine::PromptTokenLogprob>* out);
   // One decode step: every sequence feeds its last sampled token and samples the next one.
   // top_logprobs[i] < 0: no logprobs for row i. out has seqs.size() entries.
   virtual Status decode(const std::vector<int>& seqs, const std::vector<int>& top_logprobs,

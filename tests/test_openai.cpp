@@ -385,7 +385,7 @@ TEST(openai_completion_requests) {
       R"({"model":"m","prompt":[1.5]})",
       R"({"model":"m","prompt":[true]})",
       R"({"model":"m","prompt":{"a":1}})",
-      R"({"model":"m","prompt":"x","logprobs":6})",
+      R"({"model":"m","prompt":"x","logprobs":21})",
       R"({"model":"m","prompt":"x","best_of":2})",
       R"({"model":"m","prompt":"x","suffix":"tail"})",
       R"({"model":"m","prompt":"x","echo":"yes"})",

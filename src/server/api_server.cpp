@@ -1158,9 +1158,12 @@ void ApiServer::handle_completions(Exchange& ex) {
                                           " tokens.",
                                       "prompt", "context_length_exceeded"));
   }
+  const std::vector<engine::TokenId> prompt_ids_copy = (req.echo && req.logprobs >= 0) ? prompt : std::vector<engine::TokenId>{};
+  const bool echo_prompt_lp = req.echo && req.logprobs >= 0 && req.sampling.params.max_tokens == 0;
   engine::Request er;
   er.prompt = std::move(prompt);
   er.sampling = req.sampling.params;
+  if (echo_prompt_lp) er.sampling.echo_prompt_logprobs = true;
   if (options_.sampling_defaults.set) apply_sampling_defaults(req.sampling, options_.sampling_defaults.thinking, &er.sampling);
   er.max_context = options_.max_context;
   er.tenant = resolve_tenant(ex.req, req.user, options_);
@@ -1301,10 +1304,54 @@ void ApiServer::handle_completions(Exchange& ex) {
       json::Value lp;
       if (want_logprobs) {
         lp = json::Value::object();
-        lp.set("tokens", std::move(lp_tokens));
-        lp.set("token_logprobs", std::move(lp_values));
-        lp.set("top_logprobs", std::move(lp_top));
-        lp.set("text_offset", std::move(lp_offsets));
+        if (echo_prompt_lp && !prompt_ids_copy.empty()) {
+          json::Value p_tokens = json::Value::array();
+          json::Value p_token_ids = json::Value::array();
+          json::Value p_values = json::Value::array();
+          json::Value p_top = json::Value::array();
+          json::Value p_offsets = json::Value::array();
+          size_t off = 0;
+          for (size_t i = 0; i < prompt_ids_copy.size(); ++i) {
+            const engine::TokenId tid = prompt_ids_copy[i];
+            if (req.prompt_is_tokens) {
+              p_tokens.push_back("token_id:" + std::to_string(tid));
+              p_token_ids.push_back(static_cast<int64_t>(tid));
+            } else {
+              p_tokens.push_back(json::sanitize_utf8(tokenizer_.token_bytes(tid)));
+            }
+            if (i == 0) {
+              p_values.push_back(nullptr);
+              p_top.push_back(nullptr);
+            } else if (i - 1 < ev.prompt_logprobs.size()) {
+              const auto& plp = ev.prompt_logprobs[i - 1];
+              p_values.push_back(static_cast<double>(plp.logprob));
+              json::Value t = json::Value::object();
+              for (int k = 0; k < req.logprobs && k < static_cast<int>(plp.top_logprobs.size()); ++k) {
+                const auto& alt = plp.top_logprobs[static_cast<size_t>(k)];
+                const std::string key = req.prompt_is_tokens
+                                            ? ("token_id:" + std::to_string(alt.id))
+                                            : json::sanitize_utf8(tokenizer_.token_bytes(alt.id));
+                if (!t.find(key)) t.set(key, static_cast<double>(alt.logprob));
+              }
+              p_top.push_back(std::move(t));
+            } else {
+              p_values.push_back(nullptr);
+              p_top.push_back(nullptr);
+            }
+            p_offsets.push_back(static_cast<uint64_t>(off));
+            off += tokenizer_.token_bytes(tid).size();
+          }
+          lp.set("tokens", std::move(p_tokens));
+          if (req.prompt_is_tokens) lp.set("token_ids", std::move(p_token_ids));
+          lp.set("token_logprobs", std::move(p_values));
+          lp.set("top_logprobs", std::move(p_top));
+          lp.set("text_offset", std::move(p_offsets));
+        } else {
+          lp.set("tokens", std::move(lp_tokens));
+          lp.set("token_logprobs", std::move(lp_values));
+          lp.set("top_logprobs", std::move(lp_top));
+          lp.set("text_offset", std::move(lp_offsets));
+        }
       }
       json::Value c = chunk(full_text, std::move(lp), reason);
       c.set("usage", usage_json(ev.usage));

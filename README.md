@@ -27,7 +27,7 @@ Then run `2stroke` for the interactive menu, or pull and serve a model directly:
 |---|---|
 | Backends & GPUs | **AMD ROCm** (HIP-capable Radeon GPUs; tested on Radeon AI PRO R9700 `gfx1201` and Strix Halo `gfx1151`), **Apple Silicon** (Metal; tested on M1 Ultra), **NVIDIA CUDA** (Blackwell `sm_120`/`sm_121` and CUDA 12/13+ GPUs; tested on DGX Spark GB10, RTX PRO 5000, and RTX PRO 6000) |
 | Software | Linux (ROCm HIP or CUDA 12/13+) or macOS (Apple Silicon / Xcode CLT); CMake, Ninja, ICU, libpng, libjpeg |
-| Skootr Premixes (`.2sw`) | [NemoChonk-Nano-95B-A7B-Preview-premix](https://huggingface.co/SkootrAI/NemoChonk-Nano-95B-A7B-Preview-premix), [Qwen4-35B-A3B-premix](https://huggingface.co/SkootrAI/Qwen4-35B-A3B-premix), [Inkling-2-Mini-premix](https://huggingface.co/SkootrAI/Inkling-2-Mini-premix), [SenseNova-Loop-9B-premix](https://huggingface.co/SkootrAI/SenseNova-Loop-9B-premix), [MiniCPM5-15B-A2.5B-premix](https://huggingface.co/SkootrAI/MiniCPM5-15B-A2.5B-premix), [Nanbeige4.3-3B-premix](https://huggingface.co/SkootrAI/Nanbeige4.3-3B-premix) |
+| Skootr Premixes (`.2sw`) | [Qwen4-35B-A3B-Octane-4.0](https://huggingface.co/SkootrAI/Qwen4-35B-A3B-Octane-4.0), [NemoChonk-Nano-95B-A7B-Preview-premix](https://huggingface.co/SkootrAI/NemoChonk-Nano-95B-A7B-Preview-premix), [Qwen4-35B-A3B-premix](https://huggingface.co/SkootrAI/Qwen4-35B-A3B-premix), [Inkling-2-Mini-premix](https://huggingface.co/SkootrAI/Inkling-2-Mini-premix), [SenseNova-Loop-9B-premix](https://huggingface.co/SkootrAI/SenseNova-Loop-9B-premix), [MiniCPM5-15B-A2.5B-premix](https://huggingface.co/SkootrAI/MiniCPM5-15B-A2.5B-premix), [Nanbeige4.3-3B-premix](https://huggingface.co/SkootrAI/Nanbeige4.3-3B-premix) |
 | Other supported models | Qwen3.8-27B, Qwen3 (8B, 0.6B), Gemma 4. See [docs/MODELS.md](docs/MODELS.md) |
 | KV cache codecs | `turbo4` (4-bit TurboQuant), `fp16`, `int4`, `nvfp4`, `fp16+int8`, `int8-pair`, `fp16+int4s`, `fp16+nvfp4s` |
 
@@ -39,10 +39,20 @@ Measured through `2stroke serve` (`/v1/chat/completions`, `temperature = 0`, `tu
 
 | Hardware | `pp512` Prefill | `pp2048` Prefill | Plain Decode (MTP off) | Speculative Decode (`--spec`) |
 |---|---:|---:|---:|---:|
-| **AMD Strix Halo iGPU** (`gfx1151`, unified) | `1,485 tok/s` | `1,643 tok/s` | `45.9 tok/s` | `55.2-61.2 tok/s` |
+| **AMD Strix Halo iGPU** (`gfx1151`, 128 GB unified) | `1,512 tok/s` | `1,831 tok/s` | `45.5 tok/s` | `54.3-57.9 tok/s` |
 | **Apple M1 Ultra** (Metal, 64 GB unified) | `537 tok/s` | `521 tok/s` | `64.3 tok/s` | `56.5-66.2 tok/s` |
-| **NVIDIA DGX Spark** (`GB10`, `sm_121`, 128 GB unified) | `2,066 tok/s` | `3,821 tok/s` | `51.4 tok/s` | `57.7-70.0 tok/s` |
-| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 96 GB) | `9,823 tok/s` | `16,804 tok/s` | `194.2 tok/s` | `230.7-304.2 tok/s` |
+| **NVIDIA DGX Spark** (`GB10`, `sm_121`, 128 GB unified) | `1,736 tok/s` | `3,548 tok/s` | `46.3 tok/s` | `54.6-57.1 tok/s` |
+| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 96 GB) | `9,211 tok/s` | `15,063 tok/s` | `195.4 tok/s` | `250.2-273.9 tok/s` |
+
+### [Qwen4-35B-A3B-Octane-4.0](https://huggingface.co/SkootrAI/Qwen4-35B-A3B-Octane-4.0) (Skootr Octane Premix)
+
+| Hardware | `pp512` Prefill | `pp2048` Prefill | Plain Decode (MTP off) | Speculative Decode (`--spec`) |
+|---|---:|---:|---:|---:|
+| **AMD Radeon AI PRO R9700** (`gfx1201`, 32 GB) | `4,649 tok/s` | `7,794 tok/s` | `125.3 tok/s` | `162.4-172.0 tok/s` |
+| **AMD Strix Halo iGPU** (`gfx1151`, 128 GB unified) | `1,172 tok/s` | `1,501 tok/s` | `51.4 tok/s` | `62.6-77.5 tok/s` |
+| **Apple M1 Ultra** (Metal, 64 GB unified) | `731 tok/s` | `912 tok/s` | `73.5 tok/s` | `95.2-98.8 tok/s` |
+| **NVIDIA DGX Spark** (`GB10`, `sm_121`, 128 GB unified) | `3,596 tok/s` | `4,805 tok/s` | `65.9 tok/s` | `80.8-96.0 tok/s` |
+| **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 96 GB) | `10,724 tok/s` | `18,748 tok/s` | `229.8 tok/s` | `253.8-327.0 tok/s` |
 
 ### [Qwen4-35B-A3B-premix](https://huggingface.co/SkootrAI/Qwen4-35B-A3B-premix) (Skootr Premix)
 
